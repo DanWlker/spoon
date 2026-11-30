@@ -9,7 +9,7 @@ use std::{
 
 use crate::{
     event::{AppEvent, Sender},
-    git::{refs_snapshot, FilesSnapshot, IndexRefresh},
+    git::{refs_snapshot, FilesSnapshot, GitFiles, IndexRefresh},
 };
 
 // What the refresher sent last, held by its events until the app handled them: the next check
@@ -51,7 +51,7 @@ pub enum Wake {
 pub fn spawn(
     tx: Sender,
     work_tree: PathBuf,
-    git_dir: PathBuf,
+    git_files: GitFiles,
     refs_interval: Duration,
     files_interval: Duration,
 ) -> mpsc::Sender<Wake> {
@@ -87,7 +87,7 @@ pub fn spawn(
             let unhandled = Arc::new(Handled(Some(handled.clone())));
             sent = Arc::downgrade(&unhandled);
             // sent unless the app quit
-            if let Ok(refs) = refs_snapshot(&work_tree, &git_dir) {
+            if let Ok(refs) = refs_snapshot(&work_tree, &git_files) {
                 let event = AppEvent::RefsSnapshot(refs, Unhandled(unhandled.clone()));
                 if !tx.try_send(event) {
                     break;
@@ -101,7 +101,7 @@ pub fn spawn(
                     .then_some(IndexRefresh::Skipped),
             };
             if let Some(refresh) = refresh {
-                let files = FilesSnapshot::load(&work_tree, &git_dir, refresh);
+                let files = FilesSnapshot::load(&work_tree, &git_files, refresh);
                 if !tx.try_send(AppEvent::FilesTick(files, Unhandled(unhandled))) {
                     break;
                 }
@@ -135,7 +135,7 @@ mod tests {
         let poke = spawn(
             tx,
             path.to_path_buf(),
-            path.join(".git"),
+            GitFiles::of(path),
             refs_interval,
             files_interval,
         );
@@ -206,7 +206,7 @@ mod tests {
         let written = || std::fs::metadata(&index).unwrap().modified().unwrap();
         let before = written();
         let (tx, rx) = Sender::channel();
-        let poke = spawn(tx, path.to_path_buf(), path.join(".git"), ms(10), ms(20));
+        let poke = spawn(tx, path.to_path_buf(), GitFiles::of(path), ms(10), ms(20));
         // the first tick, then the files on the second
         assert!(matches!(next(&rx), AppEvent::RefsSnapshot(..)));
         assert!(matches!(next(&rx), AppEvent::RefsSnapshot(..)));

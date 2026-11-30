@@ -367,14 +367,14 @@ fn take_step(step: Step, app: &mut App, path: &Path, ec: &EventController) {
         Step::Event(event) => ec.send(*event),
         Step::Outside(f) => f(path),
         Step::RefsTick => {
-            let git_dir = app.repository.git_dir();
+            let git_dir = app.repository.git_files();
             ec.send(AppEvent::RefsSnapshot(
                 refs_snapshot(path, git_dir).unwrap(),
                 Default::default(),
             ));
         }
         Step::Tick => {
-            let git_dir = app.repository.git_dir();
+            let git_dir = app.repository.git_files();
             ec.send(AppEvent::RefsSnapshot(
                 refs_snapshot(path, git_dir).unwrap(),
                 Default::default(),
@@ -1515,7 +1515,7 @@ fn test_no_reload_while_staging() {
             app.handle_event(AppEvent::Key(parse_key_event("space").unwrap()));
             assert!(app.view.is_files_loading());
             git(app.repository.path(), &["branch", "outside"]);
-            let refs = refs_snapshot(app.repository.path(), app.repository.git_dir()).unwrap();
+            let refs = refs_snapshot(app.repository.path(), app.repository.git_files()).unwrap();
             app.handle_event(AppEvent::RefsSnapshot(refs, Default::default()));
             assert!(!app.is_reloading());
         }))],
@@ -1539,7 +1539,7 @@ fn test_files_changed_outside_come_with_their_trees() {
     let mut harness = Harness::new(&path, launch);
     harness.run(vec![
         vec![Step::Act(Box::new(|app| {
-            let (path, git_dir) = (app.repository.path(), app.repository.git_dir());
+            let (path, git_dir) = (app.repository.path(), app.repository.git_files());
             std::fs::write(path.join("f.txt"), "changed\n").unwrap();
             let files = FilesSnapshot::load(path, git_dir, crate::git::IndexRefresh::Skipped);
             let rows = files.trees[0].rows(|_| true, |_| true);

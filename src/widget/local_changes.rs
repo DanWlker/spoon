@@ -2526,7 +2526,8 @@ mod tests {
         assert!(!state.is_files_focused());
         // a file changed outside the app leaves the focus in the panel
         fs::write(superproject.join("other.txt"), "x\n")?;
-        let files = FilesSnapshot::load(&superproject, repository.git_dir(), IndexRefresh::Skipped);
+        let files =
+            FilesSnapshot::load(&superproject, repository.git_files(), IndexRefresh::Skipped);
         assert!(state.reload_if_changed(files));
         assert!(state.is_submodule_focused());
         state.back();
@@ -5281,7 +5282,8 @@ mod tests {
         select_row(&mut state, "a.txt");
         state.pane.scroll_state().scroll(3);
         // as loaded in the background
-        let files = || FilesSnapshot::load(repo_path, repository.git_dir(), IndexRefresh::Skipped);
+        let files =
+            || FilesSnapshot::load(repo_path, repository.git_files(), IndexRefresh::Skipped);
 
         // nothing changed: the diff stays scrolled
         state.reload_if_changed(files());
@@ -5537,7 +5539,7 @@ mod tests {
         state.move_conflict_item(Direction::Right);
         assert!(state.is_conflict_focused());
         fs::write(repo_path.join("other.txt"), "x\n")?;
-        let files = FilesSnapshot::load(repo_path, repository.git_dir(), IndexRefresh::Skipped);
+        let files = FilesSnapshot::load(repo_path, repository.git_files(), IndexRefresh::Skipped);
         assert!(state.reload_if_changed(files));
         assert!(state.is_conflict_focused());
         assert_eq!(
@@ -5568,7 +5570,8 @@ mod tests {
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "a.txt");
         state.toggle_visual();
-        let files = || FilesSnapshot::load(repo_path, repository.git_dir(), IndexRefresh::Skipped);
+        let files =
+            || FilesSnapshot::load(repo_path, repository.git_files(), IndexRefresh::Skipped);
         // the same files, one changed again
         fs::write(repo_path.join("b.txt"), "3\n")?;
         assert!(state.reload_if_changed(files()));

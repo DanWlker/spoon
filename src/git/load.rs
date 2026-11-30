@@ -53,28 +53,28 @@ impl Repository {
         revisions: Option<&[String]>,
         cancel: &Cancel,
     ) -> Result<Self> {
-        let (toplevel, git_dir) = locate_repository(path)?;
+        let (toplevel, files) = locate_repository(path)?;
         let path = toplevel.as_deref().unwrap_or(path);
         // the refs as of before they load, so the check after sees one changed meanwhile, see
         // `App::check_refs`
-        let refs_snapshot = refs_snapshot(path, &git_dir).ok();
+        let refs_snapshot = refs_snapshot(path, &files).ok();
         // what doesn't depend on the commits loads alongside them
         let local_changes_started = Instant::now();
         std::thread::scope(|scope| {
             let work_tree = WorkTree {
                 path: path.to_path_buf(),
-                git_dir: git_dir.clone(),
+                files: files.clone(),
             };
             let local_changes = scope.spawn(move || work_tree.load_files(IndexRefresh::Skipped));
             let remotes = scope.spawn(|| load_remotes(path));
             let textconv_drivers = scope.spawn(|| load_textconv_drivers(path));
-            let operation = scope.spawn(|| read_operation(&git_dir));
+            let operation = scope.spawn(|| files.operation());
             let tracking = scope.spawn(|| load_branch_tracking(path));
             let submodules = scope.spawn(|| load_submodules(path));
             let empty_tree = scope.spawn(|| empty_tree(path).ok());
             let mut repository = Self::load_commits(
                 path,
-                git_dir.clone(),
+                files.clone(),
                 sort,
                 max_count,
                 mailmap,
@@ -106,7 +106,7 @@ impl Repository {
     // and stashes, none of which the panel needs, cutting the git commands run when it is picked.
     // None when the revisions have no commits.
     pub fn load_graph(path: &Path, revisions: &[String], cancel: &Cancel) -> Result<Option<Self>> {
-        let (toplevel, git_dir) = locate_repository(path)?;
+        let (toplevel, files) = locate_repository(path)?;
         let path = toplevel.as_deref().unwrap_or(path);
         let (ref_map, head) = load_refs(path);
         let commits = load_all_commits(
@@ -122,7 +122,7 @@ impl Repository {
         }
         Ok(Some(Self::new(
             path.to_path_buf(),
-            git_dir,
+            files,
             commits,
             ref_map,
             head,
@@ -132,7 +132,7 @@ impl Repository {
     // The commits and refs, see `load_scoped`.
     fn load_commits(
         path: &Path,
-        git_dir: PathBuf,
+        files: GitFiles,
         sort: SortCommit,
         max_count: Option<usize>,
         mailmap: bool,
@@ -154,19 +154,13 @@ impl Repository {
         let commits = load_all_commits(path, sort, listed, max_count, mailmap, cancel)?;
         let commits = merge_stashes_to_commits(commits, stashes);
         merge_ref_maps(&mut ref_map, stash_ref_map);
-        Ok(Self::new(
-            path.to_path_buf(),
-            git_dir,
-            commits,
-            ref_map,
-            head,
-        ))
+        Ok(Self::new(path.to_path_buf(), files, commits, ref_map, head))
     }
 
     // `commits` in the order `git log` gave them.
     pub fn new(
         path: PathBuf,
-        git_dir: PathBuf,
+        files: GitFiles,
         commits: Vec<Commit>,
         ref_map: RefMap,
         head: Head,
@@ -179,7 +173,7 @@ impl Repository {
             .collect();
         Self {
             path,
-            git_dir,
+            files,
             // none for a repository loaded for its graph only, see `load_graph`
             loaded_local_changes: Mutex::new(LoadedFiles {
                 files: FilesSnapshot::of(Default::default(), 0, Instant::now()),
@@ -253,9 +247,10 @@ impl LoadOptions {
     }
 }
 
-// The top directory of the working tree (None when bare) and the git directory of the repository
-// at `path`, which must be in a working tree or a bare repository.
-fn locate_repository(path: &Path) -> Result<(Option<PathBuf>, PathBuf)> {
+// The top directory of the working tree (None when bare) of the repository at `path`, which must be
+// in a working tree or a bare repository, and where git keeps the files spoon reads, see
+// `GitFiles`: asked of git in the one command.
+fn locate_repository(path: &Path) -> Result<(Option<PathBuf>, GitFiles)> {
     let not_a_repository = || {
         format!(
             "not a git repository (or any of the parent directories): {}",
@@ -263,13 +258,11 @@ fn locate_repository(path: &Path) -> Result<(Option<PathBuf>, PathBuf)> {
         )
         .into()
     };
-    let args = [
-        "rev-parse",
-        "--is-inside-work-tree",
-        "--is-bare-repository",
-        "--absolute-git-dir",
-        "--show-toplevel",
-    ];
+    let mut args = vec!["rev-parse", "--is-inside-work-tree", "--is-bare-repository"];
+    for file in GitFile::ALL {
+        args.extend(["--git-path", file.name()]);
+    }
+    args.push("--show-toplevel");
     // out of a working tree, git fails on the last one but still answers the others
     let output = git_command()
         .args(args)
@@ -285,15 +278,117 @@ fn locate_repository(path: &Path) -> Result<(Option<PathBuf>, PathBuf)> {
     let mut lines = output.stdout.split(|&b| b == b'\n');
     let mut flag = || lines.next() == Some(b"true".as_slice());
     let (inside_work_tree, bare) = (flag(), flag());
-    let git_dir = match (inside_work_tree || bare, lines.next()) {
-        (true, Some(git_dir)) if !git_dir.is_empty() => path_of(git_dir),
-        _ => return Err(not_a_repository()),
-    };
+    if !(inside_work_tree || bare) {
+        return Err(not_a_repository());
+    }
+    // relative to the directory git ran in
+    let files: Vec<PathBuf> = (lines.by_ref().take(GitFile::ALL.len()))
+        .filter(|line| !line.is_empty())
+        .map(|line| path.join(path_of(line)))
+        .collect();
+    let files = GitFiles(files.try_into().map_err(|_| not_a_repository())?);
     let toplevel = lines
         .next()
         .filter(|line| inside_work_tree && !line.is_empty())
         .map(path_of);
-    Ok((toplevel, git_dir))
+    Ok((toplevel, files))
+}
+
+// A file git keeps that spoon reads, for state no git command reports but in the text of
+// `git status` for people, which is translated: the operation stopped and how, the messages git
+// prepared for it; and the index, whose size and time only tell that the local changes may have
+// changed, see `files_stamp`. Read only, never written: git's files are its internals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitFile {
+    RebaseMerge,
+    // `rebase-apply` is also `git am`'s, which leaves no "rebasing" in it
+    RebaseApplying,
+    MergeHead,
+    CherryPickHead,
+    RevertHead,
+    // the commits a cherry-pick or revert of several has left
+    Sequencer,
+    // a rebase stopped to edit a commit, rather than on conflicts
+    RebaseAmend,
+    MergeMsg,
+    SquashMsg,
+    Index,
+}
+
+impl GitFile {
+    // In the order of the variants, see `GitFiles`.
+    const ALL: [GitFile; 10] = [
+        GitFile::RebaseMerge,
+        GitFile::RebaseApplying,
+        GitFile::MergeHead,
+        GitFile::CherryPickHead,
+        GitFile::RevertHead,
+        GitFile::Sequencer,
+        GitFile::RebaseAmend,
+        GitFile::MergeMsg,
+        GitFile::SquashMsg,
+        GitFile::Index,
+    ];
+
+    // Its name as `rev-parse --git-path` takes it.
+    fn name(self) -> &'static str {
+        match self {
+            GitFile::RebaseMerge => "rebase-merge",
+            GitFile::RebaseApplying => "rebase-apply/rebasing",
+            GitFile::MergeHead => "MERGE_HEAD",
+            GitFile::CherryPickHead => "CHERRY_PICK_HEAD",
+            GitFile::RevertHead => "REVERT_HEAD",
+            GitFile::Sequencer => "sequencer",
+            GitFile::RebaseAmend => "rebase-merge/amend",
+            GitFile::MergeMsg => "MERGE_MSG",
+            GitFile::SquashMsg => "SQUASH_MSG",
+            GitFile::Index => "index",
+        }
+    }
+}
+
+// Where git keeps each `GitFile`, as it says (`rev-parse --git-path`), which a linked worktree or
+// a moved index (`GIT_INDEX_FILE`) changes; asked once with the repository, as checking a file
+// costs nothing next to running git.
+// None in tests of a repository made in memory.
+#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(Default))]
+pub struct GitFiles([PathBuf; GitFile::ALL.len()]);
+
+impl GitFiles {
+    // Those of the repository at `path`.
+    #[cfg(test)]
+    pub fn of(path: &Path) -> Self {
+        locate_repository(path).expect("a repository").1
+    }
+
+    pub fn path(&self, file: GitFile) -> &Path {
+        &self.0[file as usize]
+    }
+
+    pub fn exists(&self, file: GitFile) -> bool {
+        self.path(file).exists()
+    }
+
+    // Its text, None when there is none.
+    pub fn read(&self, file: GitFile) -> Option<String> {
+        std::fs::read_to_string(self.path(file)).ok()
+    }
+
+    // The operation stopped now, see `Repository::operation_in_progress` for the one loaded.
+    pub fn operation(&self) -> Option<Operation> {
+        if self.exists(GitFile::RebaseMerge) || self.exists(GitFile::RebaseApplying) {
+            Some(Operation::Rebase)
+        } else if self.exists(GitFile::MergeHead) {
+            Some(Operation::Merge)
+        } else if self.exists(GitFile::CherryPickHead) {
+            Some(Operation::CherryPick)
+        } else if self.exists(GitFile::RevertHead) {
+            Some(Operation::Revert)
+        } else {
+            None
+        }
+    }
 }
 
 // Which commits `load_all_commits` lists: those of every ref, with the stashes' and a detached
@@ -685,30 +780,12 @@ pub(super) fn load_branch_tracking(path: &Path) -> FxHashMap<String, Tracking> {
         .collect()
 }
 
-// The operation stopped in the repository of `git_dir` now, see `Repository::operation_in_progress`
-// for the one loaded.
-pub fn read_operation(git_dir: &Path) -> Option<Operation> {
-    let exists = |name: &str| git_dir.join(name).exists();
-    // rebase-apply is also used by `git am`, which does not leave the "rebasing" file
-    if exists("rebase-merge") || exists("rebase-apply/rebasing") {
-        Some(Operation::Rebase)
-    } else if exists("MERGE_HEAD") {
-        Some(Operation::Merge)
-    } else if exists("CHERRY_PICK_HEAD") {
-        Some(Operation::CherryPick)
-    } else if exists("REVERT_HEAD") {
-        Some(Operation::Revert)
-    } else {
-        None
-    }
-}
-
 // A fingerprint of the branches, remote branches, tags, HEAD, the stashes and the operation in
 // progress, which changes when they are changed from outside the app, like lazygit's
 // `RefsSnapshot`: where each ref points (a fetch in the background moves the remote ones), the
 // branch checked out or the commit when detached, every stash, as the sidebar drops them by
 // position, and a merge, cherry-pick or revert stopped on conflicts, which moves no ref.
-pub fn refs_snapshot(path: &Path, git_dir: &Path) -> std::result::Result<String, String> {
+pub fn refs_snapshot(path: &Path, files: &GitFiles) -> std::result::Result<String, String> {
     let refs = git_output(
         path,
         &[
@@ -724,7 +801,7 @@ pub fn refs_snapshot(path: &Path, git_dir: &Path) -> std::result::Result<String,
         .unwrap_or_default();
     // older stashes are only in the reflog of refs/stash, which for-each-ref doesn't see
     let stashes = git_output(path, &["stash", "list", "--format=%H"]).unwrap_or_default();
-    let operation = format!("{:?}", read_operation(git_dir));
+    let operation = format!("{:?}", files.operation());
     Ok(refs + &head + &stashes + &operation)
 }
 
@@ -959,7 +1036,7 @@ mod tests {
         assert_eq!(taken(&repository), (1, Seen::Again));
         repository.set_local_changes(crate::git::FilesSnapshot::load(
             path,
-            &path.join(".git"),
+            &GitFiles::of(path),
             IndexRefresh::Skipped,
         ));
         assert_eq!(taken(&repository), (2, Seen::First));
@@ -982,7 +1059,7 @@ mod tests {
         assert_eq!(repository.remotes(), ["origin"]);
         assert_eq!(
             repository.refs_snapshot(),
-            Some(refs_snapshot(path, &path.join(".git")).unwrap().as_str())
+            Some(refs_snapshot(path, &GitFiles::of(path)).unwrap().as_str())
         );
         assert!(repository.branch_tracking().is_empty());
     }
@@ -995,14 +1072,24 @@ mod tests {
         git_output(&path, &["init", "-q", "--bare", "bare.git"]).unwrap();
         std::fs::create_dir(path.join("wt/sub")).unwrap();
 
-        // from a subdirectory: the top of the working tree, and the git directory
-        let (toplevel, git_dir) = locate_repository(&path.join("wt/sub")).unwrap();
+        // from a subdirectory: the top of the working tree, and git's files, where git says,
+        // relative to where it ran
+        // its folder resolved, as a new repository has no index yet
+        let index = |files: &GitFiles| {
+            let path = files.path(GitFile::Index);
+            path.parent().unwrap().canonicalize().unwrap().join("index")
+        };
+        let (toplevel, files) = locate_repository(&path.join("wt/sub")).unwrap();
         assert_eq!(toplevel, Some(path.join("wt")));
-        assert_eq!(git_dir, path.join("wt/.git"));
+        assert_eq!(index(&files), path.join("wt/.git/index"));
+        assert_eq!(
+            files.path(GitFile::MergeHead).parent(),
+            files.path(GitFile::Index).parent()
+        );
         // a bare repository has no working tree
-        let (toplevel, git_dir) = locate_repository(&path.join("bare.git")).unwrap();
+        let (toplevel, files) = locate_repository(&path.join("bare.git")).unwrap();
         assert_eq!(toplevel, None);
-        assert_eq!(git_dir, path.join("bare.git"));
+        assert_eq!(index(&files), path.join("bare.git/index"));
         assert!(locate_repository(&path).is_err());
     }
 
@@ -1075,18 +1162,18 @@ mod tests {
         std::fs::write(path.join("f"), "a\n").unwrap();
         repo.add(&["f"]);
         repo.commit("base", "2024-01-01");
-        let before = refs_snapshot(path, &path.join(".git")).unwrap();
+        let before = refs_snapshot(path, &GitFiles::of(path)).unwrap();
         std::fs::write(path.join("f"), "b\n").unwrap();
         git_output(path, &["stash", "push", "-q"]).unwrap();
         // a stash made outside the app reloads the sidebar, which drops stashes by position
-        let one = refs_snapshot(path, &path.join(".git")).unwrap();
+        let one = refs_snapshot(path, &GitFiles::of(path)).unwrap();
         assert_ne!(one, before);
         std::fs::write(path.join("f"), "c\n").unwrap();
         git_output(path, &["stash", "push", "-q"]).unwrap();
-        let two = refs_snapshot(path, &path.join(".git")).unwrap();
+        let two = refs_snapshot(path, &GitFiles::of(path)).unwrap();
         // so does dropping an older one, which leaves refs/stash as it is
         git_output(path, &["stash", "drop", "-q", "stash@{1}"]).unwrap();
-        assert_ne!(refs_snapshot(path, &path.join(".git")).unwrap(), two);
+        assert_ne!(refs_snapshot(path, &GitFiles::of(path)).unwrap(), two);
     }
 
     #[test]
@@ -1173,6 +1260,6 @@ fn test_refs_changed_while_loading_are_seen_by_the_next_check() {
     assert_eq!(repository.all_commits().len(), 1);
     assert_ne!(
         repository.refs_snapshot.as_deref(),
-        refs_snapshot(&path, &path.join(".git")).ok().as_deref()
+        refs_snapshot(&path, &GitFiles::of(&path)).ok().as_deref()
     );
 }

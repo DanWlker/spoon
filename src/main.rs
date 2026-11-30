@@ -234,7 +234,7 @@ fn run() -> Result<()> {
     ec.set_refresher(refresher::spawn(
         ec.sender(),
         repository.path().to_path_buf(),
-        repository.git_dir().to_path_buf(),
+        repository.git_files().clone(),
         REFS_INTERVAL,
         FILES_INTERVAL,
     ));

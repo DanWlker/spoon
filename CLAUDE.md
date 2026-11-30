@@ -17,6 +17,20 @@ Dialogs (`GitDialog`), search (`tree_query`, `SearchOptions`: smart case, fuzzy 
 - **Exclusive state is an enum.** Two `Option`s that can't both be set are one enum (`Beside`, `Shows`).
 - **Generated files** (`config.schema.json`) have a test comparing them with the code.
 
+## Git: commands, not its files
+
+Git's commands are its interface, the files in `.git` its internals: use the interface, and touch the internals only to read what the interface doesn't give.
+
+- **Ask git what it can answer**, with output meant for programs: plumbing, `--porcelain`, `-z`, a `--format`. Never its text for people, which is translated and changes between versions.
+- **Never re-implement git's rules from its files**: how a name resolves, config, ignore rules, pathspecs, how refs are stored. They depend on settings, worktrees and formats (packed refs, reftable, SHA-256). A branch named `FETCH_HEAD` resolved to the file of that name, which spoon's own check missed.
+- **Read a file only for state no command prints**, like the files of an operation in progress or the messages git prepared. Find it where git says (`rev-parse --git-path`), take a missing file as the usual case, and say in a comment why no command does it. Never write inside `.git`; every change goes through git.
+- **No git library for this.** git2 (libgit2 1.9) refuses SHA-256 and reftable repositories, which spoon supports.
+- **Cost.** A git command costs about 1.3 ms, nearly all of it starting git; checking a file about 0.005 ms (measured on Linux). So:
+  - run git on events (a key, a popup, a selection), never while drawing, per row, or once per item of a loop;
+  - batch: one process for many questions (`rev-parse` takes many arguments, `cat-file --batch` many objects);
+  - ask once what doesn't change while the repository is loaded, like where git keeps its files, and again on reload;
+  - checks every few seconds look at files, a file's size and time as a sign of change, never as the answer: git runs once one says something changed.
+
 ## UI and keybinds
 
 - One key per action; a key does nothing, and is not shown, where it does not apply.

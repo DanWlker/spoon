@@ -353,18 +353,21 @@ struct Onto {
     label: String,
 }
 
-// A ref by its name, in full when another ref has that name, which git would take instead; a
-// commit by the name of the one local branch at it, for "Merge branch 'x'" as the message (its
-// full name would show there), else by its hash.
+// A ref by its name, in full when git would take another for the name: one more ref has it, or
+// git resolves it to another commit, like a branch named FETCH_HEAD after a fetch; a commit by
+// the name of the one local branch at it, for "Merge branch 'x'" as the message (its full name
+// would show there), else by its hash.
 fn onto_target(repository: &Repository, rev: Rev) -> Onto {
-    let shared = |name: &str| {
+    // whether `name` names something else than the ref `full`, named so in full
+    let shared = |name: &str, full: &str| {
         let refs = repository.all_refs();
         refs.iter().filter(|r| r.name() == name).count() > 1
+            || repository.resolve(name) != repository.resolve(full)
     };
     match rev {
         Rev::Ref(named) => {
             let label = named.name().to_string();
-            let arg = if shared(&label) {
+            let arg = if shared(&label, &named.full_name()) {
                 named.full_name()
             } else {
                 label.clone()
@@ -377,7 +380,7 @@ fn onto_target(repository: &Repository, rev: Rev) -> Onto {
                 .into_iter()
                 .filter(|r| matches!(r, Ref::Branch { .. }));
             match (branches.next(), branches.next()) {
-                (Some(branch), None) if !shared(branch.name()) => Onto {
+                (Some(branch), None) if !shared(branch.name(), &branch.git_name()) => Onto {
                     arg: branch.name().to_string(),
                     label: branch.name().to_string(),
                 },
@@ -1013,6 +1016,28 @@ mod tests {
         // the tag's commit, though git takes the branch for the name alone
         run(path, checkout.unwrap(), "");
         assert_eq!(git(&["rev-parse", "HEAD"]).trim(), hashes[2].as_str());
+    }
+
+    // A branch named like a file git keeps in its directory, like FETCH_HEAD, is merged and
+    // rebased onto by its full name: git reads the file first, and merged what was fetched last.
+    #[test]
+    fn test_branch_named_like_a_file_of_git() {
+        let (dir, git) = rewrite_repo();
+        let path = dir.path();
+        git(&["branch", "FETCH_HEAD", "HEAD~2"]);
+        git(&["branch", "fetched", "HEAD~1"]);
+        git(&["fetch", "-q", ".", "fetched"]);
+        assert!(path.join(".git/FETCH_HEAD").exists());
+        let (repository, hashes) = load(path);
+        let branch = NamedRef::Branch("FETCH_HEAD".into());
+        for event in [UserEvent::Merge, UserEvent::Rebase] {
+            let command = ref_graph_command(&repository, event, &branch, hashes[2].clone());
+            let args = args(command.unwrap());
+            assert!(args.contains("refs/heads/FETCH_HEAD"), "{event:?}: {args}");
+        }
+        // the commit it is at, by its hash rather than the name of its one branch
+        let args = args(command(&repository, UserEvent::Merge, &hashes[2], &[]));
+        assert!(args.ends_with(hashes[2].as_str()), "{args}");
     }
 
     // A tag named like the branch checked out was refused as if it were the branch.

@@ -8,8 +8,8 @@ use crate::background::Cancel;
 
 use super::{
     check_attr, git_arg, git_command, git_output, git_output_bytes_until, git_output_with_status,
-    index_entries, is_binary, pathspecs, run_logged, text_from_git, work_path, CommitHash,
-    LocalChangeStatus, LocalChanges, Repository, WorkTree, GITLINK,
+    index_entries, is_binary, pathspecs, run_logged, submodule::checked_out, text_from_git,
+    work_path, CommitHash, LocalChangeStatus, LocalChanges, Repository, WorkTree, GITLINK,
 };
 
 impl Repository {
@@ -80,10 +80,9 @@ impl WorkTree {
             Some((GITLINK, commit)) => {
                 let args = ["checkout", commit];
                 let submodule = work_path(&self.path, path);
-                // without a `.git` of its own git would check out in the superproject above; a
-                // symlink in its place would have it check out in the repository it links to
-                let directory = std::fs::symlink_metadata(&submodule).is_ok_and(|m| m.is_dir());
-                if !directory || !submodule.join(".git").exists() {
+                // git would check out in the superproject around it, or the repository a symlink
+                // in its place leads to
+                if !checked_out(&submodule) {
                     return Err(format!("submodule {path} is not checked out"));
                 }
                 run_logged(
@@ -180,9 +179,7 @@ pub fn conflict_side(
         // its short hash and subject, from the submodule when it is checked out
         GITLINK => {
             let submodule = work_path(repository, path);
-            let summary = submodule
-                .join(".git")
-                .exists()
+            let summary = checked_out(&submodule)
                 .then(|| git_output(&submodule, &["log", "-1", "--format=%h %s", &object]).ok())
                 .flatten()
                 .map(|summary| summary.trim().to_string());

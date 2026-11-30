@@ -6,9 +6,30 @@ use std::{path::Path, sync::Arc};
 use crate::background::Cancel;
 
 use super::{
-    fits_a_command_line, git_output, git_output_bytes_until, index_entries, load_local_changes,
-    pathspecs, text_from_git, tree_entries, work_path, IndexRefresh, Repository, GITLINK,
+    fits_a_command_line, git_output, git_output_bytes, git_output_bytes_until, index_entries,
+    load_local_changes, pathspecs, text_from_git, tree_entries, work_path, IndexRefresh,
+    Repository, GITLINK,
 };
+
+// Whether `folder`, of a work tree, is a repository of its own, a submodule checked out, see
+// `rev_parse_own`.
+pub(super) fn checked_out(folder: &Path) -> bool {
+    rev_parse_own(folder, &[]).is_some()
+}
+
+// What `git rev-parse` gives for `args` in `folder` when git finds the folder's own repository
+// there, a line each; None when it finds another: the superproject around it, which it finds in a
+// submodule not checked out, or the one a symlink in its place leads to. Asked of git, not of a
+// `.git` in it, see the project's rule on git's files.
+fn rev_parse_own(folder: &Path, args: &[&str]) -> Option<Vec<String>> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut all = vec!["rev-parse", "--show-toplevel"];
+    all.extend(args);
+    let out = git_output_bytes(folder, &all).ok()?;
+    let mut lines = out.split(|&b| b == b'\n');
+    let own = lines.next()? == folder.as_os_str().as_bytes();
+    own.then(|| lines.take(args.len()).map(text_from_git).collect())
+}
 
 // The paths among `paths` that are gitlinks (submodules) in the tree of `commit` (a commit or a
 // tree) in the repository at `repository`, with the commit each records, from their modes: a
@@ -94,8 +115,7 @@ impl Repository {
         let submodule = work_path(&self.path, path);
         let range = format!("{from}..{to}");
         move |cancel| {
-            // without a `.git` of its own git would load the superproject above
-            if !submodule.join(".git").exists() {
+            if !checked_out(&submodule) {
                 return Err("submodule not checked out".into());
             }
             Repository::load_graph(&submodule, &[range], cancel).map_err(|err| err.to_string())
@@ -158,14 +178,8 @@ pub struct SubmoduleInfo {
 pub fn submodule_info(root: &Path, path: &str) -> Option<SubmoduleInfo> {
     let index = index_submodule_commit(root, path)?;
     let submodule = work_path(root, path);
-    // a checked-out submodule has a `.git` file (or directory) of its own; without it git
-    // falls back to the superproject above, which would read the wrong HEAD
-    let head = submodule
-        .join(".git")
-        .exists()
-        .then(|| git_output(&submodule, &["rev-parse", "HEAD"]).ok())
-        .flatten()
-        .map(|out| out.trim().to_string());
+    // asked in the one command whether it is checked out
+    let head = rev_parse_own(&submodule, &["HEAD"]).and_then(|lines| lines.into_iter().next());
     let Some(head) = head else {
         return Some(SubmoduleInfo {
             index,
@@ -328,5 +342,24 @@ mod tests {
         let info = submodule_info(repository.path(), "sub").unwrap();
         assert_eq!(info.head, None);
         assert_eq!(info.uncommitted, None);
+    }
+
+    // A symlink in place of the submodule, to another repository, is no submodule checked out: git
+    // there finds that repository, whose commits and HEAD were shown as the submodule's, as it has
+    // a `.git` of its own.
+    #[test]
+    fn test_symlink_in_place_of_a_submodule_is_not_checked_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let superproject = repository_with_submodule(dir.path());
+        let sub = superproject.join("sub");
+        std::fs::remove_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("base"), &sub).unwrap();
+
+        let repository =
+            Repository::load(&superproject, SortCommit::Chronological, None, false).unwrap();
+        let info = submodule_info(repository.path(), "sub").unwrap();
+        assert_eq!((info.head, info.uncommitted), (None, None));
+        let loaded = repository.submodule_repository("sub", &info.index, "HEAD");
+        assert_eq!(loaded.err().as_deref(), Some("submodule not checked out"));
     }
 }

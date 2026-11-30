@@ -1357,7 +1357,7 @@ mod tests {
             .collect();
         let repository = Repository::new(
             PathBuf::new(),
-            PathBuf::new(),
+            crate::git::GitFiles::default(),
             commits,
             FxHashMap::default(),
             Head::None,
@@ -1570,7 +1570,7 @@ mod tests {
         ];
         let repository = Arc::new(Repository::new(
             PathBuf::new(),
-            PathBuf::new(),
+            crate::git::GitFiles::default(),
             commits,
             FxHashMap::default(),
             Head::None,
@@ -2428,7 +2428,13 @@ mod tests {
         };
         let hash = commit.commit_hash.clone();
         let refs = [(hash, vec![reference, stash])].into_iter().collect();
-        let repository = Repository::new(PathBuf::new(), PathBuf::new(), vec![], refs, Head::None);
+        let repository = Repository::new(
+            PathBuf::new(),
+            crate::git::GitFiles::default(),
+            vec![],
+            refs,
+            Head::None,
+        );
         let cases = [
             (SearchTarget::All, "subject-match", true),
             (SearchTarget::All, "author-match", true),

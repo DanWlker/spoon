@@ -12,7 +12,8 @@ use rustc_hash::FxHashSet;
 
 use super::{
     command_line_parts, git_bytes, git_command, git_output, lock, output_result, pathspec_parts,
-    pathspecs, text_from_git, work_path, GitArgs, GitCommand, Repository, WorkTree,
+    pathspecs, text_from_git, work_path, GitArgs, GitCommand, GitFile, GitFiles, Repository,
+    WorkTree,
 };
 
 impl Repository {
@@ -427,9 +428,9 @@ impl WorkTree {
     // The local changes of the work tree with a stamp of their files, see `FilesSnapshot`, the
     // conflicts resolved by hand staged first, see `stage_resolved_conflicts`.
     pub fn load_files(&self, refresh: IndexRefresh) -> FilesSnapshot {
-        let files = FilesSnapshot::load(&self.path, &self.git_dir, refresh);
+        let files = FilesSnapshot::load(&self.path, &self.files, refresh);
         match self.stage_resolved_conflicts(&files.changes) {
-            true => FilesSnapshot::load(&self.path, &self.git_dir, refresh),
+            true => FilesSnapshot::load(&self.path, &self.files, refresh),
             false => files,
         }
     }
@@ -480,10 +481,10 @@ pub struct FilesSnapshot {
 }
 
 impl FilesSnapshot {
-    pub fn load(work_tree: &Path, git_dir: &Path, refresh: IndexRefresh) -> Self {
+    pub fn load(work_tree: &Path, git_files: &GitFiles, refresh: IndexRefresh) -> Self {
         let started = Instant::now();
         let changes = load_local_changes(work_tree, refresh);
-        let stamp = files_stamp(work_tree, git_dir, &changes);
+        let stamp = files_stamp(work_tree, git_files, &changes);
         Self::of(changes, stamp, started)
     }
 
@@ -509,7 +510,7 @@ impl FilesSnapshot {
 // A fingerprint of the local changes and what they are made of: the index, and each changed file's
 // size and time of change, which an edit to an already changed file changes without changing its
 // status.
-pub fn files_stamp(work_tree: &Path, git_dir: &Path, changes: &LocalChanges) -> u64 {
+pub fn files_stamp(work_tree: &Path, git_files: &GitFiles, changes: &LocalChanges) -> u64 {
     use std::hash::{BuildHasher, Hasher};
     let mut hasher = rustc_hash::FxBuildHasher.build_hasher();
     let mut stat = |path: &Path| match std::fs::symlink_metadata(path) {
@@ -519,7 +520,9 @@ pub fn files_stamp(work_tree: &Path, git_dir: &Path, changes: &LocalChanges) -> 
         }
         Err(_) => hasher.write_u8(0),
     };
-    stat(&git_dir.join("index"));
+    // only a sign the index changed, for `git status` to be run: reading the index through git
+    // would cost every entry each time, see the project's rule on git's files
+    stat(git_files.path(GitFile::Index));
     for file in changes.unstaged.iter().chain(&changes.staged) {
         stat(&work_path(work_tree, &file.path));
     }
@@ -621,8 +624,8 @@ mod tests {
         git.add(&["a"]);
         git.commit("init", "2024-01-01");
         std::fs::write(path.join("a"), "b\n").unwrap();
-        let git_dir = path.join(".git");
-        let load = || FilesSnapshot::load(path, &git_dir, IndexRefresh::Skipped);
+        let git_files = GitFiles::of(path);
+        let load = || FilesSnapshot::load(path, &git_files, IndexRefresh::Skipped);
 
         let before = load();
         assert_eq!(load().stamp, before.stamp);

@@ -13,7 +13,7 @@ use std::{
 
 use jiff::ZonedDateTime;
 
-use super::{CommitHash, Operation, Repository};
+use super::{CommitHash, GitFile, GitFiles, Operation, Repository};
 use crate::background::Cancel;
 
 impl Repository {
@@ -26,7 +26,7 @@ impl Repository {
     pub fn work_tree(&self) -> WorkTree {
         WorkTree {
             path: self.path.clone(),
-            git_dir: self.git_dir.clone(),
+            files: self.files.clone(),
         }
     }
 }
@@ -38,7 +38,7 @@ impl Repository {
 #[derive(Debug, Clone)]
 pub struct WorkTree {
     pub(super) path: PathBuf,
-    pub(super) git_dir: PathBuf,
+    pub(super) files: GitFiles,
 }
 
 impl WorkTree {
@@ -62,13 +62,13 @@ impl WorkTree {
 impl Repository {
     // Whether a rebase stopped to edit a commit (rather than on conflicts), which is amended then.
     pub fn rebase_stopped_to_edit(&self) -> bool {
-        self.git_dir.join("rebase-merge/amend").exists()
+        self.files.exists(GitFile::RebaseAmend)
     }
 
     // The commit message git prepared for the operation in progress, without its comment lines.
     // With the files git lists as conflicted, which it comments out, under "Conflicts:".
     pub fn prepared_message(&self) -> Option<String> {
-        let content = self.git_file("MERGE_MSG")?;
+        let content = self.files.read(GitFile::MergeMsg)?;
         let starts = self.comment_starts(&content);
         let message = without_comments(&content, &starts)?;
         fn comment<'l>(line: &'l str, starts: &[String]) -> Option<&'l str> {
@@ -111,13 +111,8 @@ impl Repository {
 
     // The message `git merge --squash` prepared, until the squash is committed.
     pub fn squash_message(&self) -> Option<String> {
-        let content = self.git_file("SQUASH_MSG")?;
+        let content = self.files.read(GitFile::SquashMsg)?;
         without_comments(&content, &self.comment_starts(&content))
-    }
-
-    // A file of the repository's git directory, like MERGE_MSG.
-    fn git_file(&self, name: &str) -> Option<String> {
-        std::fs::read_to_string(self.git_dir.join(name)).ok()
     }
 
     // The command continuing a rebase, or the remaining commits of a cherry-pick or revert of
@@ -125,7 +120,7 @@ impl Repository {
     pub fn continue_args(&self, operation: Operation) -> Option<GitArgs> {
         // a merge, or a single cherry-pick or revert, is done once committed
         let goes_on = operation == Operation::Rebase
-            || (operation != Operation::Merge && self.git_dir.join("sequencer").exists());
+            || (operation != Operation::Merge && self.files.exists(GitFile::Sequencer));
         goes_on.then(|| GitCommand::Resume(operation).args(["--continue"]))
     }
 }
@@ -469,9 +464,11 @@ pub fn run_task(path: &Path, task: &GitTask) -> std::result::Result<(), String> 
     // launch instead of both locking the same remote refs
     static REMOTE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _remote = task.is_remote().then(|| lock(&REMOTE));
-    for (rev, commit) in &task.verify {
-        let now = git_output(path, &["rev-parse", "--verify", "--quiet", rev]).unwrap_or_default();
-        if now.trim() != commit.as_str() {
+    // all looked up by one git, as many branches can be deleted at once
+    let revs: Vec<&str> = task.verify.iter().map(|(rev, _)| rev.as_str()).collect();
+    let now = objects_named(path, &revs);
+    for (i, (rev, commit)) in task.verify.iter().enumerate() {
+        if now.get(i).map(String::as_str) != Some(commit.as_str()) {
             return Err(format!(
                 "{rev} changed meanwhile, nothing was done; try again once it is reloaded"
             ));
@@ -525,6 +522,42 @@ pub fn run_task(path: &Path, task: &GitTask) -> std::result::Result<(), String> 
         })?;
     }
     Ok(())
+}
+
+// The objects `revs` name now, a line each in their order, from one `git cat-file --batch-check`:
+// "<rev> missing" for one naming nothing, and none from one git stops at, like a stash entry
+// that isn't there; none at all without `revs`.
+fn objects_named(path: &Path, revs: &[&str]) -> Vec<String> {
+    use std::io::Write;
+    if revs.is_empty() {
+        return vec![];
+    }
+    let input: Vec<u8> = revs
+        .iter()
+        .flat_map(|rev| git_bytes(rev).into_owned().into_iter().chain(*b"\n"))
+        .collect();
+    let child = git_command()
+        .args(["cat-file", "--batch-check=%(objectname)"])
+        .current_dir(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else {
+        return vec![];
+    };
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    // written on another thread: git answers as it reads, and waits once the pipe of its answers
+    // is full, which only reading it empties
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+    });
+    let out = child
+        .wait_with_output()
+        .map(|o| o.stdout)
+        .unwrap_or_default();
+    let _ = writer.join();
+    text_from_git(&out).lines().map(String::from).collect()
 }
 
 // It runs while the app owns the terminal, so git must not prompt: no editor (the messages git
@@ -1028,6 +1061,33 @@ fn without_comments(content: &str, starts: &[String]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The revisions a task checks are looked up all at once, each answer matched to its revision
+    // by its order: one missing, in the middle, or a stash entry ending git early, fails the task.
+    #[test]
+    fn test_verified_revisions_all_at_once() {
+        use crate::test_support::git::{git, GitRepository};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let repo = GitRepository::new(path);
+        repo.init();
+        repo.commit("one", "2024-01-01");
+        git(path, &["branch", "x"]);
+        let head = CommitHash::from(git(path, &["rev-parse", "HEAD"]).trim());
+        let task = |revs: &[&str]| GitTask {
+            commands: vec![GitCommand::Branch.args(["--list"])],
+            verify: revs
+                .iter()
+                .map(|rev| (rev.to_string(), head.clone()))
+                .collect(),
+            ..Default::default()
+        };
+        assert!(run_task(path, &task(&["HEAD", "refs/heads/x"])).is_ok());
+        let err = run_task(path, &task(&["HEAD", "refs/heads/gone", "refs/heads/x"])).unwrap_err();
+        assert!(err.starts_with("refs/heads/gone changed"), "{err}");
+        let err = run_task(path, &task(&["HEAD", "stash@{3}", "refs/heads/x"])).unwrap_err();
+        assert!(err.starts_with("stash@{3} changed"), "{err}");
+    }
     use crate::git::refs_snapshot;
     use crate::git::SortCommit;
 
@@ -1431,9 +1491,9 @@ mod tests {
             head.trim(),
         ];
         git_output(dir.path(), &other).unwrap();
-        let before = refs_snapshot(&work, &work.join(".git")).unwrap();
+        let before = refs_snapshot(&work, &GitFiles::of(&work)).unwrap();
         run_task(&work, &fetch(None)).unwrap();
-        assert_ne!(refs_snapshot(&work, &work.join(".git")).unwrap(), before);
+        assert_ne!(refs_snapshot(&work, &GitFiles::of(&work)).unwrap(), before);
 
         // a remote that doesn't answer is given up on, and leaves nothing in the way of the next fetch
         let slow = [

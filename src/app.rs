@@ -29,9 +29,9 @@ use crate::{
     event::{AppEvent, EventController, Sender},
     external::{copy_to_clipboard, exec_interactive},
     git::{
-        read_head_commit, read_operation, refs_snapshot, run_task, AfterTask, CommitHash,
-        FileBlameResult, FileHistoryResult, FilesSnapshot, GitCommand, GitTask, Head, LoadOptions,
-        Loaded, NamedRef, RemoteBranch, RemoteInfo, Repository, Rev, RunningTask,
+        read_head_commit, refs_snapshot, run_task, AfterTask, CommitHash, FileBlameResult,
+        FileHistoryResult, FilesSnapshot, GitCommand, GitTask, Head, LoadOptions, Loaded, NamedRef,
+        RemoteBranch, RemoteInfo, Repository, Rev, RunningTask,
     },
     graph::{merges_hiding, Fold, GraphImageManager, GraphImages, GraphLayout},
     graph_commands::{
@@ -2616,7 +2616,7 @@ impl App<'_> {
         // command may have stopped on conflicts. Only a command starting or going on with the
         // operation waiting goes there, not one run beside it, like a fetch.
         let to_local_changes = (result.is_ok() && task.after == AfterTask::LocalChanges)
-            || (task.leads_operation() && read_operation(self.repository.git_dir()).is_some());
+            || (task.leads_operation() && self.repository.git_files().operation().is_some());
         // the command may have changed files or stopped on conflicts, even when it failed;
         // refreshing would interrupt typing, so then it waits for the refs to be checked once
         // typing stopped, see `check_refs`
@@ -3550,9 +3550,9 @@ impl App<'_> {
         let options = self.load_options.clone();
         let revisions = self.shell.graph_revisions();
         let folded = self.shell.folded_merges.clone();
-        let (path, git_dir) = (
+        let (path, git_files) = (
             self.repository.path().to_path_buf(),
-            self.repository.git_dir().to_path_buf(),
+            self.repository.git_files().clone(),
         );
         let tx = self.ec.sender();
         std::thread::spawn(move || {
@@ -3561,7 +3561,7 @@ impl App<'_> {
                 .map(|(loaded, layout)| Box::new(Reloaded { loaded, layout }))
                 .map_err(|error| ReloadFailed {
                     error,
-                    refs_snapshot: refs_snapshot(&path, &git_dir).ok(),
+                    refs_snapshot: refs_snapshot(&path, &git_files).ok(),
                 });
             drop(spinning);
             // the app may have quit meanwhile

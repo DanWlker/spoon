@@ -28,7 +28,7 @@ pub use diff::{
 };
 pub use history::{Blame, CommitTree, FileBlameResult, FileHistoryResult, FileRevision};
 use load::parse_iso_date;
-pub use load::{read_head_commit, read_operation, refs_snapshot, LoadOptions, Loaded};
+pub use load::{read_head_commit, refs_snapshot, GitFile, GitFiles, LoadOptions, Loaded};
 use local_changes::LoadedFiles;
 use local_changes::{load_local_changes, parse_name_status};
 pub use local_changes::{
@@ -37,8 +37,9 @@ pub use local_changes::{
 use submodule::{load_submodules, SubmoduleRepositories};
 pub use submodule::{submodule_gitlink_at, submodule_info};
 use task::{
-    check_attr, command_line_parts, git_output, git_output_bytes_until, git_output_with_status,
-    git_run_until, index_entries, lock, output_result, run_logged, tree_entries, GITLINK,
+    check_attr, command_line_parts, git_output, git_output_bytes, git_output_bytes_until,
+    git_output_with_status, git_run_until, index_entries, lock, output_result, run_logged,
+    tree_entries, GITLINK,
 };
 pub use task::{
     command_log, fits_a_command_line, git_arg, git_bytes, git_command, is_binary, is_kept_byte,
@@ -278,8 +279,8 @@ pub struct Repository {
     // the top directory of the working tree (the repository itself when bare), which git
     // commands run in, since the paths they take and give are relative to it
     path: PathBuf,
-    // the git directory, to find the state files of operations in without running git
-    git_dir: PathBuf,
+    // where git keeps the files spoon reads, see `GitFiles`
+    files: GitFiles,
     // the local changes last loaded, for the page bar to count and the local changes page to open
     // with, see `take_loaded_local_changes`
     loaded_local_changes: Mutex<LoadedFiles>,
@@ -404,9 +405,9 @@ impl Repository {
         }
     }
 
-    // The git directory, like `.git`.
-    pub fn git_dir(&self) -> &Path {
-        &self.git_dir
+    // Where git keeps the files spoon reads, see `GitFiles`.
+    pub fn git_files(&self) -> &GitFiles {
+        &self.files
     }
 
     // The commit checked out, as loaded; None in a repository without commits.
