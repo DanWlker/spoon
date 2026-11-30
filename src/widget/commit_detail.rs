@@ -5,7 +5,7 @@ use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Layout, Rect},
     style::{Style, Stylize},
-    text::{Line, Span},
+    text::Line,
     widgets::{Block, Padding, Paragraph, StatefulWidget, Widget},
 };
 use rustc_hash::FxHashMap;
@@ -97,20 +97,29 @@ impl CommitDetail<'_> {
         let mut label_lines: Vec<Line> = Vec::new();
         let mut value_lines: Vec<Line> = Vec::new();
 
+        let commit = self.commit;
         label_lines.push(Line::from("   Author: ").fg(self.ctx.color_theme.detail_label_fg));
-        label_lines.push(self.empty_line());
-        value_lines.extend(self.author_lines());
+        label_lines.push(Line::default());
+        value_lines.extend(self.author_committer_lines(
+            &commit.author_name,
+            &commit.author_email,
+            &commit.author_date,
+        ));
 
-        if is_author_committer_different(self.commit) {
+        if is_author_committer_different(commit) {
             label_lines.push(Line::from("Committer: ").fg(self.ctx.color_theme.detail_label_fg));
-            label_lines.push(self.empty_line());
-            value_lines.extend(self.committer_lines());
+            label_lines.push(Line::default());
+            value_lines.extend(self.author_committer_lines(
+                &commit.committer_name,
+                &commit.committer_email,
+                &commit.committer_date,
+            ));
         }
 
         label_lines.push(Line::from("      SHA: ").fg(self.ctx.color_theme.detail_label_fg));
         value_lines.push(self.sha_line());
 
-        if has_parent(self.commit) {
+        if !commit.parent_commit_hashes.is_empty() {
             label_lines.push(Line::from("  Parents: ").fg(self.ctx.color_theme.detail_label_fg));
             value_lines.push(self.parents_line());
         }
@@ -120,28 +129,12 @@ impl CommitDetail<'_> {
             value_lines.push(self.refs_line());
         }
 
-        value_lines.push(self.divider_line(area.width as usize));
+        let divider = || Line::from(divider(area.width as usize, &self.ctx.color_theme));
+        value_lines.push(divider());
         value_lines.extend(self.commit_message_lines());
-
-        value_lines.push(self.divider_line(area.width as usize));
+        value_lines.push(divider());
 
         (label_lines, value_lines)
-    }
-
-    fn author_lines(&self) -> Vec<Line<'_>> {
-        self.author_committer_lines(
-            &self.commit.author_name,
-            &self.commit.author_email,
-            &self.commit.author_date,
-        )
-    }
-
-    fn committer_lines(&self) -> Vec<Line<'_>> {
-        self.author_committer_lines(
-            &self.commit.committer_name,
-            &self.commit.committer_email,
-            &self.commit.committer_date,
-        )
     }
 
     fn author_committer_lines<'a>(
@@ -177,19 +170,9 @@ impl CommitDetail<'_> {
     }
 
     fn parents_line(&self) -> Line<'_> {
-        let mut spans = Vec::new();
-        let parents = &self.commit.parent_commit_hashes;
-        for (i, hash) in parents
-            .iter()
-            .map(|hash| hash.as_short_hash().fg(self.ctx.color_theme.detail_hash_fg))
-            .enumerate()
-        {
-            spans.push(hash);
-            if i < parents.len() - 1 {
-                spans.push(Span::raw(" "));
-            }
-        }
-        Line::from(spans)
+        let parents = self.commit.parent_commit_hashes.iter();
+        let short: Vec<&str> = parents.map(|hash| hash.as_short_hash()).collect();
+        Line::from(short.join(" ").fg(self.ctx.color_theme.detail_hash_fg))
     }
 
     // The labels of the commit list.
@@ -220,7 +203,7 @@ impl CommitDetail<'_> {
 
         let body_lines = self.commit.body.lines().map(|l| Line::raw(tabs_shown(l)));
 
-        lines.push(self.empty_line());
+        lines.push(Line::default());
         lines.extend(body_lines);
 
         lines
@@ -246,24 +229,12 @@ impl CommitDetail<'_> {
             })
             .collect()
     }
-
-    fn empty_line(&self) -> Line<'_> {
-        Line::raw("")
-    }
-
-    fn divider_line(&self, width: usize) -> Line<'_> {
-        Line::from(divider(width, &self.ctx.color_theme))
-    }
 }
 
 fn is_author_committer_different(commit: &Commit) -> bool {
     commit.author_name != commit.committer_name
         || commit.author_email != commit.committer_email
         || commit.author_date != commit.committer_date
-}
-
-fn has_parent(commit: &Commit) -> bool {
-    !commit.parent_commit_hashes.is_empty()
 }
 
 #[cfg(test)]

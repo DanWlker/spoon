@@ -93,9 +93,6 @@ pub struct ColorTheme {
     #[default(SURFACE0)]
     pub diff_filler_bg: RatatuiColor,
 
-    #[default(MAUVE)]
-    pub help_block_title_fg: RatatuiColor,
-
     #[default(ROSEWATER)]
     pub virtual_cursor_fg: RatatuiColor,
     // quieter text: hints, placeholders, line numbers, summaries
