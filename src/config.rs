@@ -18,7 +18,7 @@ use crate::{
     git::SortCommit,
     graph::{GraphImageWidthMode, GraphStyle},
     keybind::KeyBind,
-    search::SearchTarget,
+    search::{OptionalSearchOptions, SearchOptions},
 };
 
 const XDG_CONFIG_HOME_ENV_NAME: &str = "XDG_CONFIG_HOME";
@@ -122,7 +122,7 @@ pub struct CoreConfig {
     pub git: CoreGitConfig,
     #[garde(skip)]
     #[nested]
-    pub search: CoreSearchConfig,
+    pub search: SearchOptions,
     #[garde(dive)]
     #[nested]
     pub external: CoreExternalConfig,
@@ -157,17 +157,6 @@ pub struct CoreGitConfig {
     pub mailmap: bool,
     // the tool `git mergetool` runs, its own `merge.tool` config when None
     pub merge_tool: Option<String>,
-}
-
-#[optional(derives = [Deserialize], attrs = [serde(deny_unknown_fields)])]
-#[derive(Debug, Clone, PartialEq, Eq, SmartDefault)]
-pub struct CoreSearchConfig {
-    #[default(SearchTarget::All)]
-    pub target: SearchTarget,
-    #[default = true]
-    pub smart_case: bool,
-    #[default = false]
-    pub fuzzy: bool,
 }
 
 #[optional(derives = [Deserialize], attrs = [serde(deny_unknown_fields)])]
@@ -336,6 +325,7 @@ pub enum InitialSelection {
 mod tests {
     use super::*;
     use crate::browse::Links;
+    use crate::search::SearchTarget;
 
     // A path that isn't UTF-8 was ignored, the default config loading in its place, and an empty
     // $XDG_CONFIG_HOME was taken as a relative directory.
@@ -376,7 +366,7 @@ mod tests {
                     mailmap: false,
                     merge_tool: None,
                 },
-                search: CoreSearchConfig {
+                search: SearchOptions {
                     target: SearchTarget::All,
                     smart_case: true,
                     fuzzy: false,
@@ -486,7 +476,7 @@ mod tests {
                     mailmap: true,
                     merge_tool: None,
                 },
-                search: CoreSearchConfig {
+                search: SearchOptions {
                     target: SearchTarget::Author,
                     smart_case: true,
                     fuzzy: true,
@@ -571,7 +561,7 @@ mod tests {
                     mailmap: false,
                     merge_tool: None,
                 },
-                search: CoreSearchConfig {
+                search: SearchOptions {
                     target: SearchTarget::All,
                     smart_case: true,
                     fuzzy: false,

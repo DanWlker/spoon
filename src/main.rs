@@ -176,7 +176,7 @@ fn run() -> Result<()> {
         launch,
     };
 
-    let search_options = Rc::new(std::cell::Cell::new((&core_config.search).into()));
+    let search_options = Rc::new(std::cell::Cell::new(core_config.search));
     let ctx = Rc::new(context::AppContext {
         keybind,
         core_config,

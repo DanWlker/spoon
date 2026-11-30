@@ -1,4 +1,6 @@
 use serde::Deserialize;
+use smart_default::SmartDefault;
+use umbra::optional;
 
 // How a search went, shown in the status line on every page; `index` is 0 while the selected row
 // isn't a match.
@@ -122,22 +124,17 @@ impl SearchKind {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+// The options of every search: the `[core.search]` table of the config, which the app starts
+// with, then toggled while typing any search, see `AppContext::search_options`.
+#[optional(derives = [Deserialize], attrs = [serde(deny_unknown_fields)], visibility = pub)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, SmartDefault)]
 pub struct SearchOptions {
+    #[default(SearchTarget::All)]
     pub target: SearchTarget,
+    #[default = true]
     pub smart_case: bool,
+    #[default = false]
     pub fuzzy: bool,
-}
-
-// As configured, which the app starts with, see `AppContext::search_options`.
-impl From<&crate::config::CoreSearchConfig> for SearchOptions {
-    fn from(config: &crate::config::CoreSearchConfig) -> Self {
-        SearchOptions {
-            target: config.target,
-            smart_case: config.smart_case,
-            fuzzy: config.fuzzy,
-        }
-    }
 }
 
 impl SearchOptions {

@@ -1376,11 +1376,16 @@ mod tests {
             GraphImageWidthMode::Compact,
             image_protocol,
         );
+        // case-sensitive, as these tests search and toggle it
+        let options = SearchOptions {
+            smart_case: false,
+            ..Default::default()
+        };
         let mut state = CommitListState::new(
             &repository,
             graph_image_manager,
             Dimming::None,
-            Default::default(),
+            Rc::new(Cell::new(options)),
             0,
         );
         state.update_height(subjects.len());

@@ -30,7 +30,7 @@ pub fn test_ctx_of(color_theme: ColorTheme, ui_config: UiConfig) -> Rc<AppContex
     let core_config = CoreConfig::default();
     Rc::new(AppContext {
         keybind: KeyBind::new(None),
-        search_options: Rc::new(std::cell::Cell::new((&core_config.search).into())),
+        search_options: Rc::new(std::cell::Cell::new(core_config.search)),
         core_config,
         ui_config,
         color_theme,
