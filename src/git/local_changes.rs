@@ -178,18 +178,21 @@ impl Repository {
 pub enum Entry<'a> {
     Dir(&'a str),
     File(&'a str),
+    // a file and a folder of the path, one replacing the other: git's commands on the path act on
+    // both, see `RowKind::Replaced`
+    FileAndDir(&'a str),
 }
 
 impl<'a> Entry<'a> {
     pub fn path(self) -> &'a str {
         match self {
-            Entry::Dir(path) | Entry::File(path) => path,
+            Entry::Dir(path) | Entry::File(path) | Entry::FileAndDir(path) => path,
         }
     }
 }
 
 // The .gitignore line matching only `path` from the top: the characters git reads as a pattern
-// escaped, and a directory ending with "/".
+// escaped, and a directory ending with "/"; a file and a folder of the path both, without it.
 fn gitignore_pattern(entry: Entry) -> String {
     let mut pattern = String::from("/");
     for c in entry.path().chars() {

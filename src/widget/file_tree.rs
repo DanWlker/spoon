@@ -123,6 +123,11 @@ impl FileTreeState {
         self.tree.file_index(path)
     }
 
+    // The file or directory at `path`, see `FileTree::entry`.
+    pub fn entry<'p>(&self, path: &'p str) -> Entry<'p> {
+        self.tree.entry(path)
+    }
+
     pub fn rows(&self) -> &[FileTreeRow] {
         &self.rows
     }
@@ -349,7 +354,8 @@ impl FileTreeState {
             self.rebuilds += 1;
         }
         crate::background::drop_elsewhere(before);
-        self.guides = tree_guides(self.rows.iter().map(|r| (r.depth, r.is_dir())));
+        let view = self.view;
+        self.guides = tree_guides(self.rows.iter().map(|r| (r.depth, drawn_as_dir(r, view))));
         let start = visual_start.and_then(|path| self.rows.iter().position(|r| r.path == path));
         self.cursor.get_mut().set_visual_start(start);
         self.select_index(self.cursor());
@@ -488,10 +494,7 @@ impl TreeSelection {
         paths.sort_unstable();
         paths
             .into_iter()
-            .map(|path| match tree.tree.is_dir(path) {
-                true => Entry::Dir(path),
-                false => Entry::File(path),
-            })
+            .map(|path| tree.tree.entry(path))
             .collect()
     }
 }
@@ -547,7 +550,7 @@ impl CheckedFiles {
     pub fn row_checked(&self, row: &FileTreeRow) -> bool {
         match row.kind {
             RowKind::File(index) => self.contains(index),
-            RowKind::Root | RowKind::Dir => self
+            RowKind::Root | RowKind::Dir | RowKind::Replaced(_) => self
                 .counts
                 .get(&*row.path)
                 .is_some_and(|&(checked, total)| checked == total),
@@ -559,7 +562,8 @@ impl CheckedFiles {
         let check = !self.row_checked(row);
         let under: Vec<usize> = match row.kind {
             RowKind::File(index) => vec![index],
-            RowKind::Root | RowKind::Dir => (0..self.files.len())
+            // the file a folder stands for too, of its path, see `RowKind::Replaced`
+            RowKind::Root | RowKind::Dir | RowKind::Replaced(_) => (0..self.files.len())
                 .filter(|&i| self.files[i].1 && row.contains(tree_path(&self.files[i].0)))
                 .collect(),
         };
@@ -576,7 +580,8 @@ impl CheckedFiles {
             self.checked.retain(|index| !changed.contains(index));
         }
         for &index in &changed {
-            for dir in ancestors(tree_path(&self.files[index].0)) {
+            let path = tree_path(&self.files[index].0);
+            for dir in ancestors(path).chain([path]) {
                 if let Some(count) = self.counts.get_mut(dir) {
                     count.0 = if check { count.0 + 1 } else { count.0 - 1 };
                 }
@@ -602,7 +607,37 @@ impl CheckedFiles {
                 count.1 += 1;
             }
         }
+        // a file of a folder's path counts in the folder, whose row stands for it, see
+        // `RowKind::Replaced`; looked up once the folders are all counted
+        for (index, (path, shown)) in self.files.iter().enumerate() {
+            if let Some(count) = self.counts.get_mut(tree_path(path)).filter(|_| *shown) {
+                count.0 += usize::from(self.checked.contains(&index));
+                count.1 += 1;
+            }
+        }
     }
+}
+
+// Whether `row` is drawn as a folder in `view`, its fold marker its own: the folders and the root;
+// a file and a folder of one path is drawn as its path in the list, see `RowKind::Replaced`. The
+// indent markers and the drawing both ask it, so they line up.
+fn drawn_as_dir(row: &FileTreeRow, view: TreeView) -> bool {
+    row.is_dir() && !(view == TreeView::List && matches!(row.kind, RowKind::Replaced(_)))
+}
+
+// The mark of the row of a file and a folder of one path, see `RowKind::Replaced`, in the place of
+// a change letter.
+pub const REPLACED_MARK: &str = "⇄";
+
+// What the panel showing the row of a file and a folder of one path warns of them, by the change
+// letter of the file: which replaced which, see `RowKind::Replaced`.
+pub fn replaced_note(letter: &str) -> String {
+    let what = match letter {
+        "D" => "was a file, now a folder",
+        "A" | "?" => "was a folder, now a file",
+        _ => "a file and a folder",
+    };
+    format!("{REPLACED_MARK} {what}")
 }
 
 // The indent markers before each row of a tree, given as its depth and whether it shows a marker
@@ -811,18 +846,28 @@ pub fn render_tree(
                     theme,
                 )
             });
-            let Some(file) = row.file_index() else {
+            // a file and a folder of one path, marked where a file's change letter goes: a folder
+            // in the tree, a path in the list
+            let replaced = matches!(row.kind, RowKind::Replaced(_));
+            let mark = || Span::raw(format!("{REPLACED_MARK} ")).fg(theme.status_warn_fg);
+            if drawn_as_dir(row, tree.view()) {
                 let mut line =
                     dir_line(row, &guide, tree.is_open(&row.path), search, options, theme);
+                if replaced {
+                    // after the fold marker
+                    line.spans.insert(2, mark());
+                }
                 if let Some(check) = check {
                     line.spans.insert(1, check);
                 }
                 return line;
-            };
+            }
             let mut spans = vec![guide_span(&guide, theme)];
             spans.extend(check);
-            if let Some(symbol) = symbol(file) {
-                spans.extend([change_span(symbol, theme), Span::raw(" ")]);
+            match row.file_index().and_then(&symbol) {
+                Some(symbol) => spans.extend([change_span(symbol, theme), Span::raw(" ")]),
+                None if replaced => spans.push(mark()),
+                None => {}
             }
             spans.extend(highlighted_text(
                 &row.name,
@@ -1004,6 +1049,35 @@ mod tests {
         assert!(!checked.row_checked(&row(ROOT_PATH)));
         checked.toggle(&row(ROOT_PATH));
         assert_eq!(checked.len(), 3);
+    }
+
+    // The row of a file and a folder of one path checks the file too, and is checked only once
+    // both are: it showed checked with the file under it checked alone, the deletion of the file
+    // left out of a stash.
+    #[test]
+    fn test_checked_file_and_folder_of_one_path() {
+        let paths = ["a", "a/b"];
+        let state = FileTreeState::new(
+            FileTree::new(paths),
+            Folders::Open,
+            Root::Shown,
+            TreeView::Tree,
+        );
+        let row = |path: &str| {
+            state
+                .rows()
+                .iter()
+                .find(|r| *r.path == *path)
+                .unwrap()
+                .clone()
+        };
+        let mut checked = CheckedFiles::new(paths.map(|p| (p.to_string(), p == "a/b")));
+        assert!(!checked.row_checked(&row("a")));
+        checked.toggle(&row("a"));
+        assert!(checked.contains(0) && checked.contains(1));
+        assert!(checked.row_checked(&row("a")));
+        checked.toggle(&row("a/b"));
+        assert!(!checked.row_checked(&row("a")));
     }
 
     #[test]
@@ -1223,6 +1297,54 @@ mod tests {
         );
         let x = (0..20).find(|&x| buf[(x, 0)].symbol() == "a").unwrap();
         assert_eq!(buf[(x, 0)].bg, ctx.color_theme.list_match_bg);
+    }
+
+    // The row of a file and a folder of one path is marked ⇄ in the place of a change letter, in
+    // the warning color, as a folder in the tree and as a path in the list.
+    #[test]
+    fn test_file_and_folder_of_one_path_marked() {
+        let ctx = crate::test_support::ui::test_ctx();
+        for (view, row) in [(TreeView::Tree, 0), (TreeView::List, 0)] {
+            let tree = FileTreeState::new(
+                FileTree::new(["a", "a/b"]),
+                Folders::Open,
+                Root::Hidden,
+                view,
+            );
+            let area = Rect::new(0, 0, 20, 2);
+            let mut buf = Buffer::empty(area);
+            let letters = |i: usize| Some(["D", "?"][i]);
+            render_tree(
+                &mut buf,
+                area,
+                Target::Unstaged,
+                &tree,
+                letters,
+                |_| false,
+                TreeCursor::Hidden,
+                "",
+                None,
+                &ctx,
+            );
+            let line: String = (0..area.width).map(|x| buf[(x, row)].symbol()).collect();
+            let at = (0..area.width).find(|&x| buf[(x, row)].symbol() == REPLACED_MARK);
+            let at = at.unwrap_or_else(|| panic!("{view:?}: {line:?}"));
+            assert_eq!(
+                buf[(at, row)].fg,
+                ctx.color_theme.status_warn_fg,
+                "{view:?}"
+            );
+            assert!(
+                line.contains(&format!("{REPLACED_MARK} a")),
+                "{view:?}: {line:?}"
+            );
+            // in the list, lined up with the letters of the other rows: it was left of them, its
+            // guide a folder's
+            if view == TreeView::List {
+                let letter = (0..area.width).find(|&x| buf[(x, 1)].symbol() == "?");
+                assert_eq!(letter, Some(at), "{view:?}");
+            }
+        }
     }
 
     #[test]

@@ -716,6 +716,115 @@ fn test_ignore_picked_files_of_the_details_from_the_root_row() {
     ]);
 }
 
+// A repository whose file `a` was replaced by a folder `a` holding `a/b`, uncommitted; or, `back`,
+// whose folder `a` holding `a/b` was replaced by a file `a`.
+fn replaced_repository(dir: &Path, back: bool) -> PathBuf {
+    let path = repository(dir);
+    let (before, after) = match back {
+        false => ("a", "a/b"),
+        true => ("a/b", "a"),
+    };
+    if let Some((folder, _)) = before.split_once('/') {
+        std::fs::create_dir(path.join(folder)).unwrap();
+    }
+    std::fs::write(path.join(before), "x\n").unwrap();
+    git(&path, &["add", before]);
+    git(&path, &["commit", "-q", "-m", "before"]);
+    match back {
+        false => std::fs::remove_file(path.join("a")).unwrap(),
+        true => std::fs::remove_dir_all(path.join("a")).unwrap(),
+    }
+    if let Some((folder, _)) = after.split_once('/') {
+        std::fs::create_dir(path.join(folder)).unwrap();
+    }
+    std::fs::write(path.join(after), "y\n").unwrap();
+    path
+}
+
+// A file deleted and a folder made in its place are one row, marked, acted on as both: they were a
+// file row and a folder row of the same path, which picked each other, and discarding the file row
+// deleted the new files of the folder, the popup saying only "a".
+#[test]
+fn test_file_replaced_by_a_folder_is_one_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = replaced_repository(dir.path(), false);
+    let mut harness = Harness::new(
+        &path,
+        Launch {
+            page: StartPage::LocalChanges,
+            ..launch()
+        },
+    );
+    let staged = path.clone();
+    harness.run(vec![
+        screen(|screen| {
+            assert_eq!(screen.matches("⇄ a").count(), 1, "{screen}");
+            assert!(!screen.contains("D a"), "{screen}");
+        }),
+        keys("j"),
+        screen(|screen| assert!(screen.contains("⇄ was a file, now a folder"), "{screen}")),
+        keys("d"),
+        screen(|screen| {
+            let back = "a goes back to being a file: the folder and the files in it are deleted";
+            assert!(screen.contains(back), "{screen}");
+        }),
+        keys("esc space"),
+        check(move |_| {
+            let staged = git(&staged, &["diff", "--cached", "--name-status"]);
+            assert_eq!(staged, "D\ta\nA\ta/b\n");
+        }),
+    ]);
+}
+
+// A folder deleted and a file made in its place are one row too; ignoring it ignores the file and
+// the folder alike, "/a": as a folder, "/a/" left the new file out.
+#[test]
+fn test_folder_replaced_by_a_file_is_one_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = replaced_repository(dir.path(), true);
+    let mut harness = Harness::new(
+        &path,
+        Launch {
+            page: StartPage::LocalChanges,
+            ..launch()
+        },
+    );
+    let ignored = path.clone();
+    harness.run(vec![
+        keys("j"),
+        screen(|screen| {
+            assert!(screen.contains("⇄ a"), "{screen}");
+            assert!(screen.contains("⇄ was a folder, now a file"), "{screen}");
+        }),
+        keys("i"),
+        check(move |_| {
+            let content = std::fs::read_to_string(ignored.join(".gitignore")).unwrap();
+            assert_eq!(content, "/a\n");
+        }),
+    ]);
+}
+
+// A commit replacing a file with a folder shows them as one row in the details, the tab line
+// saying which replaced which.
+#[test]
+fn test_commit_replacing_a_file_with_a_folder_is_one_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = replaced_repository(dir.path(), false);
+    git(&path, &["add", "-A"]);
+    git(&path, &["commit", "-q", "-m", "replaced"]);
+    let mut harness = Harness::new(&path, launch());
+    harness.run(vec![
+        keys("4"),
+        screen(|screen| {
+            assert_eq!(screen.matches("⇄ a").count(), 1, "{screen}");
+            assert!(!screen.contains("D a"), "{screen}");
+        }),
+        // from the first file, b, up to the row of a
+        keys("k"),
+        screen(|screen| assert!(screen.contains("⇄ was a file, now a folder"), "{screen}")),
+    ]);
+}
+
 #[test]
 fn test_launch_on_local_changes() {
     let dir = tempfile::tempdir().unwrap();

@@ -1158,12 +1158,19 @@ impl<'a> DetailView<'a> {
             .chain(self.query().and_then(|q| q.indicator(self.tab_filter())))
             .chain(loading_note(loading))
             .collect();
+        // the selected row of a file and a folder of one path, on the changes tab
+        let replaced = match self.tab {
+            DetailTab::Changes => self.changes_state.replaced_note(),
+            DetailTab::Info | DetailTab::Files => None,
+        };
+        let warnings: Vec<&str> = replaced.iter().map(String::as_str).collect();
         let detail_area = panel_area;
         match &self.compare {
             // the panel 3, like the tabs
             Comparing::Shown(compare) => render_compare_title(
                 &format!("[3] {}", compare.title()),
                 focused,
+                &warnings,
                 notes,
                 &self.ctx.color_theme,
                 detail_area,
@@ -1173,6 +1180,7 @@ impl<'a> DetailView<'a> {
                 let titles = render_tab_titles(
                     self.tab,
                     focused,
+                    &warnings,
                     notes,
                     &self.ctx.color_theme,
                     detail_area,
@@ -1326,7 +1334,7 @@ impl<'a> DetailView<'a> {
             .into_iter()
             .filter_map(|entry| match entry {
                 Entry::File(path) => Some(path),
-                Entry::Dir(_) => None,
+                Entry::Dir(_) | Entry::FileAndDir(_) => None,
             })
             .collect()
     }
@@ -1358,7 +1366,7 @@ impl<'a> DetailView<'a> {
     fn selected_file(&self) -> Option<&str> {
         match self.selected_row()?.entry()? {
             Entry::File(path) => Some(path),
-            Entry::Dir(_) => None,
+            Entry::Dir(_) | Entry::FileAndDir(_) => None,
         }
     }
 

@@ -797,18 +797,13 @@ impl GitDialog {
     }
 
     // Discards changes on the local changes page, with `task` made from what is selected.
-    pub fn discard(prompt: String, task: GitTask) -> Self {
+    // `intro` says what is discarded.
+    pub fn discard(intro: Vec<String>, task: GitTask) -> Self {
         let kind = DialogKind::Prepared {
             task: Box::new(task),
             warning: "The changes are lost.",
         };
-        Self::with(
-            " Discard changes ",
-            "discard",
-            vec![prompt],
-            kind,
-            Form::default(),
-        )
+        Self::with(" Discard changes ", "discard", intro, kind, Form::default())
     }
 
     // Aborts the rebase, merge, cherry-pick or revert in progress.

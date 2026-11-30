@@ -36,8 +36,8 @@ use crate::{
         diff::{filler, Step, CONVERTED_DIFF},
         diff_pane::{register_diff_keys, DiffPane},
         file_tree::{
-            ancestors, find_next, render_tree, Entry, FileTreeState, Folders, Root, TreeCursor,
-            TreeSelection, TreeView,
+            ancestors, find_next, render_tree, replaced_note, Entry, FileTreeState, Folders, Root,
+            TreeCursor, TreeSelection, TreeView,
         },
         git_dialog::{CommitKind, CommitPreview, GitDialog, StashFile},
         style::{
@@ -419,7 +419,7 @@ impl<'a> LocalChangesState<'a> {
     pub fn selected_file(&self) -> Option<&str> {
         match self.selected_row()?.entry()? {
             Entry::File(path) => Some(path),
-            Entry::Dir(_) => None,
+            Entry::Dir(_) | Entry::FileAndDir(_) => None,
         }
     }
 
@@ -687,7 +687,24 @@ impl<'a> LocalChangesState<'a> {
         let Some(task) = self.discard_task()? else {
             return Ok(());
         };
-        let dialog = GitDialog::discard(format!("Discard {target} {path}"), task);
+        let mut intro = vec![format!("Discard {target} {path}")];
+        // a file and a folder of one path, see `RowKind::Replaced`: the one before comes back, the
+        // other goes, with all in it
+        if !self.is_diff_focused() {
+            let replaced = (self.target_files().into_iter())
+                .filter(|f| matches!(self.tree().entry(&f.path), Entry::FileAndDir(_)));
+            intro.extend(replaced.map(|f| match f.status {
+                LocalChangeStatus::Deleted => format!(
+                    "{} goes back to being a file: the folder and the files in it are deleted",
+                    f.path
+                ),
+                _ => format!(
+                    "{} goes back to being a folder: the file is deleted",
+                    f.path
+                ),
+            }));
+        }
+        let dialog = GitDialog::discard(intro, task);
         self.request = Some(Request::Dialog(dialog));
         Ok(())
     }
@@ -1997,6 +2014,14 @@ impl<'a> LocalChangesState<'a> {
         self.tree().selected()
     }
 
+    // The warning of the selected row of a file and a folder of one path, see `replaced_note`.
+    fn replaced_note(&self) -> Option<String> {
+        let crate::path_tree::RowKind::Replaced(file) = self.selected_row()?.kind else {
+            return None;
+        };
+        Some(replaced_note(self.files()[file].status.symbol()))
+    }
+
     // On another thread when the view set it up, see `restore`: a big diff would hold up the
     // screen; the one shown before is drawn meanwhile, and a key waits for it, see `load_stale_diff`.
     fn load_diff(&mut self) {
@@ -2344,7 +2369,10 @@ impl LocalChangesPanel<'_> {
         let diff_focused = self.focused && state.is_diff_focused();
         let notes = state.diff_query.indicator(None).into_iter();
         let notes = notes.chain(loading_note(state.pane.loading_since()));
-        let title = panel_title(&title, notes, diff_focused, &self.ctx.color_theme);
+        let replaced = state.replaced_note();
+        let warnings: Vec<&str> = replaced.iter().map(String::as_str).collect();
+        let theme = &self.ctx.color_theme;
+        let title = warned_panel_title(&title, &warnings, notes, diff_focused, theme);
         let search = state.diff_query.search();
         let inner = state.pane.render_panel(
             area,

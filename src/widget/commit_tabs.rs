@@ -10,7 +10,7 @@ use ratatui::{
     widgets::{Block, Borders, Padding, Paragraph, Widget},
 };
 
-use crate::path_tree::{FileTree, FileTreeRow};
+use crate::path_tree::{FileTree, FileTreeRow, RowKind};
 use crate::widget::tree_query::Toward;
 use crate::{
     background::{Cancel, Job},
@@ -23,14 +23,16 @@ use crate::{
     pointer::OnPicks,
     search::{SearchOptions, SearchOutcome},
     widget::style::{
-        focused_title, panel_title, placeholder, render_scrollbar, title_notes, tree_panel_width,
+        focused_title, placeholder, render_scrollbar, title_notes, tree_panel_width,
+        warned_panel_title,
     },
     widget::{
         diff::Step,
         diff_pane::DiffPane,
         file_text::{FileText, LineCursor},
         file_tree::{
-            render_tree, Entry, FileTreeState, Folders, Root, TreeCursor, TreeSelection, TreeView,
+            render_tree, replaced_note, Entry, FileTreeState, Folders, Root, TreeCursor,
+            TreeSelection, TreeView,
         },
         submodule::SubmodulePanel,
         tree_query::SearchDirection,
@@ -77,6 +79,7 @@ pub fn render_tab_titles(
     current: DetailTab,
     // false while the commit list has the focus
     focused: bool,
+    warnings: &[&str],
     notes: Vec<String>,
     theme: &ColorTheme,
     area: Rect,
@@ -96,7 +99,7 @@ pub fn render_tab_titles(
             }
         })
         .collect();
-    spans.extend(title_notes(&[], notes, theme));
+    spans.extend(title_notes(warnings, notes, theme));
     let area = Rect::new(area.x + 1, area.y, area.width.saturating_sub(1), 1);
     let mut x = area.x;
     let titles = DetailTab::ALL.iter().zip(&spans).map(|(tab, span)| {
@@ -114,12 +117,13 @@ pub fn render_tab_titles(
 pub fn render_compare_title(
     title: &str,
     focused: bool,
+    warnings: &[&str],
     notes: Vec<String>,
     theme: &ColorTheme,
     area: Rect,
     buf: &mut Buffer,
 ) {
-    let spans = panel_title(title, notes, focused, theme).spans;
+    let spans = warned_panel_title(title, warnings, notes, focused, theme).spans;
     let area = Rect::new(area.x + 1, area.y, area.width.saturating_sub(1), 1);
     Line::from(spans).render(area, buf);
 }
@@ -224,6 +228,14 @@ impl<'a> CommitChangesState<'a> {
         self.tree.selected()
     }
 
+    // The warning of the selected row of a file and a folder of one path, see `replaced_note`.
+    pub fn replaced_note(&self) -> Option<String> {
+        let RowKind::Replaced(file) = self.selected_row()?.kind else {
+            return None;
+        };
+        Some(replaced_note(self.files[file].symbol))
+    }
+
     // How the search for `query` went over the files, or the diff while it has the focus.
     pub fn search_outcome(&self, query: &str, options: SearchOptions) -> Option<SearchOutcome> {
         self.pane.search_outcome(query, options)
@@ -253,7 +265,7 @@ impl<'a> CommitChangesState<'a> {
         let path = if self.picked.is_empty() {
             match self.selected_row()?.entry()? {
                 Entry::File(path) => path,
-                Entry::Dir(_) => return None,
+                Entry::Dir(_) | Entry::FileAndDir(_) => return None,
             }
         } else {
             // a file of the tree, looked up by path, see `FileTree::file_index`
@@ -699,7 +711,7 @@ impl<'a> CommitFilesState<'a> {
         let path = if self.picked.is_empty() {
             match self.selected_row()?.entry()? {
                 Entry::File(path) => path,
-                Entry::Dir(_) => return None,
+                Entry::Dir(_) | Entry::FileAndDir(_) => return None,
             }
         } else {
             let path = self.picked.single_path()?;
@@ -1690,12 +1702,21 @@ mod tests {
         for focused in [true, false] {
             let area = Rect::new(0, 0, 60, 1);
             let mut buf = Buffer::empty(area);
-            render_tab_titles(DetailTab::Changes, focused, vec![], &theme, area, &mut buf);
+            render_tab_titles(
+                DetailTab::Changes,
+                focused,
+                &[],
+                vec![],
+                &theme,
+                area,
+                &mut buf,
+            );
             let row: String = (0..area.width).map(|x| buf[(x, 0)].symbol()).collect();
             let x = row.find("[4] Changes").unwrap() as u16;
             // the same title drawn like the other panels'
             let mut expected = Buffer::empty(area);
-            panel_title("[4] Changes", [], focused, &theme).render(area, &mut expected);
+            crate::widget::style::panel_title("[4] Changes", [], focused, &theme)
+                .render(area, &mut expected);
             assert_eq!(buf[(x, 0)], expected[(1, 0)], "focused: {focused}");
         }
     }

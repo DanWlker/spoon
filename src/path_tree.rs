@@ -27,6 +27,11 @@ pub enum RowKind {
     Dir,
     // a file, by its index in the paths the tree was built from
     File(usize),
+    // a folder with the path of a file, by the file's index: one replacing the other, like a file
+    // deleted and a folder made in its place, or the other way round. The two can't be told apart
+    // by their path, nor acted on one without the other (see `Entry::FileAndDir`), so they are one
+    // row, the folder's, its files under it.
+    Replaced(usize),
 }
 
 // The path of the row standing for the whole repository: git's pathspec for the top directory.
@@ -55,7 +60,7 @@ impl FileTreeRow {
     pub fn file_index(&self) -> Option<usize> {
         match self.kind {
             RowKind::File(index) => Some(index),
-            RowKind::Root | RowKind::Dir => None,
+            RowKind::Root | RowKind::Dir | RowKind::Replaced(_) => None,
         }
     }
 
@@ -65,6 +70,7 @@ impl FileTreeRow {
             RowKind::Root => None,
             RowKind::Dir => Some(Entry::Dir(&self.path)),
             RowKind::File(_) => Some(Entry::File(&self.path)),
+            RowKind::Replaced(_) => Some(Entry::FileAndDir(&self.path)),
         }
     }
 
@@ -87,6 +93,8 @@ struct DirNode {
     path: Arc<str>,
     dirs: BTreeMap<Arc<str>, DirNode>,
     files: Vec<FileNode>,
+    // the index of the file of its path, which it stands for too, see `RowKind::Replaced`
+    replaced: Option<usize>,
 }
 
 // A file of a tree, its name and full path, by its index in the paths the tree was built from.
@@ -141,16 +149,19 @@ impl FileTree {
         Some(file.index)
     }
 
-    // Whether `path` is a directory of the tree.
-    pub fn is_dir(&self, path: &str) -> bool {
+    // The file or directory of the tree at `path`, a file when it is no directory.
+    pub fn entry<'p>(&self, path: &'p str) -> Entry<'p> {
         let mut node: &DirNode = &self.root;
         for part in path.split('/') {
             let Some(dir) = node.dirs.get(part) else {
-                return false;
+                return Entry::File(path);
             };
             node = dir;
         }
-        true
+        match node.replaced {
+            Some(_) => Entry::FileAndDir(path),
+            None => Entry::Dir(path),
+        }
     }
 
     // The rows of the files for which `keep` is true and their directories, descending only into the
@@ -169,6 +180,15 @@ impl FileTree {
     pub fn list_rows(&self, keep: impl Fn(&str) -> bool) -> Vec<FileTreeRow> {
         fn collect(node: &DirNode, keep: &impl Fn(&str) -> bool, rows: &mut Vec<FileTreeRow>) {
             for child in node.dirs.values() {
+                // the file of the folder's path, standing for both
+                if let Some(index) = child.replaced.filter(|_| keep(&child.path)) {
+                    rows.push(FileTreeRow {
+                        depth: 0,
+                        name: child.path.clone(),
+                        path: child.path.clone(),
+                        kind: RowKind::Replaced(index),
+                    });
+                }
                 collect(child, keep, rows);
             }
             let kept = node.files.iter().filter(|file| keep(&file.path));
@@ -201,9 +221,15 @@ pub fn path_contains(row_path: &str, path: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+// Sorts the files of each directory by name, and makes a file of a folder's path part of the
+// folder, see `RowKind::Replaced`.
 fn sort_files(node: &mut DirNode) {
     node.files.sort();
-    for child in node.dirs.values_mut() {
+    for (name, child) in &mut node.dirs {
+        let at = node.files.partition_point(|file| file.name < *name);
+        if node.files.get(at).is_some_and(|file| file.name == *name) {
+            child.replaced = Some(node.files.remove(at).index);
+        }
         sort_files(child);
     }
 }
@@ -220,21 +246,25 @@ fn collect_rows(
     let mut any_kept = false;
     for (name, child) in &node.dirs {
         let Some(rows) = rows.as_deref_mut() else {
-            if collect_rows(child, depth + 1, is_open, keep, None) {
+            let file_kept = child.replaced.is_some() && keep(&child.path);
+            if file_kept || collect_rows(child, depth + 1, is_open, keep, None) {
                 return true;
             }
             continue;
         };
         // its own row first, taken back when it has nothing kept
         let at = rows.len();
+        let kind = child.replaced.map_or(RowKind::Dir, RowKind::Replaced);
         rows.push(FileTreeRow {
             depth,
             name: name.clone(),
             path: child.path.clone(),
-            kind: RowKind::Dir,
+            kind,
         });
+        // shown for the file it stands for too
+        let file_kept = child.replaced.is_some() && keep(&child.path);
         let sink = is_open(&child.path).then_some(&mut *rows);
-        if collect_rows(child, depth + 1, is_open, keep, sink) {
+        if collect_rows(child, depth + 1, is_open, keep, sink) || file_kept {
             any_kept = true;
         } else {
             rows.truncate(at);
@@ -269,5 +299,51 @@ mod tests {
         assert_eq!(tree.file_index("b"), None);
         assert_eq!(tree.file_index("b/w.rs"), None);
         assert_eq!(tree.file_index("c/x.rs"), None);
+    }
+
+    // A file and a folder of one path, like a file deleted and a folder made in its place, are one
+    // row: the folder's, standing for the file too. They were a folder row and a file row of the
+    // same path, which picks and the commands on it couldn't tell apart.
+    #[test]
+    fn test_file_and_folder_of_one_path_are_one_row() {
+        use super::{Entry, FileTree, RowKind};
+        let shown = |tree: &FileTree| {
+            let rows = tree.rows(|_| true, |_| true);
+            let rows = rows.into_iter().map(|r| (r.path.to_string(), r.kind));
+            rows.collect::<Vec<_>>()
+        };
+        let listed = |tree: &FileTree| {
+            let rows = tree.list_rows(|_| true).into_iter();
+            rows.map(|r| (r.path.to_string(), r.kind))
+                .collect::<Vec<_>>()
+        };
+        // the file deleted listed first, as git status does, or after; a file replacing a folder
+        for (paths, file, child) in [
+            (["a", "a/b"], 0, 1),
+            (["a/b", "a"], 1, 0),
+            (["x/a", "x/a/b"], 0, 1),
+        ] {
+            let tree = FileTree::new(paths);
+            let dir = paths[file];
+            let row = |kind| (dir.to_string(), kind);
+            let under = |kind| (paths[child].to_string(), kind);
+            let rows = shown(&tree);
+            let at = rows.iter().position(|r| r.0 == dir).unwrap();
+            assert_eq!(rows[at], row(RowKind::Replaced(file)), "{paths:?}");
+            assert_eq!(rows[at + 1], under(RowKind::File(child)), "{paths:?}");
+            assert_eq!(rows.iter().filter(|r| r.0 == dir).count(), 1, "{paths:?}");
+            // in the list, its path is the file's row
+            let list = listed(&tree);
+            assert!(list.contains(&row(RowKind::Replaced(file))), "{list:?}");
+            assert!(list.contains(&under(RowKind::File(child))), "{list:?}");
+            // not a file on its own, and acted on as both
+            assert_eq!(tree.file_index(dir), None);
+            assert_eq!(tree.entry(dir), Entry::FileAndDir(dir));
+        }
+        // shown for the file alone passing the filter too
+        let tree = FileTree::new(["a", "a/b"]);
+        let rows = tree.rows(|_| true, |path| path == "a");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, RowKind::Replaced(0));
     }
 }
