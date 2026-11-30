@@ -1035,10 +1035,11 @@ impl CommitList<'_> {
             .enumerate()
             .map(|(i, commit_info)| {
                 let hash_fg = self.text_fg(commit_info, self.ctx.color_theme.list_hash_fg);
-                let hash = commit_info.commit.commit_hash.as_short_hash();
+                // the short hash shown of the whole one searched, see `commit_matches`
+                let hash = &commit_info.commit.commit_hash;
                 let spans = highlighted_text(
-                    hash,
-                    hash.len(),
+                    hash.as_str(),
+                    hash.as_short_hash().len(),
                     Style::default().fg(hash_fg),
                     state.search_in(SearchTarget::Hash),
                     state.search_options(),
@@ -1107,8 +1108,9 @@ impl CommitList<'_> {
     }
 }
 
-// Whether the search matches the commit, in what it looks in: its subject, author, short hash or
-// refs (not stashes), read of the repository last, only when the others don't match.
+// Whether the search matches the commit, in what it looks in: its subject, author, whole hash (a
+// pasted one finds it, as in the blame and the timeline) or refs (not stashes), read of the
+// repository last, only when the others don't match.
 fn commit_matches(
     repository: &Repository,
     commit: &Commit,
@@ -1118,8 +1120,7 @@ fn commit_matches(
     let matches = |text: &str| name_matches(text, query, options);
     options.target.includes(SearchTarget::Subject) && matches(&commit.subject)
         || options.target.includes(SearchTarget::Author) && matches(&commit.author_name)
-        || options.target.includes(SearchTarget::Hash)
-            && matches(commit.commit_hash.as_short_hash())
+        || options.target.includes(SearchTarget::Hash) && matches(commit.commit_hash.as_str())
         || options.target.includes(SearchTarget::Ref)
             && repository
                 .refs(&commit.commit_hash)
@@ -2448,6 +2449,13 @@ mod tests {
             (SearchTarget::Ref, "ref-match", true),
             (SearchTarget::Ref, "abcdef0", false),
             (SearchTarget::Hash, "abcdef0", true),
+            // the whole hash, as the blame and the timeline search it: a pasted one finds it
+            (
+                SearchTarget::Hash,
+                "abcdef0123456789abcdef0123456789abcdef01",
+                true,
+            ),
+            (SearchTarget::Hash, "89abcdef01", true),
             (SearchTarget::Hash, "subject-match", false),
         ];
         for (target, query, expected) in cases {

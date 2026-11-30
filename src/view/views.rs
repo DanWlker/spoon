@@ -308,7 +308,7 @@ impl<'a> View<'a> {
         on_page!(self, view => view.refresh(), {})
     }
 
-    // What to show again once the repository is reloaded, None for views without the commit list.
+    // What to show again once the repository is reloaded, None while no page is shown.
     pub fn refresh_context(&self) -> Option<RefreshViewContext> {
         on_page!(self, view => Some(view.refresh_context()), None)
     }

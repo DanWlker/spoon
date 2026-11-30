@@ -194,9 +194,8 @@ impl<'a> LocalChangesView<'a> {
                 }
             }
             UserEvent::Edit => {
-                if let Err(err) = self.local_changes_state.request_edit() {
-                    self.tx.send(AppEvent::NotifyError(err));
-                }
+                let result = self.local_changes_state.request_edit();
+                self.after_action(result);
             }
             UserEvent::Commit => {
                 let result = self.local_changes_state.commit();
@@ -206,14 +205,12 @@ impl<'a> LocalChangesView<'a> {
             UserEvent::Abort => self.local_changes_state.request_abort(),
             UserEvent::Skip => self.local_changes_state.request_skip(),
             UserEvent::ToggleAmend => {
-                if let Err(err) = self.local_changes_state.toggle_amend() {
-                    self.tx.send(AppEvent::NotifyError(err));
-                }
+                let result = self.local_changes_state.toggle_amend();
+                self.after_action(result);
             }
             UserEvent::Stash => {
-                if let Err(err) = self.local_changes_state.start_stash() {
-                    self.tx.send(AppEvent::NotifyError(err));
-                }
+                let result = self.local_changes_state.start_stash();
+                self.after_action(result);
             }
             UserEvent::Search => {
                 self.local_changes_state.start_query();
@@ -236,9 +233,8 @@ impl<'a> LocalChangesView<'a> {
                 self.local_changes_state.adjust_diff_context(event)
             }
             UserEvent::Discard => {
-                if let Err(err) = self.local_changes_state.request_discard() {
-                    self.tx.send(AppEvent::NotifyError(err));
-                }
+                let result = self.local_changes_state.request_discard();
+                self.after_action(result);
             }
             UserEvent::FocusPanel(1) => {
                 self.local_changes_state

@@ -389,18 +389,17 @@ impl TimelineView {
                 && (v.pane.loading_since().is_some()
                     || v.pane.diff().is_some_and(|d| !d.hunks.is_empty()))
         };
-        // the main action in the diff
-        register_apply_key(k, |v| v.pane.is_focused().then_some(&v.pane));
+        // the main action in the diff, and its own keys
+        fn pane(v: &TimelineView) -> Option<&DiffPane> {
+            v.pane.is_focused().then_some(&v.pane)
+        }
+        register_apply_key(k, pane);
         k.add(
             &[OlderCommit, NewerCommit],
             "older/newer commit",
             "Select the older/newer commit, from the diff too",
         );
-        register_diff_keys(
-            k,
-            |v| v.pane.is_focused().then_some(&v.pane),
-            |v| v.ctx.diff_context.get(),
-        );
+        register_diff_keys(k, pane, |v| v.ctx.diff_context.get());
         register_file_text_keys(k, diff, diff);
         k.add(&[NavigateLeft], "back", "Into the diff/back out of it")
             .when(move |v| diff(v) && !v.pane.can_switch_side(NavigateLeft));
