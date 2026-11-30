@@ -184,7 +184,7 @@ pub fn conflict_side(
                 .flatten()
                 .map(|summary| summary.trim().to_string());
             SideContent::Submodule(
-                summary.unwrap_or_else(|| object.get(..7).unwrap_or(&object).into()),
+                summary.unwrap_or_else(|| CommitHash::from(object.as_str()).as_short_hash().into()),
             )
         }
         "120000" => SideContent::Symlink(blob()?),

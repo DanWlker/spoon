@@ -54,8 +54,9 @@ pub use task::{
 pub struct CommitHash(std::sync::Arc<str>);
 
 impl CommitHash {
+    // Its first 7 characters, all of a shorter one.
     pub fn as_short_hash(&self) -> &str {
-        &self.0[0..7]
+        self.0.get(..7).unwrap_or(&self.0)
     }
 
     pub fn as_str(&self) -> &str {
@@ -107,19 +108,19 @@ pub enum Ref {
 impl Ref {
     pub fn name(&self) -> &str {
         match self {
-            Ref::Tag { name, .. } => name,
-            Ref::Branch { name, .. } => name,
-            Ref::RemoteBranch { name, .. } => name,
-            Ref::Stash { name, .. } => name,
+            Ref::Tag { name, .. }
+            | Ref::Branch { name, .. }
+            | Ref::RemoteBranch { name, .. }
+            | Ref::Stash { name, .. } => name,
         }
     }
 
     pub fn target(&self) -> &CommitHash {
         match self {
-            Ref::Tag { target, .. } => target,
-            Ref::Branch { target, .. } => target,
-            Ref::RemoteBranch { target, .. } => target,
-            Ref::Stash { target, .. } => target,
+            Ref::Tag { target, .. }
+            | Ref::Branch { target, .. }
+            | Ref::RemoteBranch { target, .. }
+            | Ref::Stash { target, .. } => target,
         }
     }
 
@@ -553,10 +554,16 @@ impl Repository {
 
     // The remotes, local branches and their upstreams, to fetch, pull and push with.
     pub fn remote_info(&self) -> RemoteInfo {
-        // the remotes and the settings of pulling, in one call
+        // the remotes and the settings of pulling, in one call, the booleans as git reads them
         let pattern = r"^(remote\..*\.url|pull\.rebase|rebase\.autostash|merge\.autostash)$";
-        let config =
-            git_output(&self.path, &["config", "-z", "--get-regexp", pattern]).unwrap_or_default();
+        let args = [
+            "config",
+            "-z",
+            "--type=bool-or-str",
+            "--get-regexp",
+            pattern,
+        ];
+        let config = git_output(&self.path, &args).unwrap_or_default();
         let mut remotes = vec![];
         let mut settings = FxHashMap::default();
         for entry in config.split('\0').filter(|e| !e.is_empty()) {
@@ -628,9 +635,10 @@ impl Repository {
         }
     }
 
-    // A git config value of the repository, None when it is not set.
+    // A git config value of the repository, None when it is not set; a boolean as git reads it,
+    // "true" or "false", see `parse_git_bool`.
     pub fn config(&self, key: &str) -> Option<String> {
-        git_output(&self.path, &["config", "--get", key])
+        git_output(&self.path, &["config", "--type=bool-or-str", "--get", key])
             .ok()
             .map(|v| v.trim().to_string())
     }
@@ -653,11 +661,12 @@ impl Repository {
     }
 }
 
-// A boolean as git reads it in its config, None when it isn't one.
+// A boolean of git's config as git gave it (`--type=bool-or-str`), None for another value: git
+// reads them, "yes", "on", any number or a key alone, see the project's rule on git's files.
 pub fn parse_git_bool(value: &str) -> Option<bool> {
-    match value.to_ascii_lowercase().as_str() {
-        "true" | "yes" | "on" | "1" => Some(true),
-        "false" | "no" | "off" | "0" | "" => Some(false),
+    match value {
+        "true" => Some(true),
+        "false" => Some(false),
         _ => None,
     }
 }
@@ -782,6 +791,30 @@ mod tests {
         git.commit("fifth", "2024-01-05");
         git_output(path, &["branch", "topic"]).unwrap();
         assert_eq!(unmerged(&["topic"]), Vec::<String>::new());
+    }
+
+    // The settings are read as git reads them, asked of it: a boolean may be any number, and a
+    // key alone true; `merge.autostash = 2` read as unset didn't offer to stash.
+    #[test]
+    fn test_settings_read_as_git_reads_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let git = crate::test_support::git::GitRepository::new(path);
+        git.init();
+        git.commit("init", "2024-01-01");
+        let config = |args: &[&str]| git_output(path, &[&["config"], args].concat()).unwrap();
+        config(&["merge.autostash", "2"]);
+        config(&["rebase.autostash", "off"]);
+        config(&["pull.rebase", "merges"]);
+        config(&["merge.ff", "only"]);
+        config(&["commit.gpgSign", "yes"]);
+        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let info = repository.remote_info();
+        assert!(info.merge_auto_stash && !info.rebase_auto_stash && info.pull_rebase);
+        assert_eq!(repository.config("merge.ff").as_deref(), Some("only"));
+        assert_eq!(repository.config_bool("commit.gpgSign"), Some(true));
+        config(&["merge.ff", "No"]);
+        assert_eq!(repository.config("merge.ff").as_deref(), Some("false"));
     }
 
     #[test]

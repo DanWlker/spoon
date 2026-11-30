@@ -4328,7 +4328,8 @@ mod tests {
 
     #[test]
     fn test_merge_type_follows_config() {
-        let dialog = GitDialog::merge("main", "feature".into(), "feature", Some("False"));
+        // as git reads merge.ff, see `Repository::config`
+        let dialog = GitDialog::merge("main", "feature".into(), "feature", Some("false"));
         assert_eq!(args(&dialog), "merge --no-ff --no-edit feature");
         let dialog = GitDialog::merge("main", "feature".into(), "feature", Some("only"));
         assert_eq!(args(&dialog), "merge --ff-only feature");

@@ -218,7 +218,8 @@ pub fn links(
     let mut links = vec![];
     let mut error = None;
     for remote in remotes {
-        // read for each remote, not each page: `get-url` rewrites it by `url.*.insteadOf`
+        // read for each remote, not each page: `get-url` rewrites it by `url.*.insteadOf`, and no
+        // command gives several remotes' URLs so; a git each, on a key, for the few remotes
         let url = repository.remote_url(&remote);
         // each page its host links to, like a branch's on one without pull requests
         for (label, page) in &pages {
@@ -288,28 +289,57 @@ fn web_link(url: &str, services: &FxHashMap<String, Forge>, page: &Page) -> Resu
         Page::File { commit, path, .. } => (commit.as_str(), "", path.as_str()),
         Page::Repo => ("", "", ""),
     };
-    let link = pattern
-        .replace("{base}", &base)
-        .replace("{hash}", hash)
-        .replace("{branch}", &encode(name))
-        .replace("{tag}", &encode(name))
-        .replace("{path}", &encode(path));
+    let name = encode(name);
+    let values = [
+        ("base", base.as_str()),
+        ("hash", hash),
+        ("branch", &name),
+        ("tag", &name),
+        ("path", &encode(path)),
+    ];
+    let link = fill(pattern, &values);
     // the selected lines, where the host's links can point at them
     let fragment = match page {
         Page::File {
             lines: Some(selected),
             ..
-        } => match (&links.line, &links.lines) {
-            (Some(line), _) if selected.start() == selected.end() => line.clone(),
-            (_, Some(lines)) => lines.clone(),
-            (Some(line), None) => line.clone(),
-            (None, None) => String::new(),
+        } => {
+            let pattern = match (&links.line, &links.lines) {
+                (Some(line), _) if selected.start() == selected.end() => line.as_str(),
+                (_, Some(lines)) => lines.as_str(),
+                (Some(line), None) => line.as_str(),
+                (None, None) => "",
+            };
+            let (start, end) = (selected.start().to_string(), selected.end().to_string());
+            fill(pattern, &[("start", &start), ("end", &end)])
         }
-        .replace("{start}", &selected.start().to_string())
-        .replace("{end}", &selected.end().to_string()),
         _ => String::new(),
     };
     Ok(link + &fragment)
+}
+
+// `pattern` with each `{key}` of `values` put in its place, in one pass: a value holding a
+// placeholder, like a remote's URL, which git takes as any text, stays as it is.
+fn fill(pattern: &str, values: &[(&str, &str)]) -> String {
+    let mut filled = String::with_capacity(pattern.len());
+    let mut rest = pattern;
+    while let Some(at) = rest.find('{') {
+        filled.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        let value = values.iter().find_map(|(key, value)| {
+            let after = rest.strip_prefix(key)?.strip_prefix('}')?;
+            Some((after, value))
+        });
+        match value {
+            Some((after, value)) => {
+                filled.push_str(value);
+                rest = after;
+            }
+            None => filled.push('{'),
+        }
+    }
+    filled.push_str(rest);
+    filled
 }
 
 // Where a remote's repository is on its web host: the scheme of the pages, the host with its port
@@ -448,6 +478,26 @@ mod tests {
         assert_eq!(parsed("/srv/git/r.git"), None);
         assert_eq!(parsed("../r"), None);
         assert_eq!(parsed("file:///srv/git/r.git"), None);
+    }
+
+    // A placeholder in the remote's URL, which git takes as any other text, stays as it is: the
+    // file's path was put in place of a `{path}` there.
+    #[test]
+    fn test_placeholder_in_the_remote_url_stays() {
+        let page = Page::File {
+            commit: "abc".into(),
+            path: "src/a.rs".into(),
+            lines: None,
+        };
+        let link = web_link(
+            "https://github.com/o/{path}.git",
+            &FxHashMap::default(),
+            &page,
+        );
+        assert_eq!(
+            link.unwrap(),
+            "https://github.com/o/{path}/blob/abc/src/a.rs"
+        );
     }
 
     #[test]

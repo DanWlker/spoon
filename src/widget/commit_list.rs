@@ -1128,7 +1128,7 @@ fn commit_matches(
 }
 
 // `text` cut to `width` with an ellipsis, what `search` matches in it highlighted, as everywhere.
-fn highlighted_cut(
+pub fn highlighted_cut(
     text: &str,
     width: usize,
     style: Style,

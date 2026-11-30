@@ -9,7 +9,6 @@ use ratatui::{
     Frame,
 };
 use rustc_hash::FxHashMap;
-use unicode_width::UnicodeWidthStr;
 
 use crate::{
     background::{Job, Loads},
@@ -27,10 +26,12 @@ use crate::{
     },
     widget::tree_query::{type_query, typing_keys},
     widget::{
-        commit_list::{format_date, ELLIPSIS},
+        commit_list::{format_date, highlighted_cut},
         diff::Step,
         file_text::{FileText, LineCursor},
-        style::{choice_arrows, loading_note, mark_selected_bar, panel_block, panel_title},
+        style::{
+            choice_arrows, loading_note, mark_selected_bar, panel_block, panel_title, shown_width,
+        },
         tree_query::{
             find_around, highlighted_text, name_matches, QueryKind, SearchDirection, TreeQuery,
         },
@@ -172,12 +173,10 @@ impl BlameView {
                 )
             })
             .collect();
+        // as drawn, a tab four columns, see `highlighted_cut`
         let widest = |f: fn(&BlameLabel) -> &String| {
-            self.labels
-                .values()
-                .map(|l| f(l).width())
-                .max()
-                .unwrap_or(0)
+            let width = |text: &String| text.chars().map(shown_width).sum::<usize>();
+            self.labels.values().map(|l| width(f(l))).max().unwrap_or(0)
         };
         self.author_width = widest(|l| &l.author).min(AUTHOR_WIDTH);
         self.date_width = widest(|l| &l.date);
@@ -712,17 +711,18 @@ impl BlameView {
                 continue;
             }
             let BlameLabel { author, date } = &self.labels[commit];
-            // cut and padded to the width, as the commit list cuts names
-            let author = console::truncate_str(author, author_width, ELLIPSIS);
-            let author = console::pad_str(&author, author_width, console::Alignment::Left, None);
             let options = ctx.search_options.get();
             let text = |text: &str, shown: usize, fg| {
                 highlighted_text(text, shown, Style::default().fg(fg), search, options, theme)
             };
             let mut spans = text(commit.as_str(), SHORT_HASH_WIDTH, theme.list_hash_fg);
             spans.push(Span::raw(" "));
-            spans.extend(text(&author, author.len(), theme.list_name_fg));
-            spans.push(Span::raw(" "));
+            // cut and padded to the width, as the commit list cuts names
+            let style = Style::default().fg(theme.list_name_fg);
+            let author = highlighted_cut(author, author_width, style, search, options, theme);
+            let used: usize = author.iter().map(Span::width).sum();
+            spans.extend(author);
+            spans.push(Span::raw(" ".repeat(author_width.saturating_sub(used) + 1)));
             spans.extend(text(date, date.len(), theme.list_date_fg));
             let line = Line::from(spans);
             buf.set_line(gutter.x, y, &line, gutter.width);
@@ -1067,6 +1067,56 @@ mod tests {
     }
 
     // A search's matches look the same in the blame's commits and the timeline's as everywhere.
+    // The dates line up under authors of any name, as names are measured and cut as drawn, a tab
+    // four columns, like the commit list's: a tab in one pushed its date out of the column.
+    #[test]
+    fn test_dates_line_up_under_any_author() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let repo = GitRepository::new(path);
+        repo.init();
+        let commit = |author: &str, content: &str, date: &str| {
+            fs::write(path.join("a"), content).unwrap();
+            repo.add(&["a"]);
+            let date = format!("{date}T00:00:00+0000");
+            let output = crate::git::git_command()
+                .args(["commit", "-q", "-m", "c"])
+                .env("GIT_AUTHOR_NAME", author)
+                .env("GIT_AUTHOR_DATE", &date)
+                .env("GIT_COMMITTER_DATE", &date)
+                .current_dir(path)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        commit("Ann\tLee", "one\n", "2024-01-01");
+        commit("Bob", "one\ntwo\n", "2024-01-02");
+        let head = CommitHash::from(repo.rev_parse_head().as_str());
+        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let ec = EventController::without_terminal();
+        let mut view =
+            BlameView::new(&repository, &head, "a", None, test_ctx(), ec.sender()).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(100, 8)).unwrap();
+        let buf = terminal
+            .draw(|f| view.render(f, f.area()))
+            .unwrap()
+            .buffer
+            .clone();
+        // the cell of the date on a row of the lines, below the commit shown
+        let date_at = |y: u16| {
+            (0..100).find(|&x| buf[(x, y)].symbol() == "2" && buf[(x + 1, y)].symbol() == "0")
+        };
+        let row = |y: u16| (0..100).map(|x| buf[(x, y)].symbol()).collect::<String>();
+        let rows: Vec<u16> = (4..8).filter(|&y| date_at(y).is_some()).collect();
+        assert_eq!(rows.len(), 2, "{:?}", (0..8).map(row).collect::<Vec<_>>());
+        assert_eq!(
+            date_at(rows[0]),
+            date_at(rows[1]),
+            "{:?}",
+            rows.iter().map(|&y| row(y)).collect::<Vec<_>>()
+        );
+    }
+
     #[test]
     fn test_matches_highlighted_like_everywhere() {
         let dir = tempfile::tempdir().unwrap();
