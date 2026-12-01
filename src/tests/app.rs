@@ -1442,7 +1442,7 @@ fn test_command_log_keys_like_everywhere() {
         keys("y"),
         check(|app| assert!(app.shell.app_status.pending_keys.is_empty())),
         keys("esc"),
-        // named the same over a diff, whose y copies at once
+        // named the same over a diff, where y y copies the lines
         keys("tab enter @"),
         overlay("log"),
         copy_named("yy"),
