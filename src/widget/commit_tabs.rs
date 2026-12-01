@@ -2280,38 +2280,3 @@ mod tests {
         Ok(())
     }
 }
-#[cfg(test)]
-mod probe_scan {
-    use super::*;
-    use crate::git::{Commit, Head};
-    #[test]
-    fn probe_diff_work_scan() {
-        let parent = CommitHash::from("p000000000000000000000000000000000000000");
-        let head = CommitHash::from("h000000000000000000000000000000000000000");
-        let commits = vec![
-            Commit { commit_hash: head.clone(), parent_commit_hashes: vec![parent.clone()], ..Default::default() },
-            Commit { commit_hash: parent, ..Default::default() },
-        ];
-        let repository = Repository::new(std::path::PathBuf::new(), crate::git::GitFiles::default(), commits, Default::default(), Head::None);
-        let changes: Vec<FileChange> = (0..100_000)
-            .map(|i| match i % 10 {
-                0 => FileChange::Move { from: format!("old/d{}/f{i}.rs", i % 100), to: format!("src/d{}/f{i}.rs", i % 100) },
-                _ => FileChange::Modify { path: format!("src/d{}/f{i}.rs", i % 100) },
-            })
-            .collect();
-        let files = CommitFiles::of(&changes, &Default::default(), TreeView::Tree);
-        let mut state = CommitChangesState::with_files(&repository, crate::test_support::ui::test_ctx(), None, head, files);
-        for (label, path) in [("file row", "src/d5/f5.rs"), ("top row", ":/")] {
-            state.update_tree(|t| t.select_path(path));
-            let mut best = std::time::Duration::MAX;
-            for _ in 0..10 {
-                state.pane.set_diff(None);
-                let t = std::time::Instant::now();
-                let work = state.diff_work(None);
-                best = best.min(t.elapsed());
-                drop(work);
-            }
-            eprintln!("PROBE {label}: {best:?} per move (best of 10)");
-        }
-    }
-}

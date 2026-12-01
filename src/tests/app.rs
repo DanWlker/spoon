@@ -916,6 +916,19 @@ fn test_continue_key_on_the_page_goes_on_with_the_rebase() {
     ]);
 }
 
+// D diffs two refs: three picked in the sidebar say so, rather than diffing two of them.
+#[test]
+fn test_diff_of_three_refs_picked_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path());
+    git(&path, &["branch", "third"]);
+    let mut harness = Harness::new(&path, launch());
+    harness.run(vec![
+        keys("1 j v j j v shift-d"),
+        check(|app| assert_notice(app, "Diff compares two refs, 3 are picked")),
+    ]);
+}
+
 #[test]
 fn test_launch_on_local_changes() {
     let dir = tempfile::tempdir().unwrap();

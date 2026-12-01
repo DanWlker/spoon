@@ -414,6 +414,31 @@ fn encode(text: &str) -> String {
 mod tests {
     use super::*;
 
+    // A link needs a remote, one on a web host: without one it says so.
+    #[test]
+    fn test_links_without_a_remote_are_refused() {
+        use crate::git::SortCommit;
+        use crate::test_support::git::GitRepository;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let repo = GitRepository::new(path);
+        repo.init();
+        repo.commit("init", "2024-01-01");
+        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let services = FxHashMap::default();
+        let refused = |target| links(&repository, &services, &target).unwrap_err();
+        let head = repository.head_commit().unwrap();
+        assert_eq!(
+            refused(LinkTarget::Commit(head)),
+            "There is no remote to link to"
+        );
+        let remote_branch = LinkTarget::RemoteBranch("nowhere/main".into());
+        assert_eq!(refused(remote_branch), "nowhere/main is on no remote");
+        let remote = LinkTarget::Remote("ghost".into());
+        assert_eq!(refused(remote), "The remote ghost has no URL");
+    }
+
     #[test]
     fn test_links_of_a_host_without_some_pages() {
         use crate::git::SortCommit;

@@ -190,6 +190,10 @@ mod tests {
     fn test_failing_clipboard_command() {
         let sh = |script: &str| ["sh", "-c", script].map(String::from).to_vec();
         assert!(copy_to_clipboard_custom("x".into(), &sh("cat >/dev/null")).is_ok());
+        assert_eq!(
+            copy_to_clipboard_custom("x".into(), &[]).unwrap_err(),
+            "No clipboard command specified"
+        );
         // one that isn't there says so, by its name
         let missing = ["nosuchcommand-spoon".to_string()];
         let err = copy_to_clipboard_custom("x".into(), &missing).unwrap_err();

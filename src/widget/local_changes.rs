@@ -4035,11 +4035,43 @@ mod tests {
         );
         assert!(state.editing_commit());
         assert_eq!(state.draft.message(), "second");
+        // the commit being edited stays amended
+        let refused = state.toggle_amend().unwrap_err();
+        assert!(refused.contains("being edited is amended"), "{refused}");
         // going on, amending stops
         git_stdout(repo_path, &["rebase", "--continue"]);
         state.reload();
         assert!(!state.editing_commit());
         assert!(state.draft.amend.is_none());
+        Ok(())
+    }
+
+    // Stashing the picked files, all hidden by the filter, stashes nothing: refused, rather than
+    // every file stashed.
+    #[test]
+    fn test_stash_of_picked_files_the_filter_hides_is_refused(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let repo_path = dir.path();
+        let git = GitRepository::new(repo_path);
+        git.init();
+        fs::write(repo_path.join("a.txt"), "a\n")?;
+        fs::write(repo_path.join("b.txt"), "b\n")?;
+        git.add(&["a.txt", "b.txt"]);
+        git.commit("c1", "2024-01-01");
+        fs::write(repo_path.join("a.txt"), "A\n")?;
+        fs::write(repo_path.join("b.txt"), "B\n")?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let mut state = LocalChangesState::load(&repository);
+        select_row(&mut state, "a.txt");
+        state.toggle_visual();
+        state.toggle_visual();
+        use ratatui::crossterm::event::KeyModifiers;
+        state.start_query();
+        state.type_query_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        state.type_query_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let refused = state.start_stash().unwrap_err();
+        assert_eq!(refused, "No local changes in the picked files");
         Ok(())
     }
 

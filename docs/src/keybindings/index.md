@@ -96,7 +96,7 @@ Git cannot ask for a password or passphrase meanwhile, so use a credential helpe
 | <kbd>Down/Up</kbd> <kbd>j/k</kbd>    | Move down/up                                       | `navigate_down` `navigate_up`                |
 | <kbd>J/K</kbd> <kbd>Shift-Down/Up</kbd>                       | Move down/up                                       | `select_down` `select_up`                    |
 | <kbd>g/G</kbd>                       | Go to top/bottom                                   | `go_to_top` `go_to_bottom`                   |
-| <kbd>Ctrl-f/b</kbd>                  | Scroll page down/up                                | `page_down` `page_up`                        |
+| <kbd>Ctrl-f/b</kbd> <kbd>PageDown/Up</kbd>                  | Scroll page down/up                                | `page_down` `page_up`                        |
 | <kbd>Ctrl-d/u</kbd>                  | Scroll half a page down/up, the selection moving as much, like vim | `half_page_down` `half_page_up`              |
 | <kbd>Ctrl-e/y</kbd>                  | Scroll down/up, the selection coming along once it would leave the view, like vim | `scroll_down` `scroll_up`                    |
 | <kbd>Left/Right</kbd> <kbd>h/l</kbd> | Fold/Unfold the selected merge commit              | `navigate_left` `navigate_right`             |
@@ -167,7 +167,7 @@ These keys are bound for the commit graph only: the local changes page uses <kbd
 | ------------------------------------ | ------------------------------- | ------------------------------- |
 | <kbd>Esc</kbd>  | Clear the picked commits, then the picked files, then the search or filter, then close commit details | `cancel` |
 | <kbd>Down/Up</kbd> <kbd>j/k</kbd>    | Scroll down/up                  | `navigate_down` `navigate_up`   |
-| <kbd>Ctrl-f/b</kbd>                  | Select the files page down/up; scroll the diff or preview page down/up while it has the focus; jump a page while selecting hunks or lines | `page_down` `page_up`           |
+| <kbd>Ctrl-f/b</kbd> <kbd>PageDown/Up</kbd>                  | Select the files page down/up; scroll the diff or preview page down/up while it has the focus; jump a page while selecting hunks or lines | `page_down` `page_up`           |
 | <kbd>Ctrl-d/u</kbd>                  | Scroll half a page down/up, the selection moving as much, like vim: the files, or the hunks or lines of the diff | `half_page_down` `half_page_up` |
 | <kbd>g/G</kbd>                       | Go to top/bottom                | `go_to_top` `go_to_bottom`      |
 | <kbd>J/K</kbd> <kbd>Shift-Down/Up</kbd>                       | Select older/newer commit       | `select_down` `select_up`       |
@@ -283,7 +283,7 @@ While files are picked, <kbd>Space</kbd>, <kbd>d</kbd> and <kbd>s</kbd> apply to
 | <kbd>J/K</kbd> <kbd>Shift-Down/Up</kbd>                                     | Move down/up     | `select_down` `select_up`        |
 | <kbd>g/G</kbd>                                     | Go to top/bottom | `go_to_top` `go_to_bottom`       |
 | <kbd>Ctrl-d/u</kbd>                                | Scroll half a page down/up, the selection moving as much, like vim | `half_page_down` `half_page_up` |
-| <kbd>Ctrl-f/b</kbd>                                | Scroll a page down/up | `page_down` `page_up`           |
+| <kbd>Ctrl-f/b</kbd> <kbd>PageDown/Up</kbd>                                | Scroll a page down/up | `page_down` `page_up`           |
 | <kbd>Ctrl-e/y</kbd>                                | Scroll down/up, the selection coming along once it would leave the view, like vim | `scroll_down` `scroll_up`        |
 | <kbd>Right/Left</kbd> <kbd>l/h</kbd>               | Open/Close node  | `navigate_right` `navigate_left` |
 | <kbd>]/[</kbd>                                     | Go to the next/previous section (branches, remotes, tags, stashes), opening it | `next_section` `previous_section` |
@@ -340,8 +340,8 @@ While the details are open, <kbd>2</kbd> moves the focus to the commit list abov
 | <kbd>v</kbd>                         | Select a range of files or directories, from the first to the selected one; move to extend it (moving back unpicks what it went over; <kbd>v</kbd> <kbd>v</kbd> on a picked one unpicks it), <kbd>v</kbd> again to end it. A new selection adds to the picked ones; <kbd>Esc</kbd> clears them<br>While selecting lines in the diff, select lines like in the file preview, in the hunk | `toggle_select` |
 | <kbd>]f</kbd> <kbd>[f</kbd>          | Go to next/previous file, staying in the diff                | `next_file` `previous_file`     |
 | <kbd>]F</kbd> <kbd>[F</kbd>          | Go to the next/previous folder at the same depth, or a level up when none is left there (closed folders stay closed); from the root row, the first/last folder at the top; from the diff, on in the diff of the folder's first file | `next_folder` `previous_folder` |
-| <kbd>s</kbd>                         | Stash the files checked in a popup, which asks for a message too: the picked files, or else all of them, start checked. The files are a list of their paths, <kbd>`</kbd> shows them in their folders; they move as in every file tree (<kbd>g/G</kbd>, <kbd>Ctrl-d/u</kbd>, <kbd>Ctrl-f/b</kbd>, <kbd>Ctrl-e/y</kbd>, the wheel over them, <kbd>l/h</kbd> for the folders), <kbd>/</kbd> filters them, <kbd>Esc</kbd> clears the filter before it cancels. <kbd>Space</kbd> or a click checks the file, or every file shown in the folder. A file staged as deleted or renamed is only stashed with all the others, since git can't stash it alone; so are more files than one command line takes. With all of them checked, the changes made since the popup opened are stashed too | `stash` |
-| <kbd>d</kbd>                         | Discard unstaged file, directory, hunk, line or selected lines (asks first) | `discard`                       |
+| <kbd>s</kbd>                         | Stash the files checked in a popup, which asks for a message too: the picked files, or else all of them, start checked. The files are a list of their paths, <kbd>`</kbd> shows them in their folders; they move as in every file tree (<kbd>g/G</kbd>, <kbd>Ctrl-d/u</kbd>, <kbd>Ctrl-f/b</kbd> <kbd>PageDown/Up</kbd>, <kbd>Ctrl-e/y</kbd>, the wheel over them, <kbd>l/h</kbd> for the folders), <kbd>/</kbd> filters them, <kbd>Esc</kbd> clears the filter before it cancels. <kbd>Space</kbd> or a click checks the file, or every file shown in the folder. A file staged as deleted or renamed is only stashed with all the others, since git can't stash it alone; so are more files than one command line takes. With all of them checked, the changes made since the popup opened are stashed too | `stash` |
+| <kbd>d</kbd>                         | Discard unstaged file, directory, hunk, line or selected lines (asks first); a conflicted file goes back to the checked-out commit's version, or is deleted when that commit doesn't have it | `discard`                       |
 | <kbd>Right/Left</kbd> <kbd>l/h</kbd> | Expand/Collapse directory                                    | `navigate_right` `navigate_left` |
 | <kbd>`</kbd>                         | Show the files of the section in their folders, or as a list of their paths (each section keeps its own) | `toggle_tree_view` |
 | <kbd>/</kbd>                         | Filter files<br>Search the diff, while it has the focus      | `search`                        |
@@ -356,7 +356,7 @@ While the details are open, <kbd>2</kbd> moves the focus to the commit list abov
 | <kbd>Down/Up</kbd> <kbd>j/k</kbd>    | Select next/previous file, hunk or line                      | `navigate_down` `navigate_up`   |
 | <kbd>J/K</kbd> <kbd>Shift-Down/Up</kbd>                       | Select next/previous file, hunk or line                      | `select_down` `select_up`       |
 | <kbd>g/G</kbd>                       | Select first/last file, hunk or line                         | `go_to_top` `go_to_bottom`      |
-| <kbd>Ctrl-f/b</kbd>                  | Scroll page down/up; jump a page while selecting hunks or lines | `page_down` `page_up`           |
+| <kbd>Ctrl-f/b</kbd> <kbd>PageDown/Up</kbd>                  | Scroll page down/up; jump a page while selecting hunks or lines | `page_down` `page_up`           |
 | <kbd>Ctrl-d/u</kbd>                  | Scroll half a page down/up, the selection moving as much, like vim: the files, or the hunks or lines of the diff | `half_page_down` `half_page_up` |
 | <kbd>Ctrl-e/y</kbd>                  | Scroll down/up, the selection coming along once it would leave the view, like vim | `scroll_down` `scroll_up`       |
 | <kbd>Ctrl-r</kbd>                    | Refresh                                                      | `refresh`                       |
@@ -431,7 +431,7 @@ In both windows, <kbd>,</kbd> dismisses the notices, <kbd>w</kbd> wraps long lin
 | <kbd>Esc</kbd>                       | Clear the filter, then close                       | `cancel`                        |
 | <kbd>?</kbd>                         | Close                                              | `help_toggle`                   |
 | <kbd>Down/Up</kbd> <kbd>j/k</kbd>    | Select the next/previous action                    | `navigate_down` `navigate_up`   |
-| <kbd>g/G</kbd> <kbd>Ctrl-d/u</kbd> <kbd>Ctrl-f/b</kbd> | Go to the top/bottom, half a page, a page | `go_to_top` `go_to_bottom` `half_page_down` `half_page_up` `page_down` `page_up` |
+| <kbd>g/G</kbd> <kbd>Ctrl-d/u</kbd> <kbd>Ctrl-f/b</kbd> <kbd>PageDown/Up</kbd> | Go to the top/bottom, half a page, a page | `go_to_top` `go_to_bottom` `half_page_down` `half_page_up` `page_down` `page_up` |
 
 ----
 

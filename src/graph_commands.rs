@@ -1004,6 +1004,19 @@ mod tests {
         assert!(warning(UserEvent::Squash, &hashes[0]));
     }
 
+    // Diffing the checked-out commit with itself, picked, has nothing to show.
+    #[test]
+    fn test_diff_of_the_checked_out_commit_with_itself_is_refused() {
+        let (dir, _git) = rewrite_repo();
+        let (repository, hashes) = load(dir.path());
+        let head = repository.head_commit().unwrap();
+        let refused = args(command(&repository, UserEvent::Diff, &hashes[1], &[head]));
+        assert_eq!(
+            refused,
+            "That commit is checked out, there is nothing to compare"
+        );
+    }
+
     // Rebasing needs a branch checked out: a detached HEAD has none to rebase.
     #[test]
     fn test_rebase_refused_on_a_detached_head() {

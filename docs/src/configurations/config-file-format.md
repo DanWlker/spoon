@@ -229,11 +229,11 @@ The field to search when the application starts. The target can be toggled while
 - type: `string` (enum)
 - default: `all`
 - possible values:
-  - `all`: Search refs, commit subjects, author names, and short commit hashes
+  - `all`: Search refs, commit subjects, author names, and commit hashes (any part of the full hash)
   - `subject`: Search commit subjects
   - `author`: Search author names
   - `ref`: Search branch, remote branch, and tag names
-  - `hash`: Search short commit hashes
+  - `hash`: Search commit hashes, any part of the full hash, though the list shows 7 characters
 
 ### `core.search.smart_case`
 

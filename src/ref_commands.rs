@@ -399,6 +399,12 @@ mod tests {
             git(path, &["remote", "-v"]).lines().next().unwrap(),
             "origin2\thttps://a.example/r.gitx (fetch)"
         );
+        // nothing changed, nothing to run
+        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let folder = RefSelection::Folder(Remotes, "origin2".into());
+        let dialog = ref_command(&repository, UserEvent::EditRef, &folder, &picks).unwrap();
+        let refused = dialog.unwrap().command().unwrap().unwrap_err();
+        assert_eq!(refused, "Change the name or the URL");
     }
 
     // o and y l open the selected row alone, so with refs picked they apply on a ref as without:
@@ -467,6 +473,10 @@ mod tests {
         assert!(refused(UserEvent::Select, stash).contains("is gone, reload"));
         let branch = RefSelection::Ref(NamedRef::Branch("gone".into()));
         assert!(refused(UserEvent::DeleteRef, branch).contains("is gone, reload"));
+        // a remote branch whose remote is gone, like one removed outside the app
+        let remote_branch = RefSelection::Ref(NamedRef::RemoteBranch("nowhere/main".into()));
+        let refused = refused(UserEvent::DeleteRef, remote_branch);
+        assert_eq!(refused, "No remote has nowhere/main");
     }
 
     #[test]

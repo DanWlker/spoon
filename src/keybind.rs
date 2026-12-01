@@ -825,6 +825,25 @@ mod tests {
         assert!(parse_user_event("unknown").is_err());
     }
 
+    // A key the config names wrongly says which, rather than being left out.
+    #[test]
+    fn test_invalid_key_in_the_config_is_refused() {
+        let refused = |keys: &str| {
+            let toml = format!("quit = [{keys}]");
+            toml::from_str::<KeyBind>(&toml).unwrap_err().to_string()
+        };
+        let empty = refused(r#""""#);
+        assert!(
+            empty.contains(r#""" is not a valid key event: empty"#),
+            "{empty}"
+        );
+        let unknown = refused(r#""ctrl-nokey""#);
+        assert!(
+            unknown.contains(r#""ctrl-nokey" is not a valid key event"#),
+            "{unknown}"
+        );
+    }
+
     #[test]
     fn test_key_sequences() {
         let keybind: KeyBind = toml::from_str(
