@@ -2895,3 +2895,68 @@ fn layout_of_another_repository_is_refused() {
     let layout = graph::GraphLayout::calc(&one, None, &folded, &cancel).unwrap();
     graph::Graph::of(&other, layout);
 }
+
+// With a primary branch, column 0 above its tip is left to it: a merge line detouring around
+// other lanes there goes right of them instead.
+#[test]
+fn merge_line_keeps_off_the_primary_column() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let git = &GitRepository::new(dir.path());
+    git.init();
+    git.commit("base", "2024-01-01");
+    git.checkout_b("f");
+    git.commit("F1", "2024-01-02");
+    git.checkout("master");
+    git.checkout_b("g");
+    git.commit("G1", "2024-01-03");
+    git.checkout_b("g1");
+    git.checkout("g");
+    git.commit("G2", "2024-01-04");
+    git.checkout("f");
+    git.merge(&["g1"], "2024-01-05");
+
+    let repository =
+        git::Repository::load(dir.path(), git::SortCommit::Chronological, None, false)?;
+    let graph = graph::calc_graph(&repository, Some("master"), &Default::default());
+    let tip = graph
+        .commits
+        .iter()
+        .position(|c| c.subject == "base")
+        .unwrap();
+    assert_eq!(graph.commit_pos_map[&graph.commits[tip].commit_hash].0, 0);
+    for row in 0..tip {
+        let in_column_0: Vec<_> = graph
+            .edges
+            .at(row)
+            .into_iter()
+            .filter(|e| e.pos_x == 0)
+            .collect();
+        assert!(in_column_0.is_empty(), "row {row}: {in_column_0:?}");
+    }
+    Ok(())
+}
+
+// A stash a branch points at is listed by `git log` too: it is shown once, not again as a stash.
+#[test]
+fn stash_a_branch_points_at_is_shown_once() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let git = &GitRepository::new(dir.path());
+    git.init();
+    git.commit("one", "2024-01-01");
+    git.stash("2024-01-02");
+    crate::test_support::git::git(dir.path(), &["branch", "keep", "stash@{0}"]);
+
+    let repository =
+        git::Repository::load(dir.path(), git::SortCommit::Chronological, None, false)?;
+    let mut hashes: Vec<_> = repository
+        .all_commits()
+        .iter()
+        .map(|c| &c.commit_hash)
+        .collect();
+    let count = hashes.len();
+    hashes.sort();
+    hashes.dedup();
+    assert_eq!(hashes.len(), count, "a commit listed twice");
+    graph::calc_graph(&repository, None, &Default::default());
+    Ok(())
+}

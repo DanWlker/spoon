@@ -209,9 +209,12 @@ impl GraphLayout {
             .collect();
         let commits: Vec<&Commit> = rows.iter().map(|&index| &all[index]).collect();
 
-        let (commit_pos_map, warning) =
-            calc_commit_positions(&commits, &links, primary_branch, cancel)?;
-        let (edges, max_pos_x) = calc_edges(&commit_pos_map, &commits, &links, cancel)?;
+        let (primary_spine, warning) = primary_branch_spine(&commits, &links, primary_branch);
+        // the first column is the primary branch's when it is shown
+        let min_col = if primary_spine.is_empty() { 0 } else { 1 };
+        let commit_pos_map =
+            calc_commit_positions(&commits, &links, &primary_spine, min_col, cancel)?;
+        let (edges, max_pos_x) = calc_edges(&commit_pos_map, &commits, &links, min_col, cancel)?;
         // a stash has parents not loaded
         let merges = commits
             .iter()
@@ -325,15 +328,13 @@ fn primary_branch_spine<'a>(
 fn calc_commit_positions<'a>(
     commits: &[&'a Commit],
     links: &Links<'a, '_>,
-    primary_branch: Option<&str>,
+    primary_spine: &FxHashSet<&'a CommitHash>,
+    min_col: usize,
     cancel: &Cancel,
-) -> Option<(CommitPosMap<'a>, Option<String>)> {
+) -> Option<CommitPosMap<'a>> {
     let mut commit_pos_map: CommitPosMap = FxHashMap::default();
     let mut commit_line_state: Vec<Option<&CommitHash>> = Vec::new();
     let mut line_last_occupied_pos_y: Vec<usize> = Vec::new();
-    let (primary_spine, warning) = primary_branch_spine(commits, links, primary_branch);
-    let has_visible_primary = !primary_spine.is_empty();
-    let min_col = if has_visible_primary { 1 } else { 0 };
     let mut first_parent_children = Vec::new();
 
     for (pos_y, commit) in commits.iter().enumerate() {
@@ -391,7 +392,7 @@ fn calc_commit_positions<'a>(
         }
     }
 
-    Some((commit_pos_map, warning))
+    Some(commit_pos_map)
 }
 
 // Whether the layout stops at row `y`, looked at every few thousand rows, see `GraphLayout::calc`.
@@ -470,15 +471,16 @@ fn update_commit_line<'a>(
 const CHUNK: usize = 64;
 
 // The line of a lane from a commit up to its child, over the rows from the child's to the one above
-// the commit's: vertical on all but the first, where the child's edge ends it. One run rather than
-// an edge per row, which in a big history are millions.
+// the commit's: vertical on all but the first, where the child's edge ends it. A commit whose parent
+// isn't loaded has one going down instead, from its own row to the last. One run rather than an
+// edge per row, which in a big history are millions.
 #[derive(Debug, Clone)]
 struct VerticalRun {
     rows: Range<usize>,
     pos_x: usize,
     line_pos_x: usize,
-    // the row of the commit the line goes up from, as merge lines detour around other commits'
-    // lines
+    // the row of the commit the line belongs to, its lower end, as merge lines detour around other
+    // commits' lines
     parent: usize,
 }
 
@@ -563,6 +565,7 @@ fn calc_edges(
     commit_pos_map: &CommitPosMap,
     commits: &[&Commit],
     links: &Links,
+    min_col: usize,
     cancel: &Cancel,
 ) -> Option<(GraphEdges, usize)> {
     let mut max_pos_x = 0;
@@ -618,6 +621,9 @@ fn calc_edges(
     // Check every merge edge for overlaps, including edges whose endpoints share a column.
     for commit in commits {
         let (pos_x, pos_y) = commit_pos_map[&commit.commit_hash];
+        if stopped(pos_y, cancel) {
+            return None;
+        }
         let hash = &commit.commit_hash;
 
         for child_hash in links.children_hash(hash) {
@@ -627,17 +633,22 @@ fn calc_edges(
             }
 
             let between = (child_pos_y + 1)..pos_y;
-            occupied_columns.clear();
-            occupied_columns.extend((0..max_pos_x + 2).map(|x| commit_in(x, &between)));
             // the lines of other commits over these rows, their ends included when they face
             // the rows between
-            for run in edges.runs_crossing(child_pos_y..pos_y) {
-                if run.parent != pos_y {
+            let other_lines = || {
+                edges
+                    .runs_crossing(child_pos_y..pos_y)
+                    .filter(|run| run.parent != pos_y)
+            };
+            let in_the_way =
+                commit_in(pos_x, &between) || other_lines().any(|run| run.pos_x == pos_x);
+            let line_pos_x = if in_the_way {
+                occupied_columns.clear();
+                occupied_columns
+                    .extend((0..max_pos_x + 2).map(|x| x < min_col || commit_in(x, &between)));
+                for run in other_lines() {
                     occupied_columns[run.pos_x] = true;
                 }
-            }
-
-            let line_pos_x = if occupied_columns[pos_x] {
                 // Prefer an existing column, then the shortest connection on either side.
                 (0..occupied_columns.len())
                     .filter(|&x| !occupied_columns[x])
@@ -648,7 +659,7 @@ fn calc_edges(
                             x,
                         )
                     })
-                    .unwrap()
+                    .expect("no commit or line is right of max_pos_x yet")
             } else {
                 pos_x
             };

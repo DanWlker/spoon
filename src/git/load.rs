@@ -10,7 +10,7 @@ use std::{
 };
 
 use jiff::{fmt::temporal::Pieces, tz::TimeZone, ZonedDateTime};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     background::{joined, Cancel},
@@ -604,7 +604,12 @@ fn merge_stashes_to_commits(commits: Vec<Commit>, stashes: Vec<Commit>) -> Vec<C
     // If the first parent commit is not found, or there is none, the stash commit is ignored.
     let mut ret = Vec::new();
     let mut stash_map: FxHashMap<CommitHash, Vec<Commit>> = FxHashMap::default();
+    // a stash a branch or tag points at is listed by `git log` already
+    let listed: FxHashSet<&CommitHash> = commits.iter().map(|c| &c.commit_hash).collect();
     for stash in stashes {
+        if listed.contains(&stash.commit_hash) {
+            continue;
+        }
         if let Some(parent) = stash.parent_commit_hashes.first() {
             stash_map.entry(parent.clone()).or_default().push(stash);
         }
