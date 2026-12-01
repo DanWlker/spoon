@@ -4532,6 +4532,29 @@ mod tests {
         assert_eq!(run(outcome).running, "Pushing main to origin/release");
     }
 
+    // Pushing needs a local branch, and a branch to push to: the popup is refused without the
+    // one, its command without the other.
+    #[test]
+    fn test_push_refused_without_its_branches() {
+        let none = RemoteInfo {
+            branches: vec![],
+            ..info()
+        };
+        let refused = GitDialog::remote(RemoteAction::Push, none).err();
+        assert_eq!(refused.as_deref(), Some("No local branches to push"));
+        let mut dialog = GitDialog::remote(RemoteAction::Push, info()).unwrap();
+        press(&mut dialog, UserEvent::NavigateDown);
+        press(&mut dialog, UserEvent::NavigateDown);
+        press(&mut dialog, UserEvent::DialogEdit);
+        dialog.handle_key(None, key(KeyCode::End));
+        for _ in 0.."main".len() {
+            dialog.handle_key(None, key(KeyCode::Backspace));
+        }
+        dialog.handle_key(None, key(KeyCode::Enter));
+        let refused = dialog.command().unwrap().unwrap_err();
+        assert_eq!(refused, "Choose a branch to push to");
+    }
+
     #[test]
     fn test_push_options() {
         let mut dialog = GitDialog::remote(RemoteAction::Push, info()).unwrap();

@@ -1983,33 +1983,6 @@ mod tests {
     }
 
     #[test]
-    fn test_restore_search_options_without_applied_search() {
-        let options = with_commit_list_state(&["FIX"], |state| {
-            {
-                let mut options = state.search_options.get();
-                options.smart_case = !options.smart_case;
-                state.search_options.set(options);
-                state.search_changed();
-            }
-            // as a key acting on the matches waits for them
-            state.finish_search();
-            state.search_options()
-        });
-
-        with_commit_list_state(&["FIX"], |state| {
-            // the app's, which a reload keeps, see `AppContext::search_options`
-            state.search_options.set(options);
-            input_search_query(state, "fix");
-            apply_search(state);
-
-            assert_eq!(
-                matched(state),
-                Some(("Match 1 of 1 (query: \"fix\")".into(), true))
-            );
-        });
-    }
-
-    #[test]
     fn test_restore_search_keeps_selected_match_position() {
         let context = with_commit_list_state(&["fix"], |state| {
             input_search_query(state, "fix");

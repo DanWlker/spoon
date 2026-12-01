@@ -73,7 +73,6 @@ impl Repository {
         // restoring and cleaning files moves no HEAD, which an operation stopped allows
         let mut commands = vec![];
         if !conflicted.is_empty() {
-            commands.extend(GitCommand::Restore.on_paths(&["--staged", "--quiet"], conflicted));
             // in parts too, looked up in a set
             let mut in_head_out = String::new();
             let paths = conflicted.iter().map(|p| p.to_string()).collect();
@@ -83,13 +82,15 @@ impl Repository {
                 in_head_out.push_str(&git_output(&self.path, &args)?);
             }
             let in_head: FxHashSet<&str> = in_head_out.split('\0').collect();
-            for path in conflicted {
-                if in_head.contains(path) {
-                    tracked.push(path);
-                } else {
-                    untracked.push(path);
-                }
-            }
+            let (kept, gone): (Vec<&str>, Vec<&str>) =
+                conflicted.iter().partition(|path| in_head.contains(*path));
+            // the index back to HEAD's; `restore --staged` refuses a path unmerged that HEAD
+            // lacks, like one deleted there and changed on the other side, which leaves the index
+            // instead, to be deleted as untracked
+            commands.extend(GitCommand::Restore.on_paths(&["--staged", "--quiet"], &kept));
+            commands.extend(GitCommand::Rm.on_paths(&["--cached", "--quiet"], &gone));
+            tracked.extend(kept);
+            untracked.extend(gone);
         }
         commands.extend(GitCommand::Restore.on_paths(&["--quiet"], &tracked));
         commands.extend(GitCommand::Clean.on_paths(&["--force", "--quiet"], &untracked));

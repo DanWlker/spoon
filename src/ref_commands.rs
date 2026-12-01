@@ -445,6 +445,30 @@ mod tests {
         assert!(!applies(&none));
     }
 
+    // A stash or branch gone since the refs loaded, like dropped or deleted outside the app, is
+    // refused with a reload to do, rather than acted on by a name another one may have now.
+    #[test]
+    fn test_ref_gone_since_loaded_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        git(path, &["init", "-q", "-b", "main"]);
+        git(path, &["config", "user.name", "t"]);
+        git(path, &["config", "user.email", "t@t"]);
+        git(path, &["commit", "-q", "--allow-empty", "-m", "c1"]);
+        std::fs::write(path.join("f"), "1\n").unwrap();
+        git(path, &["stash", "push", "-q", "--include-untracked"]);
+        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let none = RefPicks::default();
+        let refused = |event, selection: RefSelection| {
+            let command = ref_command(&repository, event, &selection, &none).unwrap();
+            command.err().unwrap_or_default()
+        };
+        let stash = RefSelection::Stash("stash@{1}".into());
+        assert!(refused(UserEvent::Select, stash).contains("is gone, reload"));
+        let branch = RefSelection::Ref(NamedRef::Branch("gone".into()));
+        assert!(refused(UserEvent::DeleteRef, branch).contains("is gone, reload"));
+    }
+
     #[test]
     fn test_delete_picked() {
         let dir = tempfile::tempdir().unwrap();

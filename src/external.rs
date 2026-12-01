@@ -176,6 +176,8 @@ mod tests {
         let sh = |script: &str| ["sh", "-c", script].map(OsString::from).to_vec();
         let err = exec_interactive(&sh("exit 127")).unwrap_err();
         assert!(err.ends_with(": command not found"), "{err}");
+        let err = exec_interactive(&sh("exit 126")).unwrap_err();
+        assert!(err.ends_with(": not executable"), "{err}");
         let err = exec_interactive(&sh("exit 3")).unwrap_err();
         assert!(
             err.ends_with("exited with non-zero status: exit status: 3"),
@@ -188,6 +190,13 @@ mod tests {
     fn test_failing_clipboard_command() {
         let sh = |script: &str| ["sh", "-c", script].map(String::from).to_vec();
         assert!(copy_to_clipboard_custom("x".into(), &sh("cat >/dev/null")).is_ok());
+        // one that isn't there says so, by its name
+        let missing = ["nosuchcommand-spoon".to_string()];
+        let err = copy_to_clipboard_custom("x".into(), &missing).unwrap_err();
+        assert!(
+            err.starts_with("Failed to run nosuchcommand-spoon"),
+            "{err}"
+        );
         let err = copy_to_clipboard_custom("x".into(), &sh("cat >/dev/null; exit 1")).unwrap_err();
         assert!(err.contains("failed"), "{err}");
         // what it says goes in the error, not over the screen, which isn't drawn again there

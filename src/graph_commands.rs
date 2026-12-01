@@ -1004,6 +1004,58 @@ mod tests {
         assert!(warning(UserEvent::Squash, &hashes[0]));
     }
 
+    // Rebasing needs a branch checked out: a detached HEAD has none to rebase.
+    #[test]
+    fn test_rebase_refused_on_a_detached_head() {
+        let (dir, git) = rewrite_repo();
+        git(&["checkout", "-q", "--detach"]);
+        let (repository, hashes) = load(dir.path());
+        let refused = args(command(&repository, UserEvent::Rebase, &hashes[2], &[]));
+        assert_eq!(refused, "Check out a branch to rebase it");
+    }
+
+    // Rewriting a commit with a merge commit after it is refused: the rebase replaying the commits
+    // after it would flatten the merge, its other side's commits replayed in a line.
+    #[test]
+    fn test_rewriting_before_a_merge_commit_is_refused() {
+        let (dir, git) = rewrite_repo();
+        let path = dir.path();
+        git(&["checkout", "-q", "-b", "side", "HEAD~1"]);
+        std::fs::write(path.join("s"), "s\n").unwrap();
+        git(&["add", "s"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "side",
+        ]);
+        git(&["checkout", "-q", "master"]);
+        let merge = ["merge", "-q", "--no-ff", "-m", "merge side", "side"];
+        git(&[&["-c", "user.name=t", "-c", "user.email=t@t"][..], &merge].concat());
+        let (repository, _) = load(path);
+        let c2 = repository
+            .all_commits()
+            .iter()
+            .find(|c| c.subject == "c2")
+            .unwrap();
+        let c2 = c2.commit_hash.clone();
+        for event in [
+            UserEvent::DropCommit,
+            UserEvent::Squash,
+            UserEvent::AmendCommit,
+        ] {
+            let refused = args(command(&repository, event, &c2, &[]));
+            assert!(
+                refused.contains("merge commits after it"),
+                "{event:?}: {refused}"
+            );
+        }
+    }
+
     #[test]
     fn test_checkout_tag_named_like_a_branch() {
         let (dir, git) = rewrite_repo();

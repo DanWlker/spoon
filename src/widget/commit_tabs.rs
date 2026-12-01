@@ -1571,6 +1571,39 @@ mod tests {
         assert_eq!(panel(None).subjects(), ["second"]);
     }
 
+    // The changes tab shows a submodule's commits beside the files, loaded in the background as
+    // drawing polls them, then drawn without a border of their own, like the diff.
+    #[test]
+    fn test_changes_tab_draws_a_submodules_commits_once_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repository, _superproject, _first, _second) =
+            repository_with_a_bumped_submodule(dir.path());
+        let ctx = test_ctx();
+        let head = repository.head_commit().unwrap();
+        let mut state =
+            CommitChangesState::new(&repository, ctx.clone(), head.clone(), TreeView::Tree);
+        state.update_tree(|tree| tree.select_path("sub"));
+        let ec = crate::event::EventController::without_terminal();
+        state.ensure_loaded_in_background(&ec.sender());
+        let loaded = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while state.loading_since().is_some() {
+            assert!(std::time::Instant::now() < loaded, "never loaded");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            state.ensure_loaded_in_background(&ec.sender());
+        }
+        let area = Rect::new(0, 0, 100, 10);
+        // as the details do before drawing
+        state.set_submodule_height(area.height as usize);
+        state.prepare_submodule_uploads();
+        let mut buf = Buffer::empty(area);
+        CommitTab::new(ctx, None, true).render_changes(area, &mut buf, &mut state);
+        let screen: Vec<String> = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        let shown = |text: &str| screen.iter().any(|row| row.contains(text));
+        assert!(shown("1 commit added") && shown("second"), "{screen:#?}");
+    }
+
     // Entered while it loads, as after a refresh, the preview is entered once loaded, its keys
     // waiting for it meanwhile.
     #[test]
@@ -2245,5 +2278,40 @@ mod tests {
         let state = CommitChangesState::new(&repository, test_ctx(), head, TreeView::Tree);
         assert_eq!(names(state.tree.rows()), local_rows);
         Ok(())
+    }
+}
+#[cfg(test)]
+mod probe_scan {
+    use super::*;
+    use crate::git::{Commit, Head};
+    #[test]
+    fn probe_diff_work_scan() {
+        let parent = CommitHash::from("p000000000000000000000000000000000000000");
+        let head = CommitHash::from("h000000000000000000000000000000000000000");
+        let commits = vec![
+            Commit { commit_hash: head.clone(), parent_commit_hashes: vec![parent.clone()], ..Default::default() },
+            Commit { commit_hash: parent, ..Default::default() },
+        ];
+        let repository = Repository::new(std::path::PathBuf::new(), crate::git::GitFiles::default(), commits, Default::default(), Head::None);
+        let changes: Vec<FileChange> = (0..100_000)
+            .map(|i| match i % 10 {
+                0 => FileChange::Move { from: format!("old/d{}/f{i}.rs", i % 100), to: format!("src/d{}/f{i}.rs", i % 100) },
+                _ => FileChange::Modify { path: format!("src/d{}/f{i}.rs", i % 100) },
+            })
+            .collect();
+        let files = CommitFiles::of(&changes, &Default::default(), TreeView::Tree);
+        let mut state = CommitChangesState::with_files(&repository, crate::test_support::ui::test_ctx(), None, head, files);
+        for (label, path) in [("file row", "src/d5/f5.rs"), ("top row", ":/")] {
+            state.update_tree(|t| t.select_path(path));
+            let mut best = std::time::Duration::MAX;
+            for _ in 0..10 {
+                state.pane.set_diff(None);
+                let t = std::time::Instant::now();
+                let work = state.diff_work(None);
+                best = best.min(t.elapsed());
+                drop(work);
+            }
+            eprintln!("PROBE {label}: {best:?} per move (best of 10)");
+        }
     }
 }

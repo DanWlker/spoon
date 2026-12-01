@@ -2723,6 +2723,25 @@ mod tests {
         assert_eq!(bar("second"), " ");
         // the commits the checked-out one has, the gitlink moving forward
         assert!(row_text(&buf, title + 1).contains("2 commits added · no uncommitted files"));
+        // its own keys move the selection: j, then G, and the scroll keys, which a page of two
+        // commits leaves at the last
+        let drawn = |state: &mut LocalChangesState| {
+            let mut buf = Buffer::empty(area);
+            LocalChangesPanel::new(test_ctx(), true).render(area, &mut buf, state);
+            buf
+        };
+        let bar_at =
+            |buf: &Buffer, row: &str| buf[(border + 1, find_row(buf, row))].symbol().to_string();
+        state.step(Step::Next);
+        let buf = drawn(&mut state);
+        assert_eq!(
+            (bar_at(&buf, "third"), bar_at(&buf, "second")),
+            (" ".into(), "▌".into())
+        );
+        state.step(Step::First);
+        assert!(state.scroll(UserEvent::PageDown));
+        let buf = drawn(&mut state);
+        assert_eq!(bar_at(&buf, "second"), "▌");
         Ok(())
     }
 
@@ -5355,6 +5374,29 @@ mod tests {
         assert_eq!(fs::read_to_string(repo_path.join("a.txt"))?, "master\n");
         assert_eq!(fs::read_to_string(repo_path.join("c.txt"))?, "c\n");
         assert!(state.changes.unstaged.is_empty());
+        Ok(())
+    }
+
+    // A conflicted file HEAD doesn't have, deleted there and changed on the other side, has
+    // nothing to go back to: discarding it deletes it, as lazygit does, and leaves no change.
+    #[test]
+    fn test_discard_conflicted_file_head_lacks() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let repo_path = dir.path();
+        let _git = diverged_branches(repo_path);
+        git_stdout(repo_path, &["rm", "-q", "a.txt"]);
+        git_stdout(repo_path, &["commit", "-q", "-m", "master removes a"]);
+        git_stdout(repo_path, &["merge", "feature"]);
+        let status = || git_stdout(repo_path, &["status", "--porcelain", "a.txt"]);
+        assert_eq!(status(), "DU a.txt");
+
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let mut state = LocalChangesState::load(&repository);
+        select_row(&mut state, "a.txt");
+        state.request_discard()?;
+        confirm_and_run(&mut state)?;
+        assert!(!repo_path.join("a.txt").exists());
+        assert_eq!(status(), "");
         Ok(())
     }
 

@@ -1275,6 +1275,48 @@ mod tests {
         );
     }
 
+    // A command failing after another moved HEAD, the local changes stashed before it conflict
+    // where they are put back: they stay in the stash, and the error says so, as nothing else
+    // would tell where they went.
+    #[test]
+    fn test_stash_kept_when_a_failed_command_leaves_it_conflicting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let git = |args: &[&str]| git_output(path, args).unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "t"]);
+        git(&["config", "user.email", "t@t"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(path.join("f"), "1\n").unwrap();
+        git(&["add", "f"]);
+        git(&["commit", "-q", "-m", "c1"]);
+        git(&["checkout", "-q", "-b", "other"]);
+        std::fs::write(path.join("f"), "other\n").unwrap();
+        git(&["commit", "-q", "-am", "c2"]);
+        git(&["checkout", "-q", "main"]);
+        std::fs::write(path.join("f"), "local\n").unwrap();
+        let task = GitTask {
+            commands: vec![
+                GitCommand::Checkout.args(["-q", "other"]),
+                GitCommand::Merge.args(["--no-edit", "nowhere"]),
+            ],
+            stash: true,
+            running: "Merging".into(),
+            done: "Merged".into(),
+            ..Default::default()
+        };
+        let err = run_task(path, &task).unwrap_err();
+        assert!(err.starts_with("git merge failed:"), "{err}");
+        assert!(
+            err.ends_with("(the local changes are kept in the stash)"),
+            "{err}"
+        );
+        assert_eq!(
+            git(&["stash", "list", "--format=%s"]),
+            "On main: spoon: Merging\n"
+        );
+    }
+
     // The comments git writes in MERGE_MSG start with core.commentChar: with another than "#"
     // they used to stay in the message, and be committed.
     #[test]

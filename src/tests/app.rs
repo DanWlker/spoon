@@ -825,6 +825,97 @@ fn test_commit_replacing_a_file_with_a_folder_is_one_row() {
     ]);
 }
 
+// The keys of the local changes page, pressed there: to the next and previous file and folder,
+// a folder closed and opened, a file gone opened in the editor, and the blame and the timeline of
+// a file changed. They were run on the page's state only, not through its keys.
+#[test]
+fn test_local_changes_keys_on_the_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("work");
+    std::fs::create_dir(&path).unwrap();
+    git(&path, &["init", "-q", "-b", "master"]);
+    git(&path, &["config", "user.name", "t"]);
+    git(&path, &["config", "user.email", "t@t"]);
+    git(&path, &["config", "commit.gpgsign", "false"]);
+    for dir in ["d1", "d2"] {
+        std::fs::create_dir(path.join(dir)).unwrap();
+    }
+    for file in ["d1/a.txt", "d2/b.txt", "g.txt"] {
+        std::fs::write(path.join(file), "one\n").unwrap();
+    }
+    git(&path, &["add", "-A"]);
+    git(&path, &["commit", "-q", "-m", "c1"]);
+    std::fs::write(path.join("d1/a.txt"), "two\n").unwrap();
+    std::fs::write(path.join("d2/b.txt"), "two\n").unwrap();
+    std::fs::remove_file(path.join("g.txt")).unwrap();
+    let mut harness = Harness::new(
+        &path,
+        Launch {
+            page: StartPage::LocalChanges,
+            ..launch()
+        },
+    );
+    let at = |expected: &'static str| {
+        check(move |app| assert_eq!(local_change_path(app).as_deref(), Some(expected)))
+    };
+    harness.run(vec![
+        keys("g g"),
+        at(":/"),
+        keys("] f"),
+        at("d1/a.txt"),
+        keys("] f"),
+        at("d2/b.txt"),
+        keys("[ f"),
+        at("d1/a.txt"),
+        keys("] shift-f"),
+        at("d2"),
+        // closed, the next row is past its file; opened again, its file
+        keys("h j"),
+        at("g.txt"),
+        keys("k l j"),
+        at("d2/b.txt"),
+        // gone from the working tree, the editor isn't run
+        keys("j e"),
+        check(|app| assert_notice(app, "g.txt does not exist in the working tree")),
+        // as of the last commit, a window over the page
+        keys("g g ] f shift-b"),
+        overlay("blame"),
+        keys("esc esc shift-t"),
+        overlay("timeline"),
+    ]);
+}
+
+// m c on the local changes page goes on with the rebase stopped there, to its end.
+#[test]
+fn test_continue_key_on_the_page_goes_on_with_the_rebase() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path());
+    let editor = "sed -i -e 's/^pick/edit/'";
+    git(
+        &path,
+        &[
+            "-c",
+            &format!("sequence.editor={editor}"),
+            "rebase",
+            "-q",
+            "-i",
+            "HEAD~1",
+        ],
+    );
+    assert!(path.join(".git/rebase-merge").exists());
+    let mut harness = Harness::new(
+        &path,
+        Launch {
+            page: StartPage::LocalChanges,
+            ..launch()
+        },
+    );
+    harness.run(vec![
+        keys("m c"),
+        wait_for(|path| !path.join(".git/rebase-merge").exists()),
+    ]);
+}
+
 #[test]
 fn test_launch_on_local_changes() {
     let dir = tempfile::tempdir().unwrap();
