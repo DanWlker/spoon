@@ -211,7 +211,7 @@ impl<'a> DetailView<'a> {
             .commit(&shown)
             .expect("the details open on a commit of the repository")
             .clone();
-        let refs = repository.refs(&shown).into_iter().cloned().collect();
+        let refs = repository.refs(&shown).to_vec();
         DetailView {
             commit_list_state,
             commit_detail_state: ScrollState::default(),
@@ -1853,7 +1853,7 @@ impl<'a> DetailView<'a> {
             .commit(&shown)
             .expect("the details open on a commit of the repository")
             .clone();
-        let refs = repository.refs(&shown).into_iter().cloned().collect();
+        let refs = repository.refs(&shown).to_vec();
         let changes_state = match (load, compared) {
             (Load::Compare { base, target, .. }, Some(compared)) => CommitChangesState::with_files(
                 repository,

@@ -377,7 +377,7 @@ fn onto_target(repository: &Repository, rev: Rev) -> Onto {
         Rev::Commit(hash) => {
             let mut branches = repository
                 .refs(&hash)
-                .into_iter()
+                .iter()
                 .filter(|r| matches!(r, Ref::Branch { .. }));
             match (branches.next(), branches.next()) {
                 (Some(branch), None) if !shared(branch.name(), &branch.git_name()) => Onto {

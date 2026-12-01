@@ -346,11 +346,9 @@ impl Repository {
             .map_or(&[], Vec::as_slice)
     }
 
-    pub fn refs(&self, commit_hash: &CommitHash) -> Vec<&Ref> {
-        self.ref_map
-            .get(commit_hash)
-            .map(|refs| refs.iter().collect::<Vec<&Ref>>())
-            .unwrap_or_default()
+    // Borrowed: a search asks for those of each commit.
+    pub fn refs(&self, commit_hash: &CommitHash) -> &[Ref] {
+        self.ref_map.get(commit_hash).map_or(&[], Vec::as_slice)
     }
 
     // The commit of the ref `named`, looked for in place: the sidebar asks on each key, with

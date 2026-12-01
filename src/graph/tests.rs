@@ -2960,3 +2960,32 @@ fn stash_a_branch_points_at_is_shown_once() -> TestResult {
     graph::calc_graph(&repository, None, &Default::default());
     Ok(())
 }
+
+// A stash stored again is listed twice by `git stash list`: its commit is shown once.
+#[test]
+fn stash_stored_twice_is_shown_once() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let git = &GitRepository::new(dir.path());
+    let run = |args: &[&str]| crate::test_support::git::git(dir.path(), args);
+    git.init();
+    git.commit("one", "2024-01-01");
+    git.stash("2024-01-02");
+    let first = run(&["rev-parse", "stash@{0}"]);
+    std::fs::write(dir.path().join("b.txt"), "b")?;
+    run(&["stash", "-u"]);
+    run(&["stash", "store", "-m", "again", first.trim()]);
+
+    let repository =
+        git::Repository::load(dir.path(), git::SortCommit::Chronological, None, false)?;
+    let mut hashes: Vec<_> = repository
+        .all_commits()
+        .iter()
+        .map(|c| &c.commit_hash)
+        .collect();
+    let count = hashes.len();
+    hashes.sort();
+    hashes.dedup();
+    assert_eq!(hashes.len(), count, "a commit listed twice");
+    graph::calc_graph(&repository, None, &Default::default());
+    Ok(())
+}

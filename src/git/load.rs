@@ -604,10 +604,12 @@ fn merge_stashes_to_commits(commits: Vec<Commit>, stashes: Vec<Commit>) -> Vec<C
     // If the first parent commit is not found, or there is none, the stash commit is ignored.
     let mut ret = Vec::new();
     let mut stash_map: FxHashMap<CommitHash, Vec<Commit>> = FxHashMap::default();
-    // a stash a branch or tag points at is listed by `git log` already
+    // each commit once: a stash a branch or tag points at is listed by `git log` already, and one
+    // stored again is listed twice by `git stash list`
     let listed: FxHashSet<&CommitHash> = commits.iter().map(|c| &c.commit_hash).collect();
+    let mut stashed = FxHashSet::default();
     for stash in stashes {
-        if listed.contains(&stash.commit_hash) {
+        if listed.contains(&stash.commit_hash) || !stashed.insert(stash.commit_hash.clone()) {
             continue;
         }
         if let Some(parent) = stash.parent_commit_hashes.first() {

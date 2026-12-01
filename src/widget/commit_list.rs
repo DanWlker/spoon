@@ -227,7 +227,7 @@ impl<'a> CommitListState<'a> {
             Dimming::OffHead => self.repository.head_history().contains(&commit.commit_hash),
             Dimming::None => true,
         };
-        let refs = self.repository.refs(&commit.commit_hash);
+        let refs = self.repository.refs(&commit.commit_hash).iter().collect();
         CommitInfo::new(commit, refs, self.repository.branch_tracking(), on_head)
     }
 
