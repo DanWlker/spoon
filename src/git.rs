@@ -271,7 +271,7 @@ pub enum SortCommit {
     Topological,
 }
 
-pub(super) type CommitsMap = FxHashMap<CommitHash, Vec<CommitHash>>;
+pub(super) type ChildrenMap = FxHashMap<CommitHash, Vec<CommitHash>>;
 
 pub(super) type RefMap = FxHashMap<CommitHash, Vec<Ref>>;
 
@@ -301,8 +301,7 @@ pub struct Repository {
     commits: Vec<Commit>,
     commit_indices: FxHashMap<CommitHash, usize>,
 
-    parents_map: CommitsMap,
-    children_map: CommitsMap,
+    children_map: ChildrenMap,
 
     ref_map: RefMap,
     head: Head,
@@ -337,7 +336,8 @@ impl Repository {
 
     // As loaded, borrowed: the graph's layout asks for each commit, several times.
     pub fn parents_hash(&self, commit_hash: &CommitHash) -> &[CommitHash] {
-        self.parents_map.get(commit_hash).map_or(&[], Vec::as_slice)
+        self.commit(commit_hash)
+            .map_or(&[], |commit| &commit.parent_commit_hashes)
     }
 
     pub fn children_hash(&self, commit_hash: &CommitHash) -> &[CommitHash] {
@@ -386,7 +386,7 @@ impl Repository {
         let mut pending: Vec<&CommitHash> = tip.into_iter().collect();
         while let Some(hash) = pending.pop() {
             if self.commit_indices.contains_key(hash) && history.insert(hash.clone()) {
-                pending.extend(self.parents_map.get(hash).into_iter().flatten());
+                pending.extend(self.parents_hash(hash));
             }
         }
         history

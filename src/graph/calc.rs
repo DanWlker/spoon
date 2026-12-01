@@ -334,14 +334,18 @@ fn calc_commit_positions<'a>(
     let (primary_spine, warning) = primary_branch_spine(commits, links, primary_branch);
     let has_visible_primary = !primary_spine.is_empty();
     let min_col = if has_visible_primary { 1 } else { 0 };
+    let mut first_parent_children = Vec::new();
 
     for (pos_y, commit) in commits.iter().enumerate() {
         if stopped(pos_y, cancel) {
             return None;
         }
         let is_primary = primary_spine.contains(&commit.commit_hash);
-        let filtered_children_hash = filtered_children_hash(commit, links);
-        if filtered_children_hash.is_empty() {
+        first_parent_children.clear();
+        first_parent_children.extend(links.children_hash(&commit.commit_hash).filter(
+            |child_hash| links.parents_hash(child_hash).first() == Some(&commit.commit_hash),
+        ));
+        if first_parent_children.is_empty() {
             let merge_child_pos_y = links
                 .children_hash(&commit.commit_hash)
                 .map(|hash| commit_pos_map[hash].1)
@@ -368,7 +372,7 @@ fn calc_commit_positions<'a>(
             occupy_line(&mut line_last_occupied_pos_y, pos_x, pos_y);
         } else {
             let mut pos_x =
-                update_commit_line(commit, &mut commit_line_state, &filtered_children_hash);
+                update_commit_line(commit, &mut commit_line_state, &first_parent_children);
 
             // If this is a primary spine commit and update_commit_line placed it in a column > 0
             // (e.g. because first-parent children were on non-zero columns), properly relocate
@@ -380,7 +384,7 @@ fn calc_commit_positions<'a>(
             }
 
             commit_pos_map.insert(&commit.commit_hash, (pos_x, pos_y));
-            for child_hash in filtered_children_hash {
+            for &child_hash in &first_parent_children {
                 let child_pos_x = commit_pos_map[child_hash].0;
                 occupy_line(&mut line_last_occupied_pos_y, child_pos_x, pos_y);
             }
@@ -393,16 +397,6 @@ fn calc_commit_positions<'a>(
 // Whether the layout stops at row `y`, looked at every few thousand rows, see `GraphLayout::calc`.
 fn stopped(y: usize, cancel: &Cancel) -> bool {
     y.is_multiple_of(4096) && cancel.is_cancelled()
-}
-
-fn filtered_children_hash<'a>(commit: &'a Commit, links: &Links<'a, '_>) -> Vec<&'a CommitHash> {
-    links
-        .children_hash(&commit.commit_hash)
-        .filter(|child_hash| {
-            let child_parents_hash = links.parents_hash(child_hash);
-            !child_parents_hash.is_empty() && child_parents_hash[0] == commit.commit_hash
-        })
-        .collect()
 }
 
 fn get_first_vacant_line(
@@ -475,8 +469,9 @@ fn update_commit_line<'a>(
 // The rows of chunk of rows the vertical runs are found by, see `GraphEdges`.
 const CHUNK: usize = 64;
 
-// A vertical line of a lane over consecutive rows, from a commit up to its child: one run rather
-// than an edge per row, which in a big history are millions.
+// The line of a lane from a commit up to its child, over the rows from the child's to the one above
+// the commit's: vertical on all but the first, where the child's edge ends it. One run rather than
+// an edge per row, which in a big history are millions.
 #[derive(Debug, Clone)]
 struct VerticalRun {
     rows: Range<usize>,
@@ -511,7 +506,7 @@ impl GraphEdges {
         self.rows[row].push(edge);
     }
 
-    // A vertical line of `pos_x` over `rows`.
+    // A line of `pos_x` over `rows`, see `VerticalRun`.
     fn push_run(&mut self, rows: Range<usize>, pos_x: usize, line_pos_x: usize, parent: usize) {
         if rows.is_empty() {
             return;
@@ -550,6 +545,7 @@ impl GraphEdges {
     pub fn at(&self, row: usize) -> Vec<Edge> {
         let runs = self
             .runs_crossing(row..row + 1)
+            .filter(|run| run.rows.start != row)
             .map(|run| Edge::new(EdgeType::Vertical, run.pos_x, run.line_pos_x));
         let mut edges: Vec<Edge> = self.rows[row].iter().copied().chain(runs).collect();
         edges.sort_by_key(|e| (e.associated_line_pos_x, e.pos_x, e.edge_type));
@@ -572,6 +568,7 @@ fn calc_edges(
     let mut max_pos_x = 0;
     let mut edges = GraphEdges::new(commits.len());
 
+    // Draw first-parent lines before selecting columns for merge edges.
     for commit in commits {
         let (pos_x, pos_y) = commit_pos_map[&commit.commit_hash];
         if stopped(pos_y, cancel) {
@@ -580,51 +577,19 @@ fn calc_edges(
         let hash = &commit.commit_hash;
 
         for child_hash in links.children_hash(hash) {
-            let (child_pos_x, child_pos_y) = commit_pos_map[child_hash];
-
-            if pos_x == child_pos_x {
-                // commit
-                edges.push(pos_y, Edge::new(EdgeType::Up, pos_x, pos_x));
-                edges.push_run((child_pos_y + 1)..pos_y, pos_x, pos_x, pos_y);
-                edges.push(child_pos_y, Edge::new(EdgeType::Down, pos_x, pos_x));
-            } else {
-                let child_first_parent_hash = &commits[child_pos_y].parent_commit_hashes[0];
-                if *child_first_parent_hash == *hash {
-                    // branch
-                    if pos_x < child_pos_x {
-                        edges.push(pos_y, Edge::new(EdgeType::Right, pos_x, child_pos_x));
-                        for x in (pos_x + 1)..child_pos_x {
-                            edges.push(pos_y, Edge::new(EdgeType::Horizontal, x, child_pos_x));
-                        }
-                        edges.push(
-                            pos_y,
-                            Edge::new(EdgeType::RightBottom, child_pos_x, child_pos_x),
-                        );
-                    } else {
-                        edges.push(pos_y, Edge::new(EdgeType::Left, pos_x, child_pos_x));
-                        for x in (child_pos_x + 1)..pos_x {
-                            edges.push(pos_y, Edge::new(EdgeType::Horizontal, x, child_pos_x));
-                        }
-                        edges.push(
-                            pos_y,
-                            Edge::new(EdgeType::LeftBottom, child_pos_x, child_pos_x),
-                        );
-                    }
-                    edges.push_run((child_pos_y + 1)..pos_y, child_pos_x, child_pos_x, pos_y);
-                    edges.push(
-                        child_pos_y,
-                        Edge::new(EdgeType::Down, child_pos_x, child_pos_x),
-                    );
-                } else {
-                    // merge
-                    // skip
-                }
+            let child_pos = commit_pos_map[child_hash];
+            if commits[child_pos.1].parent_commit_hashes[0] == *hash {
+                draw_connection(
+                    &mut edges,
+                    (pos_x, pos_y),
+                    child_pos,
+                    child_pos.0,
+                    child_pos.0,
+                );
             }
         }
 
-        if max_pos_x < pos_x {
-            max_pos_x = pos_x;
-        }
+        max_pos_x = max_pos_x.max(pos_x);
 
         // draw down edge if has parent but parent not in the graph (when max_count is set)
         if !commit.parent_commit_hashes.is_empty()
@@ -634,19 +599,14 @@ fn calc_edges(
                 .is_none()
         {
             edges.push(pos_y, Edge::new(EdgeType::Down, pos_x, pos_x));
-            edges.push_run((pos_y + 1)..commits.len(), pos_x, pos_x, pos_y);
+            edges.push_run(pos_y..commits.len(), pos_x, pos_x, pos_y);
         }
     }
 
-    // the lane of the commit of each row
-    let commit_pos_xs: Vec<usize> = commits
-        .iter()
-        .map(|c| commit_pos_map[&c.commit_hash].0)
-        .collect();
-    // and the rows of each lane's commits, in order, to tell one between two rows in no time
+    // the rows of each lane's commits, in order, to tell one between two rows in no time
     let mut lane_rows: Vec<Vec<usize>> = vec![Vec::new(); max_pos_x + 1];
-    for (y, &x) in commit_pos_xs.iter().enumerate() {
-        lane_rows[x].push(y);
+    for (y, c) in commits.iter().enumerate() {
+        lane_rows[commit_pos_map[&c.commit_hash].0].push(y);
     }
     let commit_in = |x: usize, rows: &Range<usize>| {
         lane_rows.get(x).is_some_and(|ys| {
@@ -654,83 +614,100 @@ fn calc_edges(
             ys.get(first).is_some_and(|y| *y < rows.end)
         })
     };
+    let mut occupied_columns = Vec::new();
+    // Check every merge edge for overlaps, including edges whose endpoints share a column.
     for commit in commits {
         let (pos_x, pos_y) = commit_pos_map[&commit.commit_hash];
         let hash = &commit.commit_hash;
 
         for child_hash in links.children_hash(hash) {
             let (child_pos_x, child_pos_y) = commit_pos_map[child_hash];
+            if commits[child_pos_y].parent_commit_hashes[0] == *hash {
+                continue;
+            }
 
-            if pos_x == child_pos_x {
-                // commit
-                // skip
-                continue;
-            }
-            let child_first_parent_hash = &commits[child_pos_y].parent_commit_hashes[0];
-            if *child_first_parent_hash == *hash {
-                // branch
-                // skip
-                continue;
-            }
-            // merge: straight up its lane, unless a commit or another commit's line is in the
-            // way, then detouring right of them
             let between = (child_pos_y + 1)..pos_y;
-            let in_the_way = commit_in(pos_x, &between)
-                || edges
-                    .runs_crossing(between.clone())
-                    .any(|run| run.pos_x == pos_x && run.parent != pos_y);
-            let mut new_pos_x = pos_x;
-            if in_the_way {
-                // right of the lines of other commits there, the rightmost of them, once one is
-                // at or right of its lane: walked row by row it ended there all the same
-                let rightmost = (edges.runs_crossing(between.clone()))
-                    .filter(|run| run.parent != pos_y)
-                    .map(|run| run.pos_x)
-                    .max();
-                new_pos_x = rightmost.filter(|x| *x >= pos_x).map_or(pos_x, |x| x + 1);
-                // and of the commits in the column it moved to
-                while commit_in(new_pos_x, &between) {
-                    new_pos_x += 1;
+            occupied_columns.clear();
+            occupied_columns.extend((0..max_pos_x + 2).map(|x| commit_in(x, &between)));
+            // the lines of other commits over these rows, their ends included when they face
+            // the rows between
+            for run in edges.runs_crossing(child_pos_y..pos_y) {
+                if run.parent != pos_y {
+                    occupied_columns[run.pos_x] = true;
                 }
             }
-            if new_pos_x != pos_x {
-                // detour
-                edges.push(pos_y, Edge::new(EdgeType::Right, pos_x, pos_x));
-                for x in (pos_x + 1)..new_pos_x {
-                    edges.push(pos_y, Edge::new(EdgeType::Horizontal, x, pos_x));
-                }
-                edges.push(pos_y, Edge::new(EdgeType::RightBottom, new_pos_x, pos_x));
-                edges.push_run(between, new_pos_x, pos_x, pos_y);
-                edges.push(child_pos_y, Edge::new(EdgeType::RightTop, new_pos_x, pos_x));
-                for x in (child_pos_x + 1)..new_pos_x {
-                    edges.push(child_pos_y, Edge::new(EdgeType::Horizontal, x, pos_x));
-                }
-                edges.push(child_pos_y, Edge::new(EdgeType::Right, child_pos_x, pos_x));
 
-                if max_pos_x < new_pos_x {
-                    max_pos_x = new_pos_x;
-                }
+            let line_pos_x = if occupied_columns[pos_x] {
+                // Prefer an existing column, then the shortest connection on either side.
+                (0..occupied_columns.len())
+                    .filter(|&x| !occupied_columns[x])
+                    .min_by_key(|&x| {
+                        (
+                            x > max_pos_x,
+                            x.abs_diff(pos_x) + x.abs_diff(child_pos_x),
+                            x,
+                        )
+                    })
+                    .unwrap()
             } else {
-                edges.push(pos_y, Edge::new(EdgeType::Up, pos_x, pos_x));
-                edges.push_run(between, pos_x, pos_x, pos_y);
-                if pos_x < child_pos_x {
-                    edges.push(child_pos_y, Edge::new(EdgeType::LeftTop, pos_x, pos_x));
-                    for x in (pos_x + 1)..child_pos_x {
-                        edges.push(child_pos_y, Edge::new(EdgeType::Horizontal, x, pos_x));
-                    }
-                    edges.push(child_pos_y, Edge::new(EdgeType::Left, child_pos_x, pos_x));
-                } else {
-                    edges.push(child_pos_y, Edge::new(EdgeType::RightTop, pos_x, pos_x));
-                    for x in (child_pos_x + 1)..pos_x {
-                        edges.push(child_pos_y, Edge::new(EdgeType::Horizontal, x, pos_x));
-                    }
-                    edges.push(child_pos_y, Edge::new(EdgeType::Right, child_pos_x, pos_x));
-                }
-            }
+                pos_x
+            };
+
+            draw_connection(
+                &mut edges,
+                (pos_x, pos_y),
+                (child_pos_x, child_pos_y),
+                line_pos_x,
+                pos_x,
+            );
+            max_pos_x = max_pos_x.max(line_pos_x);
         }
     }
 
     Some((edges, max_pos_x))
+}
+
+// The line from the commit at `parent` up to its child at `child`, going vertically in column
+// `line_x`, in the colour of the lane `color_x`.
+fn draw_connection(
+    edges: &mut GraphEdges,
+    (parent_x, parent_y): (usize, usize),
+    (child_x, child_y): (usize, usize),
+    line_x: usize,
+    color_x: usize,
+) {
+    for (y, x, straight, left_corner, right_corner) in [
+        (
+            parent_y,
+            parent_x,
+            EdgeType::Up,
+            EdgeType::LeftBottom,
+            EdgeType::RightBottom,
+        ),
+        (
+            child_y,
+            child_x,
+            EdgeType::Down,
+            EdgeType::LeftTop,
+            EdgeType::RightTop,
+        ),
+    ] {
+        if line_x == x {
+            edges.push(y, Edge::new(straight, x, color_x));
+            continue;
+        }
+        let (side, corner) = if line_x < x {
+            (EdgeType::Left, left_corner)
+        } else {
+            (EdgeType::Right, right_corner)
+        };
+        edges.push(y, Edge::new(side, x, color_x));
+        for x in (x.min(line_x) + 1)..x.max(line_x) {
+            edges.push(y, Edge::new(EdgeType::Horizontal, x, color_x));
+        }
+        edges.push(y, Edge::new(corner, line_x, color_x));
+    }
+    edges.push_run(child_y..parent_y, line_x, color_x, parent_y);
 }
 
 #[cfg(test)]

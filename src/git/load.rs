@@ -18,8 +18,8 @@ use crate::{
 };
 
 use super::{
-    git_command, git_output, load_submodules, Commit, CommitHash, CommitsMap, Head, Operation, Ref,
-    RefMap, Repository, SortCommit, TrackState, Tracking, WorkTree,
+    git_command, git_output, load_submodules, ChildrenMap, Commit, CommitHash, Head, Operation,
+    Ref, RefMap, Repository, SortCommit, TrackState, Tracking, WorkTree,
 };
 use crate::git::{diff::empty_tree, text_from_git, FilesSnapshot, IndexRefresh, LoadedFiles, Seen};
 
@@ -165,7 +165,7 @@ impl Repository {
         ref_map: RefMap,
         head: Head,
     ) -> Self {
-        let (parents_map, children_map) = build_commits_maps(&commits);
+        let children_map = build_children_map(&commits);
         let commit_indices = commits
             .iter()
             .enumerate()
@@ -187,7 +187,6 @@ impl Repository {
             submodule_repositories: Default::default(),
             commits,
             commit_indices,
-            parents_map,
             children_map,
             ref_map,
             head,
@@ -585,16 +584,11 @@ fn parse_parent_commit_hashes(s: &str) -> Vec<CommitHash> {
     s.split(' ').map(|s| s.into()).collect()
 }
 
-fn build_commits_maps(commits: &[Commit]) -> (CommitsMap, CommitsMap) {
-    let mut parents_map: CommitsMap = FxHashMap::default();
-    let mut children_map: CommitsMap = FxHashMap::default();
+fn build_children_map(commits: &[Commit]) -> ChildrenMap {
+    let mut children_map = ChildrenMap::default();
     for commit in commits {
         let hash = &commit.commit_hash;
         for parent_hash in &commit.parent_commit_hashes {
-            parents_map
-                .entry(hash.clone())
-                .or_default()
-                .push(parent_hash.clone());
             children_map
                 .entry(parent_hash.clone())
                 .or_default()
@@ -602,7 +596,7 @@ fn build_commits_maps(commits: &[Commit]) -> (CommitsMap, CommitsMap) {
         }
     }
 
-    (parents_map, children_map)
+    children_map
 }
 
 fn merge_stashes_to_commits(commits: Vec<Commit>, stashes: Vec<Commit>) -> Vec<Commit> {
