@@ -266,7 +266,7 @@ The clipboard command to use for copy operations.
 
 ### `core.browser`
 
-<kbd>o</kbd> opens the page of the selected commit, branch, tag or file on the web host of its remote, after confirming in a popup showing the link (<kbd>o</kbd> again or <kbd>Enter</kbd>); <kbd>y</kbd> <kbd>l</kbd> copies its link (<kbd>Y</kbd> in a diff or the lines of a file):
+<kbd>o</kbd> opens the page of the selected commit, branch, tag or file on the web host of its remote, after confirming in a popup showing the link (<kbd>o</kbd> again or <kbd>Enter</kbd>); <kbd>y</kbd> <kbd>l</kbd> copies its link:
 
 - a commit in the graph or the details: the commit
 - a local branch in the sidebar: its page, or a new pull request from it, chosen in the popup (its upstream branch, when it has one)
@@ -428,7 +428,7 @@ Note: Graph colors are specified with `[graph.color]`.
 - type: `string`
 - default: see the example above
 
-The default colors are [Catppuccin Mocha](https://catppuccin.com/palette): blue for the focused panel, mauve for the mark beside the selected row and for picked commits, and overlay grays for hints and dividers. Any of them can be overridden here. They are 24-bit colors; set them to ANSI color names (like the defaults of serie) for a terminal without true color.
+The default colors are [Catppuccin Mocha](https://catppuccin.com/palette): lavender for the focused panel, mauve for the mark beside the selected row and for picked commits, and overlay grays for hints and dividers. Any of them can be overridden here. They are 24-bit colors; set them to ANSI color names (like the defaults of serie) for a terminal without true color.
 
 The title of the focused panel is colored text, `panel_title_focused_fg`, like lazygit. Give it a background with `panel_title_focused_bg` to show it as a badge instead, like `panel_title_focused_fg = "#11111b"` on `panel_title_focused_bg = "#b4befe"`. The titles of the popups follow it.
 

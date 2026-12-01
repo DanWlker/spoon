@@ -138,8 +138,8 @@ While a rebase, merge, cherry-pick or revert is stopped (on conflicts, or to edi
 
 The other commands ask first, in a popup showing what they do and the git commands they run:
 
-- <kbd>r</kbd> rebase: the current branch onto the selected commit, named by its hash (not a branch or tag at it), stashing and reapplying local changes (checked by `rebase.autoStash`, or by default when it is not set).
-- <kbd>m</kbd> merge: the selected commit, named by its hash (not a branch or tag at it), into the current branch: fast-forward if possible, always a merge commit, fast-forward only, squash, or don't commit (`merge.ff` picks the default: `false` a merge commit, `only` fast-forward only). Squashing and not committing leave the changes on the local changes page, with the message git prepared.
+- <kbd>r</kbd> rebase: the current branch onto the selected commit, named by the one local branch at it, else by its hash, stashing and reapplying local changes (checked by `rebase.autoStash`, or by default when it is not set).
+- <kbd>m</kbd> merge: the selected commit, named by the one local branch at it (so the message says "Merge branch 'x'"), else by its hash, into the current branch: fast-forward if possible, always a merge commit, fast-forward only, squash, or don't commit (`merge.ff` picks the default: `false` a merge commit, `only` fast-forward only). Squashing and not committing leave the changes on the local changes page, with the message git prepared.
 - <kbd>Space</kbd> checkout: a branch at the selected commit (a remote branch becomes a new local branch tracking it) or the commit itself (detached). The local changes are kept (git refuses when they conflict), stashed and reapplied, or discarded (untracked files are kept). On a stash with no branch or tag at it, <kbd>Space</kbd> applies the stash instead, as in the sidebar.
 - <kbd>C</kbd> cherry-pick: the picked commits (oldest first), or the selected one, committing them or leaving the changes on the local changes page, optionally appending "(cherry picked from commit …)" to the messages. Merge commits are refused.
 - <kbd>s</kbd> squash: each picked commit, or the selected one, into its parent, combining their messages or keeping the parent's (fixup), with an interactive rebase from there, stashing and reapplying local changes like rebase. The commits must be on the current branch, with no merge commits after them.
@@ -257,7 +257,7 @@ The checks every few seconds leave git's index as it is, so a git command you ru
 
 Nothing is reloaded while a git command runs (but a fetch, pull or push, as in lazygit), the local changes are staged, a popup is open, or something is being typed or confirmed; a check skipped meanwhile runs again as soon as that ends.
 
-Everything the app shows, its keys included, is the repository as last loaded. A command runs on what you chose from it, without checking git again first: a change made outside since, before the next check, is not caught, so a popup that says "Reset main" resets whatever is checked out by then.
+Everything the app shows, its keys included, is the repository as last loaded, and a command runs on what you chose from it. The commands that would lose something check git first, and do nothing when it changed outside since, saying to try again once reloaded: resetting (`HEAD` still at the commit loaded, so a commit made meanwhile isn't dropped), deleting branches (each still at its commit), applying, popping or dropping a stash (`stash@{1}` still that stash, which a stash pushed meanwhile would make another) and amending (`HEAD` still the commit amended). Other changes made outside before the next check are not caught.
 
 #### Picking files
 
@@ -314,12 +314,11 @@ The commands on the refs ask first, in a popup:
 - <kbd>L</kbd> shows only the commits of the current branch, on any row, like on the graph (nothing while the current branch has no commits). This branch only (`this_branch_only`, bound to no key, in the menu of a branch or remote branch) shows only the selected branch's commits, another branch's instead, and on the same one all of them again.
 - <kbd>Space</kbd> on a stash applies it, keeping it in the stash list, or pops it (applies, then drops it; git keeps it when it stops on conflicts), optionally restoring what was staged as staged (`--index`); the local changes page shows the result.
 
-The refs are always shown on the left. <kbd>1</kbd> focuses them, and the page shows what is selected:
-`Local Changes` shows the local changes page, a branch, remote branch, tag or stash shows the commit graph at it, as the sidebar moves with `ui.refs.follow` on, else when <kbd>Enter</kbd> leaves the sidebar.
+The refs are shown on the left of the commit graph. <kbd>1</kbd> focuses them, and the graph shows what is selected: a branch, remote branch, tag or stash selects its commit, as the sidebar moves with `ui.refs.follow` on, else when <kbd>Enter</kbd> leaves the sidebar.
 <kbd>Tab</kbd> switches between the local changes page and the commit graph, from anywhere, keeping the local changes page as it was (the commit message being written, the selected file). The bar at the top shows the page open and the count of local changes; the sidebar is on the commit graph only, and has the focus when switching to it, unless shrunk.
 
 In the commit graph, <kbd>2</kbd> focuses the commit list and <kbd>3</kbd> <kbd>4</kbd> <kbd>5</kbd> open the details of the selected commit on the info / changes / files tab.
-Coming back to the commit graph from the local changes page (<kbd>Tab</kbd>), the details open again as they were, with the focus on the commit list.
+Coming back to the commit graph from the local changes page (<kbd>Tab</kbd>), the details open again as they were; the sidebar has the focus (unless shrunk), and leaving it goes to the commit list.
 While the details are open, <kbd>2</kbd> moves the focus to the commit list above, where moving the selection shows the details of each commit, and <kbd>3</kbd> - <kbd>5</kbd> or <kbd>Enter</kbd> go back to the details; <kbd>Esc</kbd> there clears the picked commits, but doesn't close the details.
 
 #### Local Changes
