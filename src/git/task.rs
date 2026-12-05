@@ -727,9 +727,9 @@ pub fn stash_args(paths: &[String], message: &str) -> GitArgs {
     GitCommand::Stash.args(args)
 }
 
-// A git command of the app, taking no lock it can do without, like `git status` refreshing the
-// index, which would make the user's own git commands fail meanwhile, but where it says so, see
-// `IndexRefresh`. In tests, the git config of
+// A git command of the app, taking no lock it can do without, like `git status` saving the index
+// it refreshed: one running in the background would make a git command running meanwhile, the
+// app's or the user's, fail on the lock, a rebase stopping halfway. In tests, the git config of
 // the user's home and system is left out, so the tests behave alike everywhere. A signature's check
 // would come before the fields read from `log`, `show` and `stash list`.
 pub fn git_command() -> Command {

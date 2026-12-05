@@ -9,7 +9,7 @@ use std::{
 
 use crate::{
     event::{AppEvent, Sender},
-    git::{refs_snapshot, FilesSnapshot, GitFiles, IndexRefresh},
+    git::{refs_snapshot, FilesSnapshot, GitFiles},
 };
 
 // What the refresher sent last, held by its events until the app handled them: the next check
@@ -93,15 +93,9 @@ pub fn spawn(
                     break;
                 }
             }
-            // poked on getting the focus back or after the app's own change, see `IndexRefresh`
-            let refresh = match std::mem::take(&mut owed) {
-                true => Some(IndexRefresh::Saved),
-                false => tick
-                    .is_multiple_of(files_every)
-                    .then_some(IndexRefresh::Skipped),
-            };
-            if let Some(refresh) = refresh {
-                let files = FilesSnapshot::load(&work_tree, &git_files, refresh);
+            // poked on getting the focus back or after the app's own change
+            if std::mem::take(&mut owed) || tick.is_multiple_of(files_every) {
+                let files = FilesSnapshot::load(&work_tree, &git_files);
                 if !tx.try_send(AppEvent::FilesTick(files, Unhandled(unhandled))) {
                     break;
                 }
@@ -182,11 +176,11 @@ mod tests {
         assert!(matches!(next(&rx), AppEvent::FilesTick(..)));
     }
 
-    // The files checked on a tick leave the index as it is; checked when poked, like on getting
-    // the focus back, git saves what it refreshed of it: a file touched, unchanged, isn't looked
-    // at again by the next checks.
+    // No check writes the index, on a tick nor when poked, like on getting the focus back: saving
+    // what git refreshed of it takes its lock, which made a rebase running meanwhile stop halfway,
+    // see `git_command`.
     #[test]
-    fn test_poked_check_saves_the_index_refreshed() {
+    fn test_checks_leave_the_index_as_it_is() {
         let ms = Duration::from_millis;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
@@ -218,7 +212,7 @@ mod tests {
         drop(held);
         assert!(matches!(next(&rx), AppEvent::RefsSnapshot(..)));
         assert!(matches!(next(&rx), AppEvent::FilesTick(..)));
-        assert_ne!(written(), before);
+        assert_eq!(written(), before);
     }
 
     #[test]

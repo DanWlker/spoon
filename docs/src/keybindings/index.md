@@ -253,7 +253,7 @@ Like lazygit, the app picks up changes made elsewhere, in an editor or another t
 - every 2 seconds, it checks where the local branches and `HEAD` point, and whether a rebase, merge, cherry-pick or revert is in progress; when that changed (a commit, a checkout, or a merge stopped on conflicts in another terminal), everything is reloaded, like <kbd>Ctrl-r</kbd>.
 - when the terminal gets the focus back, both are checked right away.
 
-The checks every few seconds leave git's index as it is, so a git command you run meanwhile doesn't fail on its lock; those after the app's own changes and on getting the focus back save what git refreshed in it, like lazygit, so after a tool touched every file the next checks don't read them all again. A check waits for the one before to be shown, so none pile up while an editor runs.
+The app's checks never write git's index, so they can't make a git command running meanwhile, the app's or yours, fail on its lock, which would stop a rebase halfway. Unlike lazygit, the checks after the app's own changes and on getting the focus back don't save what git refreshed in it either, so after a tool touched every file the checks read them all again until a git command writes the index, like staging or committing. A check waits for the one before to be shown, so none pile up while an editor runs.
 
 Nothing is reloaded while a git command runs (but a fetch, pull or push, as in lazygit), the local changes are staged, a popup is open, or something is being typed or confirmed; a check skipped meanwhile runs again as soon as that ends.
 

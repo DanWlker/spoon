@@ -7,8 +7,7 @@ use crate::background::Cancel;
 
 use super::{
     fits_a_command_line, git_output, git_output_bytes, git_output_bytes_until, index_entries,
-    load_local_changes, pathspecs, text_from_git, tree_entries, work_path, IndexRefresh,
-    Repository, GITLINK,
+    load_local_changes, pathspecs, text_from_git, tree_entries, work_path, Repository, GITLINK,
 };
 
 // Whether `folder`, of a work tree, is a repository of its own, a submodule checked out, see
@@ -189,7 +188,7 @@ pub fn submodule_info(root: &Path, path: &str) -> Option<SubmoduleInfo> {
         });
     };
     Some(SubmoduleInfo {
-        uncommitted: Some(load_local_changes(&submodule, IndexRefresh::Skipped).count()),
+        uncommitted: Some(load_local_changes(&submodule).count()),
         index,
         head: Some(head),
     })

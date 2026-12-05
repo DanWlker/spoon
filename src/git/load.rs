@@ -21,7 +21,7 @@ use super::{
     git_command, git_output, load_submodules, ChildrenMap, Commit, CommitHash, Head, Operation,
     Ref, RefMap, Repository, SortCommit, TrackState, Tracking, WorkTree,
 };
-use crate::git::{diff::empty_tree, text_from_git, FilesSnapshot, IndexRefresh, LoadedFiles, Seen};
+use crate::git::{diff::empty_tree, text_from_git, FilesSnapshot, LoadedFiles, Seen};
 
 // Run once the commits are listed while a repository loads on this thread, for a test to change
 // the repository then.
@@ -65,7 +65,7 @@ impl Repository {
                 path: path.to_path_buf(),
                 files: files.clone(),
             };
-            let local_changes = scope.spawn(move || work_tree.load_files(IndexRefresh::Skipped));
+            let local_changes = scope.spawn(move || work_tree.load_files());
             let remotes = scope.spawn(|| load_remotes(path));
             let textconv_drivers = scope.spawn(|| load_textconv_drivers(path));
             let operation = scope.spawn(|| files.operation());
@@ -1035,11 +1035,7 @@ mod tests {
         assert_eq!(repository.loaded_local_change_count(), 1);
         // taken again, the page loads them again, see `LocalChangesState::restore`
         assert_eq!(taken(&repository), (1, Seen::Again));
-        repository.set_local_changes(crate::git::FilesSnapshot::load(
-            path,
-            &GitFiles::of(path),
-            IndexRefresh::Skipped,
-        ));
+        repository.set_local_changes(crate::git::FilesSnapshot::load(path, &GitFiles::of(path)));
         assert_eq!(taken(&repository), (2, Seen::First));
         // a `git status` started before is older than them: dropped
         let older = crate::git::FilesSnapshot::of(Default::default(), 0, before);

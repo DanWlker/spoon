@@ -32,7 +32,7 @@ pub use load::{read_head_commit, refs_snapshot, GitFile, GitFiles, LoadOptions, 
 use local_changes::LoadedFiles;
 use local_changes::{load_local_changes, parse_name_status};
 pub use local_changes::{
-    Entry, FilesSnapshot, IndexRefresh, LocalChangeFile, LocalChangeStatus, LocalChanges, Seen,
+    Entry, FilesSnapshot, LocalChangeFile, LocalChangeStatus, LocalChanges, Seen,
 };
 use submodule::{load_submodules, SubmoduleRepositories};
 pub use submodule::{submodule_gitlink_at, submodule_info};

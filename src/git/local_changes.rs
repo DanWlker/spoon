@@ -19,7 +19,7 @@ use super::{
 impl Repository {
     #[cfg(test)]
     pub fn local_changes(&self) -> LocalChanges {
-        load_local_changes(&self.path, IndexRefresh::Skipped)
+        load_local_changes(&self.path)
     }
 
     // The number of local changes, as they were last loaded, counted then, see `FilesSnapshot`.
@@ -291,23 +291,12 @@ impl LocalChanges {
     }
 }
 
-// Whether `git status` saves in the index what it refreshed of it, taking its lock, like lazygit:
-// the checks after the app's own changes and on getting the focus back do, so the next ones don't
-// look at every file again after a tool touched them all; those every few seconds don't, which
-// would make a git command the user runs meanwhile fail on the lock.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IndexRefresh {
-    Skipped,
-    Saved,
-}
-
-pub(super) fn load_local_changes(path: &Path, refresh: IndexRefresh) -> LocalChanges {
+// The changes `git status` finds, which doesn't save in the index what it refreshed of it, see
+// `git_command`: the next checks look at the files a tool touched again, until a git command
+// writes the index.
+pub(super) fn load_local_changes(path: &Path) -> LocalChanges {
     let args = ["status", "--porcelain=v1", "--untracked-files=all", "-z"];
-    let mut cmd = git_command();
-    if refresh == IndexRefresh::Saved {
-        cmd.env("GIT_OPTIONAL_LOCKS", "1");
-    }
-    let output = cmd
+    let output = git_command()
         .args(args)
         .current_dir(path)
         .stdin(std::process::Stdio::null())
@@ -428,10 +417,10 @@ impl WorkTree {
 
     // The local changes of the work tree with a stamp of their files, see `FilesSnapshot`, the
     // conflicts resolved by hand staged first, see `stage_resolved_conflicts`.
-    pub fn load_files(&self, refresh: IndexRefresh) -> FilesSnapshot {
-        let files = FilesSnapshot::load(&self.path, &self.files, refresh);
+    pub fn load_files(&self) -> FilesSnapshot {
+        let files = FilesSnapshot::load(&self.path, &self.files);
         match self.stage_resolved_conflicts(&files.changes) {
-            true => FilesSnapshot::load(&self.path, &self.files, refresh),
+            true => FilesSnapshot::load(&self.path, &self.files),
             false => files,
         }
     }
@@ -482,9 +471,9 @@ pub struct FilesSnapshot {
 }
 
 impl FilesSnapshot {
-    pub fn load(work_tree: &Path, git_files: &GitFiles, refresh: IndexRefresh) -> Self {
+    pub fn load(work_tree: &Path, git_files: &GitFiles) -> Self {
         let started = Instant::now();
-        let changes = load_local_changes(work_tree, refresh);
+        let changes = load_local_changes(work_tree);
         let stamp = files_stamp(work_tree, git_files, &changes);
         Self::of(changes, stamp, started)
     }
@@ -626,7 +615,7 @@ mod tests {
         git.commit("init", "2024-01-01");
         std::fs::write(path.join("a"), "b\n").unwrap();
         let git_files = GitFiles::of(path);
-        let load = || FilesSnapshot::load(path, &git_files, IndexRefresh::Skipped);
+        let load = || FilesSnapshot::load(path, &git_files);
 
         let before = load();
         assert_eq!(load().stamp, before.stamp);
