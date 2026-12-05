@@ -729,7 +729,9 @@ pub fn stash_args(paths: &[String], message: &str) -> GitArgs {
 
 // A git command of the app, taking no lock it can do without, like `git status` saving the index
 // it refreshed: one running in the background would make a git command running meanwhile, the
-// app's or the user's, fail on the lock, a rebase stopping halfway. In tests, the git config of
+// app's or the user's, fail on the lock, a rebase stopping halfway. `git diff` takes it whatever
+// this says, see `PATCH_DIFF_ARGS`; staging the conflicts resolved by hand on a reload still does,
+// see `stage_resolved_conflicts`. In tests, the git config of
 // the user's home and system is left out, so the tests behave alike everywhere. A signature's check
 // would come before the fields read from `log`, `show` and `stash list`.
 pub fn git_command() -> Command {

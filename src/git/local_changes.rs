@@ -19,7 +19,7 @@ use super::{
 impl Repository {
     #[cfg(test)]
     pub fn local_changes(&self) -> LocalChanges {
-        load_local_changes(&self.path)
+        load_local_changes(&self.path).unwrap()
     }
 
     // The number of local changes, as they were last loaded, counted then, see `FilesSnapshot`.
@@ -292,21 +292,18 @@ impl LocalChanges {
 }
 
 // The changes `git status` finds, which doesn't save in the index what it refreshed of it, see
-// `git_command`: the next checks look at the files a tool touched again, until a git command
-// writes the index.
-pub(super) fn load_local_changes(path: &Path) -> LocalChanges {
+// `git_command`: the next checks look at the files a tool touched again, until git refreshes the
+// index, like on committing. Fails in bare repositories, which have no working tree, and in a
+// broken one, like a submodule whose git directory is gone.
+pub(super) fn load_local_changes(path: &Path) -> std::result::Result<LocalChanges, String> {
     let args = ["status", "--porcelain=v1", "--untracked-files=all", "-z"];
     let output = git_command()
         .args(args)
         .current_dir(path)
         .stdin(std::process::Stdio::null())
-        .output();
-    // fails in bare repositories, which have no working tree
-    output
-        .ok()
-        .and_then(|output| output_result(&args, output).ok())
-        .map(|out| parse_status_porcelain(&out))
-        .unwrap_or_default()
+        .output()
+        .map_err(|e| format!("failed to run git status: {e}"))?;
+    output_result(&args, output).map(|out| parse_status_porcelain(&out))
 }
 
 fn parse_status_porcelain(bytes: &[u8]) -> LocalChanges {
@@ -417,11 +414,11 @@ impl WorkTree {
 
     // The local changes of the work tree with a stamp of their files, see `FilesSnapshot`, the
     // conflicts resolved by hand staged first, see `stage_resolved_conflicts`.
-    pub fn load_files(&self) -> FilesSnapshot {
-        let files = FilesSnapshot::load(&self.path, &self.files);
+    pub fn load_files(&self) -> std::result::Result<FilesSnapshot, String> {
+        let files = FilesSnapshot::load(&self.path, &self.files)?;
         match self.stage_resolved_conflicts(&files.changes) {
             true => FilesSnapshot::load(&self.path, &self.files),
-            false => files,
+            false => Ok(files),
         }
     }
 
@@ -471,11 +468,11 @@ pub struct FilesSnapshot {
 }
 
 impl FilesSnapshot {
-    pub fn load(work_tree: &Path, git_files: &GitFiles) -> Self {
+    pub fn load(work_tree: &Path, git_files: &GitFiles) -> std::result::Result<Self, String> {
         let started = Instant::now();
-        let changes = load_local_changes(work_tree);
+        let changes = load_local_changes(work_tree)?;
         let stamp = files_stamp(work_tree, git_files, &changes);
-        Self::of(changes, stamp, started)
+        Ok(Self::of(changes, stamp, started))
     }
 
     pub fn of(changes: LocalChanges, stamp: u64, started: Instant) -> Self {
@@ -615,7 +612,7 @@ mod tests {
         git.commit("init", "2024-01-01");
         std::fs::write(path.join("a"), "b\n").unwrap();
         let git_files = GitFiles::of(path);
-        let load = || FilesSnapshot::load(path, &git_files);
+        let load = || FilesSnapshot::load(path, &git_files).unwrap();
 
         let before = load();
         assert_eq!(load().stamp, before.stamp);

@@ -380,7 +380,7 @@ fn take_step(step: Step, app: &mut App, path: &Path, ec: &EventController) {
                 Default::default(),
             ));
             ec.send(AppEvent::FilesTick(
-                FilesSnapshot::load(path, git_dir),
+                FilesSnapshot::load(path, git_dir).unwrap(),
                 Default::default(),
             ));
         }
@@ -1645,7 +1645,7 @@ fn test_files_changed_outside_come_with_their_trees() {
         vec![Step::Act(Box::new(|app| {
             let (path, git_dir) = (app.repository.path(), app.repository.git_files());
             std::fs::write(path.join("f.txt"), "changed\n").unwrap();
-            let files = FilesSnapshot::load(path, git_dir);
+            let files = FilesSnapshot::load(path, git_dir).unwrap();
             let rows = files.trees[0].rows(|_| true, |_| true);
             assert_eq!(rows.iter().map(|r| &*r.path).collect::<Vec<_>>(), ["f.txt"]);
             app.handle_event(AppEvent::FilesTick(files, Default::default()));

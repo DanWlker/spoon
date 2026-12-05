@@ -93,9 +93,12 @@ pub fn spawn(
                     break;
                 }
             }
-            // poked on getting the focus back or after the app's own change
-            if std::mem::take(&mut owed) || tick.is_multiple_of(files_every) {
-                let files = FilesSnapshot::load(&work_tree, &git_files);
+            // poked on getting the focus back or after the app's own change; when `git status`
+            // fails, nothing is sent, the screen keeping what it shows
+            let files = (std::mem::take(&mut owed) || tick.is_multiple_of(files_every))
+                .then(|| FilesSnapshot::load(&work_tree, &git_files).ok())
+                .flatten();
+            if let Some(files) = files {
                 if !tx.try_send(AppEvent::FilesTick(files, Unhandled(unhandled))) {
                     break;
                 }
@@ -213,6 +216,20 @@ mod tests {
         assert!(matches!(next(&rx), AppEvent::RefsSnapshot(..)));
         assert!(matches!(next(&rx), AppEvent::FilesTick(..)));
         assert_eq!(written(), before);
+    }
+
+    // A check whose `git status` fails, like on a broken index, sends no files, so the screen keeps
+    // what it shows: they were sent empty, the page and the count emptied.
+    #[test]
+    fn test_failing_check_sends_no_files() {
+        let hour = Duration::from_secs(3600);
+        let (dir, poke, rx) = refresher(hour, hour);
+        std::fs::write(dir.path().join(".git/index"), "broken").unwrap();
+        poke.send(Wake::Poke).unwrap();
+        let refs = next(&rx);
+        assert!(matches!(refs, AppEvent::RefsSnapshot(..)));
+        handled_before(&poke);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

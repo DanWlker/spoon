@@ -155,11 +155,12 @@ impl Section {
     }
 }
 
-// The files loaded again after a change, and the error of the change, see `change_files`.
+// The files loaded again after a change, and the error of the change, see `change_files`; None
+// when `git status` failed, its error the result's then, the files shown left as they are.
 #[derive(Debug)]
 struct ReloadedFiles {
     result: Result<(), String>,
-    files: FilesSnapshot,
+    files: Option<FilesSnapshot>,
 }
 
 // What is kept of the page while it isn't shown, or across a refresh.
@@ -1476,7 +1477,7 @@ impl<'a> LocalChangesState<'a> {
             true if self.needs_reload(&files.changes) => self.reload(),
             true => self.show_files(ReloadedFiles {
                 result: Ok(()),
-                files,
+                files: Some(files),
             }),
             false => {}
         }
@@ -1511,11 +1512,20 @@ impl<'a> LocalChangesState<'a> {
         let amend_base = self.draft.amend_base().map(String::from);
         let work = move || {
             let result = change(&work_tree);
-            let mut files = work_tree.load_files();
-            if let Some(base) = amend_base {
-                files = files.with_staged(work_tree.staged_changes_against(&base));
+            let files = work_tree.load_files().map(|files| match amend_base {
+                Some(base) => files.with_staged(work_tree.staged_changes_against(&base)),
+                None => files,
+            });
+            match files {
+                Ok(files) => ReloadedFiles {
+                    result,
+                    files: Some(files),
+                },
+                Err(err) => ReloadedFiles {
+                    result: result.and(Err(err)),
+                    files: None,
+                },
             }
-            ReloadedFiles { result, files }
         };
         match &self.background {
             Some(tx) => {
@@ -1551,20 +1561,20 @@ impl<'a> LocalChangesState<'a> {
     }
 
     fn show_files(&mut self, reloaded: ReloadedFiles) {
-        let ReloadedFiles {
-            result,
-            files:
-                FilesSnapshot {
-                    changes,
-                    count,
-                    trees,
-                    stamp,
-                    ..
-                },
-        } = reloaded;
+        let ReloadedFiles { result, files } = reloaded;
         if let (Err(err), Some(tx)) = (result, &self.background) {
             tx.send(AppEvent::NotifyError(err));
         }
+        let Some(FilesSnapshot {
+            changes,
+            count,
+            trees,
+            stamp,
+            ..
+        }) = files
+        else {
+            return;
+        };
         let selected_path = self.selected_path();
         self.files_stamp = stamp;
         self.changes = changes;
@@ -2526,7 +2536,7 @@ mod tests {
         assert!(!state.is_files_focused());
         // a file changed outside the app leaves the focus in the panel
         fs::write(superproject.join("other.txt"), "x\n")?;
-        let files = FilesSnapshot::load(&superproject, repository.git_files());
+        let files = FilesSnapshot::load(&superproject, repository.git_files())?;
         assert!(state.reload_if_changed(files));
         assert!(state.is_submodule_focused());
         state.back();
@@ -5332,7 +5342,7 @@ mod tests {
         select_row(&mut state, "a.txt");
         state.pane.scroll_state().scroll(3);
         // as loaded in the background
-        let files = || FilesSnapshot::load(repo_path, repository.git_files());
+        let files = || FilesSnapshot::load(repo_path, repository.git_files()).unwrap();
 
         // nothing changed: the diff stays scrolled
         state.reload_if_changed(files());
@@ -5594,6 +5604,33 @@ mod tests {
         Ok(())
     }
 
+    // `git status` failing after a change, like on a broken index, says so and leaves the files
+    // shown as they are: they were emptied, the error left out.
+    #[test]
+    fn test_status_failing_after_a_change_keeps_the_files() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let repo_path = dir.path();
+        let git = GitRepository::new(repo_path);
+        git.init();
+        fs::write(repo_path.join("a.txt"), "1\n")?;
+        git.add(&["a.txt"]);
+        git.commit("init", "2024-01-01");
+        fs::write(repo_path.join("a.txt"), "2\n")?;
+
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let mut state = LocalChangesState::load(&repository);
+        assert_eq!(state.change_count, 1);
+        let index = repo_path.join(".git/index");
+        let err = state
+            .change_files(move |_| fs::write(&index, "broken").map_err(|e| e.to_string()))
+            .unwrap_err();
+        assert!(err.contains("index"), "{err}");
+        assert_eq!(state.change_count, 1);
+        assert_eq!(state.changes.unstaged[0].path, "a.txt");
+        Ok(())
+    }
+
     // A file changed outside the app, not the one shown, threw the focus out of the conflict panel
     // and set its choice back to the first.
     #[test]
@@ -5611,7 +5648,7 @@ mod tests {
         state.move_conflict_item(Direction::Right);
         assert!(state.is_conflict_focused());
         fs::write(repo_path.join("other.txt"), "x\n")?;
-        let files = FilesSnapshot::load(repo_path, repository.git_files());
+        let files = FilesSnapshot::load(repo_path, repository.git_files()).unwrap();
         assert!(state.reload_if_changed(files));
         assert!(state.is_conflict_focused());
         assert_eq!(
@@ -5642,7 +5679,7 @@ mod tests {
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "a.txt");
         state.toggle_visual();
-        let files = || FilesSnapshot::load(repo_path, repository.git_files());
+        let files = || FilesSnapshot::load(repo_path, repository.git_files()).unwrap();
         // the same files, one changed again
         fs::write(repo_path.join("b.txt"), "3\n")?;
         assert!(state.reload_if_changed(files()));

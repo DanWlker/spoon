@@ -100,7 +100,8 @@ impl WorkTree {
     }
 
     // Stages the conflicts of `changes` resolved by hand like lazygit does (see
-    // `resolved_conflicts`). Returns whether it staged some.
+    // `resolved_conflicts`). Returns whether it staged some. It takes the index's lock, also on a
+    // reload a check started: the one write a check makes, see `git_command`.
     pub fn stage_resolved_conflicts(&self, changes: &LocalChanges) -> bool {
         let conflicted: Vec<&str> = changes
             .unstaged

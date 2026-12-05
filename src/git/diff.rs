@@ -274,10 +274,15 @@ fn diff_summary(path: &Path, base: &str, target: &str, cancel: &Cancel) -> Vec<F
 // A diff in the format it is parsed in, and applied back as a patch: ignoring user config that
 // changes it, like colors, external diff tools or other prefixes. Files converted to text to diff
 // them are shown so, without hunks to apply, see `ParsedDiff::drop_converted`. Paths are not
-// quoted, so `+++ b/é.txt` names the file as it is (tabs and quotes in names still are).
-const PATCH_DIFF_ARGS: [&str; 7] = [
+// quoted, so `+++ b/é.txt` names the file as it is (tabs and quotes in names still are). A diff
+// of the work tree doesn't save in the index the stat it refreshed, which takes its lock whatever
+// `GIT_OPTIONAL_LOCKS` says, see `git_command`; the output is the same. Not `git diff-files`,
+// which leaves out the user's `diff.algorithm`, unlike the staged diff.
+const PATCH_DIFF_ARGS: [&str; 9] = [
     "-c",
     "core.quotePath=false",
+    "-c",
+    "diff.autoRefreshIndex=false",
     "diff",
     "--no-color",
     "--no-ext-diff",
@@ -376,6 +381,40 @@ mod tests {
         assert_eq!(diff, TOO_MANY_FILES);
         let diff = repository.local_change_diff(&paths, DiffOf::Unstaged, 3);
         assert_eq!(diff, TOO_MANY_FILES);
+    }
+
+    // The diff of a folder holding a file touched but unchanged leaves the index as it is: `git
+    // diff` saved the stat it refreshed, taking the index's lock, whatever `GIT_OPTIONAL_LOCKS`
+    // says, which made a rebase running meanwhile stop halfway.
+    #[test]
+    fn test_unstaged_diff_leaves_the_index_as_it_is() {
+        use crate::test_support::git::GitRepository;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let repo = GitRepository::new(path);
+        repo.init();
+        std::fs::create_dir(path.join("d")).unwrap();
+        std::fs::write(path.join("d/a"), "a\n").unwrap();
+        std::fs::write(path.join("d/b"), "b\n").unwrap();
+        repo.add(&["d"]);
+        repo.commit("c1", "2024-01-01");
+        let touched = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(path.join("d/a"))
+            .unwrap()
+            .set_modified(touched)
+            .unwrap();
+        std::fs::write(path.join("d/b"), "changed\n").unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let index = path.join(".git/index");
+        let written = || std::fs::metadata(&index).unwrap().modified().unwrap();
+        let before = written();
+        let diff = repository.local_change_diff(&["d"], DiffOf::Unstaged, 3);
+        assert!(diff.contains("+changed"), "{diff}");
+        assert!(!diff.contains("d/a"), "{diff}");
+        assert_eq!(written(), before);
     }
 
     // The changes and the files of a commit stop loading once nobody waits for them, like once

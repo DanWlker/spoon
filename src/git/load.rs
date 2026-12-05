@@ -85,8 +85,13 @@ impl Repository {
             AFTER_LISTED.with(|hook| hook.take().map(|hook| hook()));
             repository.remotes = joined(remotes);
             repository.textconv_drivers = joined(textconv_drivers);
+            // none in a bare repository, which has no work tree; nothing shown yet to keep when
+            // `git status` fails otherwise
+            let local_changes = joined(local_changes).unwrap_or_else(|_| {
+                FilesSnapshot::of(Default::default(), 0, local_changes_started)
+            });
             repository.loaded_local_changes = Mutex::new(LoadedFiles {
-                files: joined(local_changes),
+                files: local_changes,
                 seen: Seen::First,
             });
             repository.local_changes_started = Mutex::new(local_changes_started);
@@ -1035,7 +1040,8 @@ mod tests {
         assert_eq!(repository.loaded_local_change_count(), 1);
         // taken again, the page loads them again, see `LocalChangesState::restore`
         assert_eq!(taken(&repository), (1, Seen::Again));
-        repository.set_local_changes(crate::git::FilesSnapshot::load(path, &GitFiles::of(path)));
+        repository
+            .set_local_changes(crate::git::FilesSnapshot::load(path, &GitFiles::of(path)).unwrap());
         assert_eq!(taken(&repository), (2, Seen::First));
         // a `git status` started before is older than them: dropped
         let older = crate::git::FilesSnapshot::of(Default::default(), 0, before);

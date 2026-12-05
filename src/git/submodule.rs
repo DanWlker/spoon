@@ -188,7 +188,8 @@ pub fn submodule_info(root: &Path, path: &str) -> Option<SubmoduleInfo> {
         });
     };
     Some(SubmoduleInfo {
-        uncommitted: Some(load_local_changes(&submodule).count()),
+        // unknown, not none, when `git status` fails in it
+        uncommitted: load_local_changes(&submodule).ok().map(|c| c.count()),
         index,
         head: Some(head),
     })
@@ -326,6 +327,27 @@ mod tests {
         // a plain path is not a submodule
         assert!(!repository.is_submodule("base"));
         assert!(submodule_info(repository.path(), "base").is_none());
+    }
+
+    // A submodule whose `git status` fails, like on a broken index, has its uncommitted files
+    // unknown: they were said to be none.
+    #[test]
+    fn test_submodule_info_of_a_broken_submodule() {
+        let dir = tempfile::tempdir().unwrap();
+        let superproject = repository_with_submodule(dir.path());
+        let sub = superproject.join("sub");
+        let index = git_output(
+            &sub,
+            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        )
+        .unwrap();
+        std::fs::write(index.trim_end(), "broken").unwrap();
+
+        let repository =
+            Repository::load(&superproject, SortCommit::Chronological, None, false).unwrap();
+        let info = submodule_info(repository.path(), "sub").unwrap();
+        assert!(info.head.is_some());
+        assert_eq!(info.uncommitted, None);
     }
 
     #[test]
