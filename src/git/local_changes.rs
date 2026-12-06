@@ -270,13 +270,6 @@ pub struct LocalChanges {
 }
 
 impl LocalChanges {
-    // Whether a file is conflicted.
-    pub fn has_conflicts(&self) -> bool {
-        self.unstaged
-            .iter()
-            .any(|f| f.status == LocalChangeStatus::Conflicted)
-    }
-
     // Number of distinct paths with uncommitted changes, counting a path that is both staged and unstaged once.
     pub fn count(&self) -> usize {
         let mut paths: Vec<&str> = self
@@ -412,14 +405,9 @@ impl WorkTree {
             .unwrap_or_default()
     }
 
-    // The local changes of the work tree with a stamp of their files, see `FilesSnapshot`, the
-    // conflicts resolved by hand staged first, see `stage_resolved_conflicts`.
+    // The local changes of the work tree with a stamp of their files, see `FilesSnapshot`.
     pub fn load_files(&self) -> std::result::Result<FilesSnapshot, String> {
-        let files = FilesSnapshot::load(&self.path, &self.files)?;
-        match self.stage_resolved_conflicts(&files.changes) {
-            true => FilesSnapshot::load(&self.path, &self.files),
-            false => Ok(files),
-        }
+        FilesSnapshot::load(&self.path, &self.files)
     }
 
     // Stages the paths: `git add -- <paths>`, the command a user would type. It records the

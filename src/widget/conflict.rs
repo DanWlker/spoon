@@ -53,6 +53,9 @@ pub struct ConflictView {
     // whether the working tree has a file there to open in the editor: not a symlink, which the
     // editor would follow, nor a submodule
     pub editable: bool,
+    // resolved by hand, no marker left, to stage (see `resolved_conflicts`): the sides are left
+    // empty then, there being no conflict to show nor a side to keep, which would undo the edit
+    pub resolved: bool,
 }
 
 impl ConflictView {
@@ -81,6 +84,14 @@ impl ConflictView {
             let size = conflict_marker_size(repository, path);
             if let Some(view) = parse_conflict_markers(&crate::git::text_from_git(&bytes), size) {
                 return ConflictView { editable, ..view };
+            }
+            // no markers: edited by hand, unless a side deleted it, see `resolved_conflicts`
+            if !crate::git::resolved_conflicts(repository, &[path]).is_empty() {
+                return ConflictView {
+                    editable,
+                    resolved: true,
+                    ..Default::default()
+                };
             }
         }
         let side = |side| {

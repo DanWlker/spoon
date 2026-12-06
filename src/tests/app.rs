@@ -6760,10 +6760,11 @@ fn test_held_key_loads_where_it_stops() {
     }))]]);
 }
 
-// A conflict resolved by hand while the graph is shown is staged once the local changes page
-// opens, as when it opens right after the merge.
+// A conflict resolved by hand isn't staged by the app's checks nor by opening the local changes
+// page: staging takes the index's lock, which made a rebase continued meanwhile in a terminal stop
+// halfway. Space on it stages it.
 #[test]
-fn test_conflict_resolved_on_the_graph_page_staged_on_the_local_changes_page() {
+fn test_conflict_resolved_by_hand_staged_with_space() {
     let dir = tempfile::tempdir().unwrap();
     let path = repository(dir.path());
     let merge = crate::git::git_command()
@@ -6774,18 +6775,29 @@ fn test_conflict_resolved_on_the_graph_page_staged_on_the_local_changes_page() {
     assert!(!merge.status.success());
     let mut harness = Harness::new(&path, launch());
     let unmerged = |path: &Path| git(path, &["ls-files", "-u"]);
-    let checked = path.clone();
+    let (opened, checked, staged) = (path.clone(), path.clone(), path.clone());
+    let resolve = |path: &Path| {
+        std::fs::write(path.join("f.txt"), "a\nboth\nc\n").unwrap();
+        std::fs::write(path.join("new.txt"), "new\n").unwrap();
+    };
     harness.run(vec![
-        vec![Step::Outside(Box::new(|path| {
-            std::fs::write(path.join("f.txt"), "a\nboth\nc\n").unwrap();
-            std::fs::write(path.join("new.txt"), "new\n").unwrap();
-        }))],
+        // resolved while the graph is shown
+        vec![Step::Outside(Box::new(resolve))],
         tick(),
         keys("tab"),
         check(move |app| {
             assert!(matches!(app.view, View::LocalChanges(_)));
-            assert_eq!(unmerged(&checked), "");
+            assert_ne!(unmerged(&opened), "");
         }),
+        // conflicted again, resolved while the page is shown, a check finding it
+        vec![Step::Outside(Box::new(move |path| {
+            git(path, &["checkout", "-q", "-m", "--", "f.txt"]);
+            resolve(path);
+        }))],
+        tick(),
+        check(move |_| assert_ne!(unmerged(&checked), "")),
+        keys("space"),
+        check(move |_| assert_eq!(unmerged(&staged), "")),
     ]);
 }
 

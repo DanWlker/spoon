@@ -3,13 +3,25 @@
 
 use super::*;
 
-// The choices of the conflict panel: a side to keep, or a tool to resolve the conflicts with.
+// The choices of the conflict panel: a side to keep, or a tool to resolve the conflicts with; once
+// resolved by hand, staging it, or the editor again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictItem {
     Existing,
     Incoming,
     MergeTool,
     Editor,
+    Stage,
+}
+
+impl ConflictItem {
+    // The item selected on going into the panel of `view`.
+    pub(super) fn first(view: &ConflictView) -> Self {
+        match view.resolved {
+            true => ConflictItem::Stage,
+            false => ConflictItem::Existing,
+        }
+    }
 }
 
 // Shown beside the files instead of the diff of a conflicted file: its two sides, and the choice
@@ -21,7 +33,19 @@ pub(super) struct ConflictPanel {
 }
 
 impl ConflictPanel {
+    // On `item`, unless `view` doesn't offer it: the sides and the merge tool once resolved by hand,
+    // staging before.
     fn new(view: ConflictView, item: ConflictItem) -> Self {
+        use ConflictItem::*;
+        let offered = match item {
+            Existing | Incoming | MergeTool => !view.resolved,
+            Stage => view.resolved,
+            Editor => view.editable,
+        };
+        let item = match offered {
+            true => item,
+            false => ConflictItem::first(&view),
+        };
         ConflictPanel { view, item }
     }
 }
@@ -43,8 +67,10 @@ impl<'a> LocalChangesState<'a> {
             (Existing | Incoming, Direction::Down) => MergeTool,
             // no file to open for a symlink or a submodule, see `ConflictView::editable`
             (MergeTool, Direction::Down) if view.editable => Editor,
+            (Editor, Direction::Up) if view.resolved => Stage,
             (Editor, Direction::Up) => MergeTool,
             (MergeTool, Direction::Up) => Existing,
+            (Stage, Direction::Down) if view.editable => Editor,
             (item, _) => item,
         };
     }
@@ -64,6 +90,14 @@ impl<'a> LocalChangesState<'a> {
                 let path = crate::git::work_path(self.repository.path(), &path);
                 self.request = Some(Request::External(ExternalRequest::Editor(vec![path], None)));
                 return Ok(());
+            }
+            ConflictItem::Stage => {
+                self.chosen = Focus::Files;
+                // markers may have come back since it loaded
+                return self.change_files(move |tree| {
+                    tree.check_resolved(&[&path])?;
+                    tree.stage_paths(&[&path])
+                });
             }
         };
         self.chosen = Focus::Files;
@@ -169,22 +203,34 @@ impl LocalChangesPanel<'_> {
         let focused = |item| selected_item == Some(item);
         let (ours_name, theirs_name) = side_names(state.repository.operation_in_progress());
 
-        let mut sides = vec![(
-            Some(ConflictItem::Existing),
-            ours_name,
-            &conflict.ours_label,
-            &conflict.ours,
-        )];
-        let empty = String::new();
-        if let Some(base) = &conflict.base {
-            sides.push((None, "Base", &empty, base));
+        if conflict.resolved {
+            // nothing to show of its sides: said in their place, at the bottom of their half
+            let [_, note_area] =
+                Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(sides_area);
+            Paragraph::new(Line::raw("No conflict markers left").fg(theme.fg))
+                .centered()
+                .render(note_area, buf);
         }
-        sides.push((
-            Some(ConflictItem::Incoming),
-            theirs_name,
-            &conflict.theirs_label,
-            &conflict.theirs,
-        ));
+        let empty = String::new();
+        // a resolved file has none, see `ConflictView::resolved`
+        let mut sides = Vec::new();
+        if !conflict.resolved {
+            sides.push((
+                Some(ConflictItem::Existing),
+                ours_name,
+                &conflict.ours_label,
+                &conflict.ours,
+            ));
+            if let Some(base) = &conflict.base {
+                sides.push((None, "Base", &empty, base));
+            }
+            sides.push((
+                Some(ConflictItem::Incoming),
+                theirs_name,
+                &conflict.theirs_label,
+                &conflict.theirs,
+            ));
+        }
         let side_areas =
             Layout::horizontal(vec![Constraint::Fill(1); sides.len()]).split(sides_area);
         let number_width = conflict.last_number().map_or(0, |n| n.to_string().len());
@@ -254,9 +300,21 @@ impl LocalChangesPanel<'_> {
             Some(ConflictItem::MergeTool) => {
                 format!("{select} resolves the conflicts in the merge tool")
             }
-            Some(ConflictItem::Editor) => {
-                format!("{select} opens the file to edit the markers, staged once none is left")
+            Some(ConflictItem::Editor) if conflict.resolved => {
+                format!("{select} opens the file in the editor")
             }
+            Some(ConflictItem::Editor) => {
+                format!(
+                    "{select} opens the file to edit the markers, then stage it once none is left"
+                )
+            }
+            Some(ConflictItem::Stage) => {
+                format!("{select} stages it, marking the conflict resolved")
+            }
+            None if conflict.resolved => format!(
+                "{} to stage it, or to open it in the editor",
+                key(UserEvent::Confirm)
+            ),
             None => format!(
                 "{} to keep a side for the whole file, or to resolve it in a tool",
                 key(UserEvent::Confirm)
@@ -273,7 +331,11 @@ impl LocalChangesPanel<'_> {
         let editor = conflict
             .editable
             .then(|| (ConflictItem::Editor, "  Open in editor  ".into()));
-        let tools = std::iter::once((ConflictItem::MergeTool, tool)).chain(editor);
+        let first = match conflict.resolved {
+            true => (ConflictItem::Stage, "  Stage it  ".to_string()),
+            false => (ConflictItem::MergeTool, tool),
+        };
+        let tools = std::iter::once(first).chain(editor);
         for (i, (item, text)) in tools.enumerate() {
             let width = (text.chars().count() as u16).min(tools_area.width);
             // centered under the sides

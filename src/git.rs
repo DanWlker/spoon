@@ -19,8 +19,8 @@ mod submodule;
 mod task;
 
 pub use conflict::{
-    conflict_marker_size, conflict_side, is_conflict_marker, Conflict, ConflictSide, ConflictWork,
-    SideContent, MAX_CONFLICT_STEPS,
+    conflict_marker_size, conflict_side, is_conflict_marker, resolved_conflicts, Conflict,
+    ConflictSide, ConflictWork, SideContent, MAX_CONFLICT_STEPS,
 };
 pub use diff::{
     ChangedGitlinks, CommitChanges, ConvertedPaths, DiffOf, DiffWork, FileChange, PatchDirection,
