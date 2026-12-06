@@ -2,6 +2,7 @@
 // conflicted file: its sides, and the side or the tool to resolve it with.
 
 use super::*;
+use crate::widget::style::ScrollState;
 
 // The choices of the conflict panel: a side to keep, or a tool to resolve the conflicts with; once
 // resolved by hand, staging it, or the editor again.
@@ -17,36 +18,53 @@ pub enum ConflictItem {
 impl ConflictItem {
     // The item selected on going into the panel of `view`.
     pub(super) fn first(view: &ConflictView) -> Self {
-        match view.resolved {
-            true => ConflictItem::Stage,
-            false => ConflictItem::Existing,
+        match view {
+            ConflictView::Sides(_) => ConflictItem::Existing,
+            ConflictView::ResolvedByHand => ConflictItem::Stage,
+        }
+    }
+
+    // Whether the panel of `view` offers it: the sides and the merge tool while there are sides,
+    // staging once resolved by hand, and the editor where there is a file to open.
+    fn offered(self, view: &ConflictView) -> bool {
+        use ConflictItem::*;
+        match self {
+            Existing | Incoming | MergeTool => view.sides().is_some(),
+            Stage => view.sides().is_none(),
+            Editor => view.editable(),
         }
     }
 }
 
 // Shown beside the files instead of the diff of a conflicted file: its two sides, and the choice
-// selected while the panel has the focus.
+// selected while the panel has the focus, always one the view offers, see `set_item`.
 #[derive(Debug)]
 pub(super) struct ConflictPanel {
     pub(super) view: ConflictView,
-    pub(super) item: ConflictItem,
+    item: ConflictItem,
 }
 
 impl ConflictPanel {
-    // On `item`, unless `view` doesn't offer it: the sides and the merge tool once resolved by hand,
-    // staging before.
-    fn new(view: ConflictView, item: ConflictItem) -> Self {
-        use ConflictItem::*;
-        let offered = match item {
-            Existing | Incoming | MergeTool => !view.resolved,
-            Stage => view.resolved,
-            Editor => view.editable,
+    pub(super) fn new(view: ConflictView, item: ConflictItem) -> Self {
+        let mut panel = ConflictPanel {
+            item: ConflictItem::first(&view),
+            view,
         };
-        let item = match offered {
+        panel.set_item(item);
+        panel
+    }
+
+    pub(super) fn item(&self) -> ConflictItem {
+        self.item
+    }
+
+    // Selects `item`, or the first item when the view doesn't offer it, like an item kept across a
+    // reload that found the file resolved by hand meanwhile: a side kept then would undo the edit.
+    pub(super) fn set_item(&mut self, item: ConflictItem) {
+        self.item = match item.offered(&self.view) {
             true => item,
-            false => ConflictItem::first(&view),
+            false => ConflictItem::first(&self.view),
         };
-        ConflictPanel { view, item }
     }
 }
 
@@ -58,21 +76,23 @@ impl<'a> LocalChangesState<'a> {
     // Moves between the sides (side by side) and the tools below them.
     pub fn move_conflict_item(&mut self, direction: Direction) {
         use ConflictItem::*;
-        let Some(ConflictPanel { item, view }) = self.conflict_mut() else {
+        let Some(panel) = self.conflict_mut() else {
             return;
         };
-        *item = match (*item, direction) {
+        let next = match (panel.item, direction) {
             (Existing, Direction::Right) => Incoming,
             (Incoming, Direction::Left) => Existing,
             (Existing | Incoming, Direction::Down) => MergeTool,
-            // no file to open for a symlink or a submodule, see `ConflictView::editable`
-            (MergeTool, Direction::Down) if view.editable => Editor,
-            (Editor, Direction::Up) if view.resolved => Stage,
+            (MergeTool | Stage, Direction::Down) => Editor,
+            (Editor, Direction::Up) if panel.view.sides().is_none() => Stage,
             (Editor, Direction::Up) => MergeTool,
             (MergeTool, Direction::Up) => Existing,
-            (Stage, Direction::Down) if view.editable => Editor,
             (item, _) => item,
         };
+        // no file to open for a symlink or a submodule, see `ConflictSides::editable`
+        if next.offered(&panel.view) {
+            panel.set_item(next);
+        }
     }
 
     pub(super) fn activate_conflict_item(&mut self, item: ConflictItem) -> Result<(), String> {
@@ -94,15 +114,17 @@ impl<'a> LocalChangesState<'a> {
             ConflictItem::Stage => {
                 self.chosen = Focus::Files;
                 // markers may have come back since it loaded
-                return self.change_files(move |tree| {
+                let stage = move |tree: &WorkTree| {
                     tree.check_resolved(&[&path])?;
                     tree.stage_paths(&[&path])
-                });
+                };
+                return self.change_files(stage, AfterChange::Nothing);
             }
         };
         self.chosen = Focus::Files;
         // like staging, see `change_files`
-        self.change_files(move |tree| tree.resolve_conflict(&path, side))
+        let resolve = move |tree: &WorkTree| tree.resolve_conflict(&path, side);
+        self.change_files(resolve, AfterChange::Nothing)
     }
 
     // The two sides of the selected file, when it is conflicted: loading on another thread with
@@ -198,41 +220,138 @@ impl LocalChangesPanel<'_> {
         ])
         .flex(Flex::Center)
         .areas(inner);
-        let selected_item = (self.focused && state.is_conflict_focused()).then_some(conflict.item);
-        let conflict = &conflict.view;
+        let selected_item =
+            (self.focused && state.is_conflict_focused()).then_some(conflict.item());
+        let view = &conflict.view;
         let focused = |item| selected_item == Some(item);
         let (ours_name, theirs_name) = side_names(state.repository.operation_in_progress());
 
-        if conflict.resolved {
-            // nothing to show of its sides: said in their place, at the bottom of their half
-            let [_, note_area] =
-                Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(sides_area);
-            Paragraph::new(Line::raw("No conflict markers left").fg(theme.fg))
-                .centered()
-                .render(note_area, buf);
-        }
-        let empty = String::new();
-        // a resolved file has none, see `ConflictView::resolved`
-        let mut sides = Vec::new();
-        if !conflict.resolved {
-            sides.push((
-                Some(ConflictItem::Existing),
-                ours_name,
-                &conflict.ours_label,
-                &conflict.ours,
-            ));
-            if let Some(base) = &conflict.base {
-                sides.push((None, "Base", &empty, base));
+        match view.sides() {
+            // nothing to show of its sides: said in their place, at the bottom of their half, like
+            // every panel's placeholder
+            None => {
+                let [_, note_area] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)])
+                    .areas(sides_area);
+                Paragraph::new(placeholder("No conflict markers left", theme))
+                    .centered()
+                    .render(note_area, buf);
             }
-            sides.push((
-                Some(ConflictItem::Incoming),
-                theirs_name,
-                &conflict.theirs_label,
-                &conflict.theirs,
-            ));
+            Some(conflict) => {
+                let names = (ours_name, theirs_name);
+                let scroll = state.pane.scroll_state();
+                self.render_sides(conflict, names, scroll, sides_area, &focused, buf);
+            }
         }
-        let side_areas =
-            Layout::horizontal(vec![Constraint::Fill(1); sides.len()]).split(sides_area);
+
+        // what the select key, space, does on the item selected, and enter on none, named as they
+        // are bound, at the start of the hint
+        let key = |event| {
+            let keys = (self.ctx.keybind).short_keys(crate::keybind::Scope::LocalChanges, &[event]);
+            let mut chars = keys.chars();
+            let first = chars.next().map(|c| c.to_ascii_uppercase());
+            first.into_iter().chain(chars).collect::<String>()
+        };
+        let select = key(UserEvent::Select);
+        let resolved = view.sides().is_none();
+        let hint = match selected_item {
+            Some(ConflictItem::Existing) => {
+                format!("{select} keeps {ours_name} for the whole file, and stages it")
+            }
+            Some(ConflictItem::Incoming) => {
+                format!("{select} keeps {theirs_name} for the whole file, and stages it")
+            }
+            Some(ConflictItem::MergeTool) => {
+                format!("{select} resolves the conflicts in the merge tool")
+            }
+            Some(ConflictItem::Editor) if resolved => {
+                format!("{select} opens the file in the editor")
+            }
+            Some(ConflictItem::Editor) => {
+                format!(
+                    "{select} opens the file to edit the markers, then stage it once none is left"
+                )
+            }
+            Some(ConflictItem::Stage) => {
+                format!("{select} stages it, marking the conflict resolved")
+            }
+            None if resolved => format!(
+                "{} to stage it, or to open it in the editor",
+                key(UserEvent::Confirm)
+            ),
+            None => format!(
+                "{} to keep a side for the whole file, or to resolve it in a tool",
+                key(UserEvent::Confirm)
+            ),
+        };
+        Paragraph::new(Line::raw(hint).fg(theme.muted_fg))
+            .centered()
+            .render(hint_area, buf);
+
+        let tool = match &self.ctx.core_config.git.merge_tool {
+            Some(tool) => format!("  Edit in merge tool ({tool})  "),
+            None => "  Edit in merge tool  ".to_string(),
+        };
+        let editor = view
+            .editable()
+            .then(|| (ConflictItem::Editor, "  Open in editor  ".into()));
+        let first = match resolved {
+            true => (ConflictItem::Stage, "  Stage it  ".to_string()),
+            false => (ConflictItem::MergeTool, tool),
+        };
+        let tools = std::iter::once(first).chain(editor);
+        for (i, (item, text)) in tools.enumerate() {
+            let width = (text.chars().count() as u16).min(tools_area.width);
+            // centered under the sides
+            let x = tools_area.x + (tools_area.width - width) / 2;
+            let tool_area = Rect::new(x, tools_area.y + 2 * i as u16, width, 1);
+            if tool_area.y >= tools_area.bottom() {
+                break;
+            }
+            let mut layout = self.ctx.layout.borrow_mut();
+            layout.record(Target::Conflict(item), tool_area, RowMap::One);
+            drop(layout);
+            // buttons, the focused one filled
+            let style = if focused(item) {
+                Style::default()
+                    .bg(theme.accent_fg)
+                    .fg(theme.accent_text_fg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.fg).bg(theme.divider_fg)
+            };
+            Paragraph::new(Line::styled(text, style)).render(tool_area, buf);
+        }
+    }
+
+    // The sides to pick from, side by side in `area`, the common ancestor between them when the
+    // markers have it, scrolled together by `scroll`; named `names`, see `side_names`.
+    fn render_sides(
+        &self,
+        conflict: &ConflictSides,
+        (ours_name, theirs_name): (&'static str, &'static str),
+        scroll: &mut ScrollState,
+        area: Rect,
+        focused: &dyn Fn(ConflictItem) -> bool,
+        buf: &mut Buffer,
+    ) {
+        let theme = &self.ctx.color_theme;
+        let empty = String::new();
+        let mut sides = vec![(
+            Some(ConflictItem::Existing),
+            ours_name,
+            &conflict.ours_label,
+            &conflict.ours,
+        )];
+        if let Some(base) = &conflict.base {
+            sides.push((None, "Base", &empty, base));
+        }
+        sides.push((
+            Some(ConflictItem::Incoming),
+            theirs_name,
+            &conflict.theirs_label,
+            &conflict.theirs,
+        ));
+        let side_areas = Layout::horizontal(vec![Constraint::Fill(1); sides.len()]).split(area);
         let number_width = conflict.last_number().map_or(0, |n| n.to_string().len());
         let longest = conflict.ours.len().max(conflict.theirs.len());
         let scrolloff = self.ctx.ui_config.common.scrolloff as usize;
@@ -248,7 +367,7 @@ impl LocalChangesPanel<'_> {
                 layout.record(Target::Conflict(item), *side_area, RowMap::One);
             }
             height = content_area.height as usize;
-            let range = state.pane.scroll_state().fit(longest, height, scrolloff);
+            let range = scroll.fit(longest, height, scrolloff);
             let thumb =
                 render_panel_scrollbar(buf, *side_area, longest, range.start, is_focused, theme);
             if let Some(item) = item {
@@ -279,84 +398,6 @@ impl LocalChangesPanel<'_> {
                 .collect();
             Paragraph::new(lines).render(content_area, buf);
         }
-        state.pane.scroll_state().height = height;
-
-        // what the select key, space, does on the item selected, and enter on none, named as they
-        // are bound, at the start of the hint
-        let key = |event| {
-            let keys = (self.ctx.keybind).short_keys(crate::keybind::Scope::LocalChanges, &[event]);
-            let mut chars = keys.chars();
-            let first = chars.next().map(|c| c.to_ascii_uppercase());
-            first.into_iter().chain(chars).collect::<String>()
-        };
-        let select = key(UserEvent::Select);
-        let hint = match selected_item {
-            Some(ConflictItem::Existing) => {
-                format!("{select} keeps {ours_name} for the whole file, and stages it")
-            }
-            Some(ConflictItem::Incoming) => {
-                format!("{select} keeps {theirs_name} for the whole file, and stages it")
-            }
-            Some(ConflictItem::MergeTool) => {
-                format!("{select} resolves the conflicts in the merge tool")
-            }
-            Some(ConflictItem::Editor) if conflict.resolved => {
-                format!("{select} opens the file in the editor")
-            }
-            Some(ConflictItem::Editor) => {
-                format!(
-                    "{select} opens the file to edit the markers, then stage it once none is left"
-                )
-            }
-            Some(ConflictItem::Stage) => {
-                format!("{select} stages it, marking the conflict resolved")
-            }
-            None if conflict.resolved => format!(
-                "{} to stage it, or to open it in the editor",
-                key(UserEvent::Confirm)
-            ),
-            None => format!(
-                "{} to keep a side for the whole file, or to resolve it in a tool",
-                key(UserEvent::Confirm)
-            ),
-        };
-        Paragraph::new(Line::raw(hint).fg(theme.muted_fg))
-            .centered()
-            .render(hint_area, buf);
-
-        let tool = match &self.ctx.core_config.git.merge_tool {
-            Some(tool) => format!("  Edit in merge tool ({tool})  "),
-            None => "  Edit in merge tool  ".to_string(),
-        };
-        let editor = conflict
-            .editable
-            .then(|| (ConflictItem::Editor, "  Open in editor  ".into()));
-        let first = match conflict.resolved {
-            true => (ConflictItem::Stage, "  Stage it  ".to_string()),
-            false => (ConflictItem::MergeTool, tool),
-        };
-        let tools = std::iter::once(first).chain(editor);
-        for (i, (item, text)) in tools.enumerate() {
-            let width = (text.chars().count() as u16).min(tools_area.width);
-            // centered under the sides
-            let x = tools_area.x + (tools_area.width - width) / 2;
-            let tool_area = Rect::new(x, tools_area.y + 2 * i as u16, width, 1);
-            if tool_area.y >= tools_area.bottom() {
-                break;
-            }
-            let mut layout = self.ctx.layout.borrow_mut();
-            layout.record(Target::Conflict(item), tool_area, RowMap::One);
-            drop(layout);
-            // buttons, the focused one filled
-            let style = if focused(item) {
-                Style::default()
-                    .bg(theme.accent_fg)
-                    .fg(theme.accent_text_fg)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme.fg).bg(theme.divider_fg)
-            };
-            Paragraph::new(Line::styled(text, style)).render(tool_area, buf);
-        }
+        scroll.height = height;
     }
 }

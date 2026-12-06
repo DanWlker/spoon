@@ -19,7 +19,7 @@ mod submodule;
 mod task;
 
 pub use conflict::{
-    conflict_marker_size, conflict_side, is_conflict_marker, resolved_conflicts, Conflict,
+    conflict_marker_size, conflict_side, is_conflict_marker, resolved_by_hand, Conflict,
     ConflictSide, ConflictWork, SideContent, MAX_CONFLICT_STEPS,
 };
 pub use diff::{

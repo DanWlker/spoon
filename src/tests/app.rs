@@ -6789,7 +6789,7 @@ fn test_conflict_resolved_by_hand_staged_with_space() {
             assert!(matches!(app.view, View::LocalChanges(_)));
             assert_ne!(unmerged(&opened), "");
         }),
-        // conflicted again, resolved while the page is shown, a check finding it
+        // its markers back, then removed while the page is shown, a check finding it
         vec![Step::Outside(Box::new(move |path| {
             git(path, &["checkout", "-q", "-m", "--", "f.txt"]);
             resolve(path);

@@ -32,7 +32,7 @@ use crate::{
     pointer::OnPicks,
     search::{SearchKind, SearchOptions, SearchOutcome},
     widget::{
-        conflict::{side_names, ConflictView, RowKind},
+        conflict::{side_names, ConflictSides, ConflictView, RowKind},
         diff::{filler, Step, CONVERTED_DIFF},
         diff_pane::{register_diff_keys, DiffPane},
         file_tree::{
@@ -161,6 +161,16 @@ impl Section {
 struct ReloadedFiles {
     result: Result<(), String>,
     files: Option<FilesSnapshot>,
+    after: AfterChange,
+}
+
+// What a change of the files does once it succeeded, known only then when it runs on another
+// thread, see `change_files`.
+#[derive(Debug, Clone, Copy)]
+enum AfterChange {
+    Nothing,
+    // the picks of the section, staged or unstaged: kept when refused, to try again
+    ClearPicks(LocalChangesSection),
 }
 
 // What is kept of the page while it isn't shown, or across a refresh.
@@ -856,7 +866,8 @@ impl<'a> LocalChangesState<'a> {
             "Stage/unstage the file, directory, hunk or line, or the picked files; resolve a conflict",
         )
         .when(row)
-        .short(|v| match v.conflict().is_some() && !picks(v) {
+        // a conflict resolved by hand is staged, see `select`
+        .short(|v| match v.conflict().is_some_and(|c| c.view.sides().is_some()) && !picks(v) {
             true => "resolve".into(),
             false => stage(v).into(),
         });
@@ -1154,7 +1165,7 @@ impl<'a> LocalChangesState<'a> {
             Focus::Files if self.picked().is_empty() && self.conflict().is_some() => {
                 // a conflicted file is resolved from the conflict panel instead of its diff
                 if let Some(conflict) = self.conflict_mut() {
-                    conflict.item = ConflictItem::first(&conflict.view);
+                    conflict.set_item(ConflictItem::first(&conflict.view));
                 }
                 self.chosen = Focus::Side;
             }
@@ -1263,7 +1274,7 @@ impl<'a> LocalChangesState<'a> {
             }
             Target::Conflict(item) => {
                 if let Some(conflict) = self.conflict_mut() {
-                    conflict.item = item;
+                    conflict.set_item(item);
                     self.chosen = Focus::Side;
                 }
             }
@@ -1402,7 +1413,7 @@ impl<'a> LocalChangesState<'a> {
                 Ok(())
             }
             Focus::Side if let Some(conflict) = self.conflict() => {
-                self.activate_conflict_item(conflict.item)
+                self.activate_conflict_item(conflict.item())
             }
             // the submodule panel is read-only
             Focus::Submodule => Ok(()),
@@ -1411,7 +1422,8 @@ impl<'a> LocalChangesState<'a> {
                 let direction = self.patch_direction();
                 match self.pane.selected_patch(direction) {
                     Some(patch) => {
-                        self.change_files(move |tree| tree.apply_patch(&patch, direction))
+                        let apply = move |tree: &WorkTree| tree.apply_patch(&patch, direction);
+                        self.change_files(apply, AfterChange::Nothing)
                     }
                     None => Ok(()),
                 }
@@ -1420,17 +1432,12 @@ impl<'a> LocalChangesState<'a> {
             // the conflict panel, and staged once resolved by hand, see `toggle_stage_row`
             Focus::Files
                 if self.picked().is_empty()
-                    && self.conflict().is_some_and(|c| !c.view.resolved) =>
+                    && self.conflict().is_some_and(|c| c.view.sides().is_some()) =>
             {
                 self.enter()
             }
-            Focus::Files => {
-                let result = self.toggle_stage_row();
-                if result.is_ok() {
-                    self.clear_picks();
-                }
-                result
-            }
+            // the picks cleared once staged, see `AfterChange`
+            Focus::Files => self.toggle_stage_row(),
         }
     }
 
@@ -1453,26 +1460,22 @@ impl<'a> LocalChangesState<'a> {
         // a rename is only fully (un)staged together with its source path
         paths.extend(targets.iter().filter_map(|f| f.orig_path.as_deref()));
         let paths: Vec<String> = paths.into_iter().map(String::from).collect();
-        // staged only once each is resolved by hand, checked when staging: never on a reload,
-        // which would take the index's lock in the background, see `resolved_conflicts`
-        let conflicted: Vec<String> = targets
-            .iter()
-            .filter(|f| f.status == LocalChangeStatus::Conflicted)
-            .map(|f| f.path.to_string())
-            .collect();
         let staged_base = self.draft.amend_base().map(String::from);
         let section = self.section;
-        self.change_files(move |tree| {
+        let change = move |tree: &WorkTree| {
             let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
-            let conflicted: Vec<&str> = conflicted.iter().map(String::as_str).collect();
             match section {
+                // staged only once each conflict under them, as git has them then, is resolved by
+                // hand: checked when staging, never on a reload, which would take the index's lock
+                // in the background, see `hand_resolved`
                 LocalChangesSection::Unstaged => {
-                    tree.check_resolved(&conflicted)?;
+                    tree.check_resolved(&paths)?;
                     tree.stage_paths(&paths)
                 }
                 LocalChangesSection::Staged => tree.unstage_paths(&paths, staged_base.as_deref()),
             }
-        })
+        };
+        self.change_files(change, AfterChange::ClearPicks(section))
     }
 
     // Reloads with `files`, loaded in the background, for changes made outside the app, leaving the
@@ -1483,10 +1486,14 @@ impl<'a> LocalChangesState<'a> {
         let changed = !stale && files.stamp != self.files_stamp;
         match changed {
             true if self.needs_reload() => self.reload(),
-            true => self.show_files(ReloadedFiles {
-                result: Ok(()),
-                files: Some(files),
-            }),
+            true => {
+                // nothing changed, nothing to fail
+                let _ = self.show_files(ReloadedFiles {
+                    result: Ok(()),
+                    files: Some(files),
+                    after: AfterChange::Nothing,
+                });
+            }
             false => {}
         }
         changed
@@ -1503,15 +1510,16 @@ impl<'a> LocalChangesState<'a> {
     // otherwise on the same position, like lazygit does after staging, see `change_files`.
     pub fn reload(&mut self) {
         // nothing changed, nothing to fail
-        let _ = self.change_files(|_| Ok(()));
+        let _ = self.change_files(|_| Ok(()), AfterChange::Nothing);
     }
 
-    // Makes `change` to the files (staging, unstaging) and loads them again: on another thread
-    // when the view set it up, the screen keeping up meanwhile (its error shown once done, see
-    // `show_files`), else right away, returning its error.
+    // Makes `change` to the files (staging, unstaging) and loads them again, then does `after` if it
+    // succeeded: on another thread when the view set it up, the screen keeping up meanwhile (its
+    // error shown once done, see `show_files`), else right away, returning its error.
     fn change_files(
         &mut self,
         change: impl FnOnce(&WorkTree) -> Result<(), String> + Send + 'static,
+        after: AfterChange,
     ) -> Result<(), String> {
         self.reloaded = Instant::now();
         let work_tree = self.repository.work_tree();
@@ -1527,10 +1535,12 @@ impl<'a> LocalChangesState<'a> {
                 Ok(files) => ReloadedFiles {
                     result,
                     files: Some(files),
+                    after,
                 },
                 Err(err) => ReloadedFiles {
                     result: result.and(Err(err)),
                     files: None,
+                    after,
                 },
             }
         };
@@ -1539,12 +1549,7 @@ impl<'a> LocalChangesState<'a> {
                 self.files_loading = Some(Job::command(tx.clone(), work));
                 Ok(())
             }
-            None => {
-                let mut reloaded = work();
-                let result = std::mem::replace(&mut reloaded.result, Ok(()));
-                self.show_files(reloaded);
-                result
-            }
+            None => self.show_files(work()),
         }
     }
 
@@ -1567,10 +1572,15 @@ impl<'a> LocalChangesState<'a> {
         }
     }
 
-    fn show_files(&mut self, reloaded: ReloadedFiles) {
-        let ReloadedFiles { result, files } = reloaded;
-        if let (Err(err), Some(tx)) = (result, &self.background) {
-            tx.send(AppEvent::NotifyError(err));
+    // Shows `reloaded`, returning the change's error, also shown when it ran in the background.
+    fn show_files(&mut self, reloaded: ReloadedFiles) -> Result<(), String> {
+        let ReloadedFiles {
+            result,
+            files,
+            after,
+        } = reloaded;
+        if let (Err(err), Some(tx)) = (&result, &self.background) {
+            tx.send(AppEvent::NotifyError(err.clone()));
         }
         let Some(FilesSnapshot {
             changes,
@@ -1580,7 +1590,7 @@ impl<'a> LocalChangesState<'a> {
             ..
         }) = files
         else {
-            return;
+            return result;
         };
         let selected_path = self.selected_path();
         self.files_stamp = stamp;
@@ -1594,10 +1604,14 @@ impl<'a> LocalChangesState<'a> {
             section.tree.set_tree(tree);
         }
         self.drop_gone_picks();
+        if let (Ok(()), AfterChange::ClearPicks(section)) = (&result, after) {
+            let section = &mut self.sections[section as usize];
+            section.picked.clear(&mut section.tree);
+        }
 
         let in_diff = self.is_diff_focused();
         let selection = self.pane.selection();
-        let (chosen, item) = (self.chosen, self.conflict().map(|c| c.item));
+        let (chosen, item) = (self.chosen, self.conflict().map(|c| c.item()));
         self.load_diff();
         let same = self.selected_path() == selected_path;
         // stay in the diff while the same path still has hunks left
@@ -1606,10 +1620,12 @@ impl<'a> LocalChangesState<'a> {
         }
         // and in the conflict or submodule panel of the same path, as it was
         match (chosen, item, &mut self.beside) {
-            (Focus::Side, Some(item), Beside::Conflict(ConflictPanel { item: shown, .. }))
-            | (Focus::Side, Some(item), Beside::ConflictLoading(_, shown))
-                if same =>
-            {
+            // checked against what it shows now, see `ConflictPanel::set_item`
+            (Focus::Side, Some(item), Beside::Conflict(conflict)) if same => {
+                conflict.set_item(item);
+                self.chosen = chosen;
+            }
+            (Focus::Side, Some(item), Beside::ConflictLoading(_, shown)) if same => {
                 *shown = item;
                 self.chosen = chosen;
             }
@@ -1618,6 +1634,7 @@ impl<'a> LocalChangesState<'a> {
             }
             _ => {}
         }
+        result
     }
 
     // The files of the current section in `row`, which pass the filter.
@@ -1954,7 +1971,8 @@ impl<'a> LocalChangesState<'a> {
     // so the keys know what it is (a conflict, a submodule).
     fn load_stale_files(&mut self) {
         if let Some(job) = self.files_loading.take() {
-            self.show_files(job.wait());
+            // its error shown, see `show_files`
+            let _ = self.show_files(job.wait());
         }
         // a key acting on the diff doesn't wait for typing to settle
         if std::mem::take(&mut self.diff_stale) | self.diff_due.take().is_some() {
@@ -2002,7 +2020,8 @@ impl<'a> LocalChangesState<'a> {
     pub fn load_stale_diff_in_background(&mut self, tx: &Sender) {
         if let Some(loaded) = self.files_loading.as_ref().and_then(Job::try_take) {
             self.files_loading = None;
-            self.show_files(loaded);
+            // its error shown, see `show_files`
+            let _ = self.show_files(loaded);
         }
         if self.diff_due.is_some_and(|due| (self.ctx.now)() >= due) {
             self.diff_due = None;
@@ -5634,7 +5653,10 @@ mod tests {
         assert_eq!(state.change_count, 1);
         let index = repo_path.join(".git/index");
         let err = state
-            .change_files(move |_| fs::write(&index, "broken").map_err(|e| e.to_string()))
+            .change_files(
+                move |_| fs::write(&index, "broken").map_err(|e| e.to_string()),
+                AfterChange::Nothing,
+            )
             .unwrap_err();
         assert!(err.contains("index"), "{err}");
         assert_eq!(state.change_count, 1);
@@ -5663,7 +5685,7 @@ mod tests {
         assert!(state.reload_if_changed(files));
         assert!(state.is_conflict_focused());
         assert_eq!(
-            state.conflict().map(|c| c.item),
+            state.conflict().map(|c| c.item()),
             Some(ConflictItem::Incoming)
         );
         Ok(())
@@ -5787,7 +5809,7 @@ mod tests {
         select_row(&mut state, "a.txt");
 
         // the conflicted file shows both sides instead of its diff
-        let conflict = &state.conflict().unwrap().view;
+        let conflict = state.conflict().unwrap().view.sides().unwrap();
         assert_eq!(
             (conflict.ours_label.as_str(), conflict.theirs_label.as_str()),
             ("HEAD", "feature")
@@ -5924,7 +5946,7 @@ mod tests {
         // undo the edit, nor the merge tool
         select_row(&mut state, "a.txt");
         state.enter()?;
-        assert_eq!(state.conflict().unwrap().item, ConflictItem::Stage);
+        assert_eq!(state.conflict().unwrap().item(), ConflictItem::Stage);
         let area = Rect::new(0, 0, 120, 30);
         let mut buf = Buffer::empty(area);
         LocalChangesPanel::new(test_ctx(), true).render(area, &mut buf, &mut state);
@@ -5935,16 +5957,37 @@ mod tests {
             assert!(text.iter().any(|row| row.contains(shown)), "{shown}");
         }
         assert!(!text.iter().any(|row| row.contains("merge tool")));
+        // muted like every panel's placeholder
+        let note = "No conflict markers left";
+        let y = crate::test_support::ui::find_row(&buf, note);
+        let x = crate::test_support::ui::column_of(&buf, y, note);
+        assert_eq!(buf[(x, y)].fg, test_ctx().color_theme.muted_fg);
         state.move_conflict_item(Direction::Right);
-        assert_eq!(state.conflict().unwrap().item, ConflictItem::Stage);
+        assert_eq!(state.conflict().unwrap().item(), ConflictItem::Stage);
         state.move_conflict_item(Direction::Down);
-        assert_eq!(state.conflict().unwrap().item, ConflictItem::Editor);
+        assert_eq!(state.conflict().unwrap().item(), ConflictItem::Editor);
         state.move_conflict_item(Direction::Up);
         state.select()?;
         assert!(staged(&state));
 
-        // conflicted again: space on the file stages it once resolved, and on a directory, with the
-        // other files, once each conflict in it is
+        // conflicted again, its panel on keeping a side: once resolved by hand, a reload doesn't keep
+        // that, which would undo the edit
+        git_stdout(repo_path, &["reset", "-q", "--", "a.txt"]);
+        git_stdout(repo_path, &["checkout", "-q", "-m", "--", "a.txt"]);
+        state.reload();
+        select_row(&mut state, "a.txt");
+        state.enter()?;
+        assert_eq!(state.conflict().unwrap().item(), ConflictItem::Existing);
+        fs::write(repo_path.join("a.txt"), "resolved\n")?;
+        state.reload();
+        assert!(state.is_conflict_focused());
+        assert_eq!(state.conflict().unwrap().item(), ConflictItem::Stage);
+        state.select()?;
+        assert!(staged(&state));
+        assert_eq!(fs::read_to_string(repo_path.join("a.txt"))?, "resolved\n");
+
+        // conflicted again: space on the file stages it once resolved, the key bar saying so, and on
+        // a directory, with the other files, once each conflict in it is
         let conflicted_again = |state: &mut LocalChangesState| {
             git_stdout(repo_path, &["reset", "-q", "--", "a.txt"]);
             git_stdout(repo_path, &["checkout", "-q", "-m", "--", "a.txt"]);
@@ -5954,6 +5997,9 @@ mod tests {
         };
         conflicted_again(&mut state);
         select_row(&mut state, "a.txt");
+        let hints: Vec<String> = state.keys().hints().into_iter().map(|(_, s)| s).collect();
+        // space stages it, enter still goes into its panel
+        assert_eq!(hints[..2], ["stage", "resolve"], "{hints:?}");
         state.select()?;
         assert!(staged(&state) && !state.is_conflict_focused());
         conflicted_again(&mut state);
@@ -5961,6 +6007,57 @@ mod tests {
         state.select()?;
         assert!(staged(&state));
         assert!(state.changes.staged.iter().any(|f| f.path == "new.txt"));
+        Ok(())
+    }
+
+    // Space on picked files with a conflict still holding its markers is refused on the thread
+    // staging them, as the app runs it, keeping the picks to stage them once resolved.
+    #[test]
+    fn test_refused_staging_keeps_the_picks() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let repo_path = dir.path();
+        let _git = diverged_branches(repo_path);
+        git_stdout(repo_path, &["merge", "feature"]);
+        fs::write(repo_path.join("new.txt"), "new\n")?;
+
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let ec = crate::event::EventController::without_terminal();
+        let mut state =
+            LocalChangesState::restore(&repository, test_ctx(), None, Some(ec.sender()));
+        state.load_stale_diff();
+        select_row(&mut state, "a.txt");
+        state.toggle_visual();
+        state.step(Step::Next);
+        assert_eq!(state.picked_paths(), ["a.txt", "new.txt"]);
+        state.select()?;
+        state.load_stale_diff();
+        assert_eq!(state.picked_paths(), ["a.txt", "new.txt"]);
+        // b.txt staged by the merge
+        assert_eq!(paths(&state.changes.staged), ["b.txt"]);
+        // resolved by hand: staged, the picks cleared once they are
+        fs::write(repo_path.join("a.txt"), "resolved\n")?;
+        state.select()?;
+        state.load_stale_diff();
+        assert!(state.picked_paths().is_empty());
+        assert_eq!(paths(&state.changes.staged), ["a.txt", "b.txt", "new.txt"]);
+        Ok(())
+    }
+
+    // A conflict git has that the page didn't load yet, like of a merge started in a terminal since,
+    // isn't staged with its markers by space on a directory: git is asked when staging.
+    #[test]
+    fn test_conflict_not_loaded_yet_isnt_staged() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let repo_path = dir.path();
+        let _git = diverged_branches(repo_path);
+        fs::write(repo_path.join("new.txt"), "new\n")?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let mut state = LocalChangesState::load(&repository);
+        git_stdout(repo_path, &["merge", "feature"]);
+        assert!(!git_stdout(repo_path, &["ls-files", "-u"]).is_empty());
+        select_row(&mut state, ROOT_PATH);
+        assert!(state.select().is_err());
+        assert!(!git_stdout(repo_path, &["ls-files", "-u"]).is_empty());
         Ok(())
     }
 
@@ -6003,7 +6100,7 @@ mod tests {
         let texts = |rows: &[crate::widget::conflict::ConflictRow]| {
             rows.iter().map(|row| row.text.clone()).collect::<Vec<_>>()
         };
-        let view = &state.conflict().unwrap().view;
+        let view = state.conflict().unwrap().view.sides().unwrap();
         let short = |rev: &str| hash(rev)[..7].to_string();
         let at = |rev: &str, subject: &str| vec![format!("Submodule at {} {subject}", short(rev))];
         assert_eq!(texts(&view.ours), at("master", "c3 master"));
@@ -6014,7 +6111,7 @@ mod tests {
         // a directory, no file to edit: the tools end at the merge tool
         state.move_conflict_item(Direction::Down);
         state.move_conflict_item(Direction::Down);
-        assert_eq!(state.conflict().unwrap().item, ConflictItem::MergeTool);
+        assert_eq!(state.conflict().unwrap().item(), ConflictItem::MergeTool);
         Ok(())
     }
 
@@ -6051,14 +6148,14 @@ mod tests {
         let texts = |rows: &[crate::widget::conflict::ConflictRow]| {
             rows.iter().map(|row| row.text.clone()).collect::<Vec<_>>()
         };
-        let view = &state.conflict().unwrap().view;
+        let view = state.conflict().unwrap().view.sides().unwrap();
         assert_eq!(texts(&view.ours), ["Symlink to ../ours.txt"]);
         assert_eq!(texts(&view.theirs), ["Symlink to ../theirs.txt"]);
         // no file to edit: the editor would open what it points at
         state.enter()?;
         state.move_conflict_item(Direction::Down);
         state.move_conflict_item(Direction::Down);
-        assert_eq!(state.conflict().unwrap().item, ConflictItem::MergeTool);
+        assert_eq!(state.conflict().unwrap().item(), ConflictItem::MergeTool);
         Ok(())
     }
 
@@ -6097,7 +6194,7 @@ mod tests {
 
         // as the next key does
         state.load_stale_diff();
-        let conflict = &state.conflict().unwrap().view;
+        let conflict = state.conflict().unwrap().view.sides().unwrap();
         assert_eq!(conflict.theirs_label, "feature");
         Ok(())
     }
@@ -6181,7 +6278,7 @@ mod tests {
         let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "a.txt");
-        let conflict = &state.conflict().unwrap().view;
+        let conflict = state.conflict().unwrap().view.sides().unwrap();
         let texts = |rows: &[crate::widget::conflict::ConflictRow]| {
             rows.iter().map(|row| row.text.clone()).collect::<Vec<_>>()
         };

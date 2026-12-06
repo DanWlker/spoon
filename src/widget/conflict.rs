@@ -5,8 +5,8 @@ use rustc_hash::FxHashSet;
 use crate::{
     background::Cancel,
     git::{
-        conflict_marker_size, conflict_side, is_conflict_marker, ConflictSide, Operation,
-        Repository, SideContent,
+        conflict_marker_size, conflict_side, is_conflict_marker, resolved_by_hand, ConflictSide,
+        Operation, Repository, SideContent,
     },
     widget::style::tabs_shown,
 };
@@ -38,9 +38,19 @@ pub struct ConflictRow {
     pub kind: RowKind,
 }
 
+// What the conflict panel shows of a conflicted file.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ConflictView {
+    // its sides, to keep one of them or to resolve it in a tool
+    Sides(ConflictSides),
+    // resolved by hand, to stage, see `hand_resolved`: no conflict to show, nor a side to keep,
+    // which would undo the edit; a regular file, to open in the editor again
+    ResolvedByHand,
+}
+
 // The sides of a conflicted file, to pick one of them, with the lines around each conflict.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct ConflictView {
+pub struct ConflictSides {
     // the names git put on the conflict markers, like "HEAD" and the merged branch
     pub ours_label: String,
     pub theirs_label: String,
@@ -53,14 +63,12 @@ pub struct ConflictView {
     // whether the working tree has a file there to open in the editor: not a symlink, which the
     // editor would follow, nor a submodule
     pub editable: bool,
-    // resolved by hand, no marker left, to stage (see `resolved_conflicts`): the sides are left
-    // empty then, there being no conflict to show nor a side to keep, which would undo the edit
-    pub resolved: bool,
 }
 
 impl ConflictView {
     // The conflicting blocks of the file in the working tree, or the whole content of each side when
-    // the file has no conflict markers (when one side deleted it, or it is binary); as work to run on
+    // the file has no conflict markers (when one side deleted it, or it is binary), unless it is
+    // resolved by hand; as work to run on
     // another thread, as a big file takes a while, stopping early once the job it runs for is
     // dropped, see `Job::read`.
     pub fn load_work(
@@ -82,16 +90,13 @@ impl ConflictView {
         if let Some(bytes) = content {
             // its bytes that aren't UTF-8 kept, like those of the sides from git
             let size = conflict_marker_size(repository, path);
-            if let Some(view) = parse_conflict_markers(&crate::git::text_from_git(&bytes), size) {
-                return ConflictView { editable, ..view };
+            if let Some(sides) = parse_conflict_markers(&crate::git::text_from_git(&bytes), size) {
+                return ConflictView::Sides(ConflictSides { editable, ..sides });
             }
-            // no markers: edited by hand, unless a side deleted it, see `resolved_conflicts`
-            if !crate::git::resolved_conflicts(repository, &[path]).is_empty() {
-                return ConflictView {
-                    editable,
-                    resolved: true,
-                    ..Default::default()
-                };
+            // no markers: resolved by hand, unless git left it so; its sides shown when git can't
+            // tell, with git's error
+            if resolved_by_hand(repository, path, &bytes, size).unwrap_or(false) {
+                return ConflictView::ResolvedByHand;
             }
         }
         let side = |side| {
@@ -119,14 +124,29 @@ impl ConflictView {
                 })
                 .collect()
         };
-        ConflictView {
+        ConflictView::Sides(ConflictSides {
             ours: side(ConflictSide::Ours),
             theirs: side(ConflictSide::Theirs),
             editable,
             ..Default::default()
+        })
+    }
+
+    // Its sides, unless resolved by hand.
+    pub fn sides(&self) -> Option<&ConflictSides> {
+        match self {
+            ConflictView::Sides(sides) => Some(sides),
+            ConflictView::ResolvedByHand => None,
         }
     }
 
+    // Whether there is a file to open in the editor, see `ConflictSides::editable`.
+    pub fn editable(&self) -> bool {
+        self.sides().is_none_or(|sides| sides.editable)
+    }
+}
+
+impl ConflictSides {
     // The widest line number, for the width of the numbers.
     pub fn last_number(&self) -> Option<usize> {
         let rows = self.ours.iter().chain(&self.theirs);
@@ -152,7 +172,7 @@ pub fn side_names(operation: Option<Operation>) -> (&'static str, &'static str) 
 // `CONTEXT` lines of the file around it; the sides are padded to keep each block level. The common
 // ancestor of the diff3 style (after |||||||) is a side of its own, and the lines of the other
 // sides it doesn't have are marked changed.
-pub fn parse_conflict_markers(content: &str, size: usize) -> Option<ConflictView> {
+pub fn parse_conflict_markers(content: &str, size: usize) -> Option<ConflictSides> {
     #[derive(PartialEq)]
     enum Part {
         Outside,
@@ -160,7 +180,7 @@ pub fn parse_conflict_markers(content: &str, size: usize) -> Option<ConflictView
         Base,
         Theirs,
     }
-    let mut view = ConflictView::default();
+    let mut view = ConflictSides::default();
     let mut base = Vec::new();
     let mut has_base = false;
     let mut part = Part::Outside;
@@ -409,6 +429,7 @@ end
 
         let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
         let view = ConflictView::load(repository.path(), "f", &Cancel::default());
+        let view = view.sides().unwrap();
         assert_eq!(view.conflicts, 1);
     }
 
@@ -442,10 +463,12 @@ end
 
         let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
         let view = ConflictView::load(repository.path(), "f", &Cancel::default());
+        let view = view.sides().unwrap();
         assert_eq!(view.conflicts, 0);
         assert_eq!(rows(&view.ours), ["|ours|k"]);
         // stopped once nobody waits for it: the sides aren't read
         let stopped = ConflictView::load(repository.path(), "f", &Cancel::cancelled());
+        let stopped = stopped.sides().unwrap();
         assert!(stopped.ours.is_empty() && stopped.theirs.is_empty());
     }
 
@@ -480,7 +503,7 @@ end
         std::fs::write(path.join(".git/index"), "broken").unwrap();
 
         let view = ConflictView::load(path, "f", &Cancel::default());
-        let ours = rows(&view.ours);
+        let ours = rows(&view.sides().unwrap().ours);
         assert_eq!(ours.len(), 1);
         assert!(ours[0].starts_with("|Cannot show this side: "), "{ours:?}");
     }

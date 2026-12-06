@@ -1047,7 +1047,7 @@ mod tests {
         let older = crate::git::FilesSnapshot::of(Default::default(), 0, before);
         repository.set_local_changes(older);
         assert_eq!(repository.loaded_local_change_count(), 2);
-        // one with a conflict is kept, its conflicts resolved by hand staged once the page takes it
+        // one with a conflict is kept like any other
         let changes = crate::git::LocalChanges {
             unstaged: vec![crate::git::LocalChangeFile {
                 path: "c".into(),

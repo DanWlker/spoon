@@ -1,15 +1,15 @@
 // Conflicts: the sides of a conflicted file, resolving and staging them, and where a rebase
 // would stop on one.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::Path;
 
 use crate::background::Cancel;
 
 use super::{
-    check_attr, git_arg, git_command, git_output, git_output_bytes_until, git_output_with_status,
-    index_entries, is_binary, pathspecs, run_logged, submodule::checked_out, text_from_git,
-    work_path, CommitHash, Repository, WorkTree, GITLINK,
+    check_attr, command_line_parts, git_arg, git_command, git_output, git_output_bytes_until,
+    git_output_with_status, index_entries, is_binary, pathspec_parts, pathspecs, run_logged,
+    submodule::checked_out, text_from_git, work_path, CommitHash, Repository, WorkTree, GITLINK,
 };
 
 impl Repository {
@@ -99,60 +99,147 @@ impl WorkTree {
         self.run(&["add", "--", spec], None)
     }
 
-    // Refuses staging while one of the `conflicted` files isn't resolved by hand (see
-    // `resolved_conflicts`): like lazygit, a file is never staged with its conflict markers.
-    pub fn check_resolved(&self, conflicted: &[&str]) -> std::result::Result<(), String> {
-        match resolved_conflicts(&self.path, conflicted).len() < conflicted.len() {
-            true => Err("Cannot stage files with merge conflicts, resolve them first".into()),
-            false => Ok(()),
+    // Refuses staging `paths`, files or directories, while a file git has conflicted under them now
+    // isn't resolved by hand, see `hand_resolved`: like lazygit, a file is never staged with its
+    // conflict markers. Asked of git when staging, not of the files the page loaded before: a
+    // merge started in a terminal since would have its markers staged.
+    pub fn check_resolved(&self, paths: &[&str]) -> std::result::Result<(), String> {
+        match hand_resolved(&self.path, paths)?
+            .iter()
+            .all(|(_, resolved)| *resolved)
+        {
+            true => Ok(()),
+            false => Err("Cannot stage files with merge conflicts, resolve them first".into()),
         }
     }
 }
 
-// The conflicted files of `paths` resolved by hand, which staging marks resolved: both sides
-// changed the text of the file, and the file in the working tree has no conflict marker left, like
-// lazygit. A binary file, which git leaves without markers, a side deleted, a symlink or a
-// submodule is resolved by picking a side instead. Only checked when asked, staging one or showing
-// its conflict: never on a reload, as staging takes the index's lock, see `git_command`.
-pub fn resolved_conflicts(repository: &Path, paths: &[&str]) -> Vec<String> {
-    if paths.is_empty() {
-        return Vec::new();
-    }
-    // the stages of every conflicted file in one call: one a file took seconds for thousands
-    let out = git_output(repository, &["ls-files", "-u", "-z"]).unwrap_or_default();
-    let mut text: FxHashMap<&str, u8> = FxHashMap::default();
-    for (path, stage, mode, _) in index_entries(&out) {
-        if matches!(stage, 2 | 3) && matches!(mode, "100644" | "100755") {
-            *text.entry(path).or_default() |= 1 << stage;
-        }
-    }
-    // both sides regular files: a bit for stage 2 and one for stage 3
-    let text_sides = |path: &str| text.get(path) == Some(&(1 << 2 | 1 << 3));
-    let paths: Vec<&str> = paths.iter().copied().filter(|p| text_sides(p)).collect();
+// The files git has conflicted now under `paths`, files or directories, each with whether it is
+// resolved by hand, to stage: both sides changed the text of the file, and the file in the working
+// tree has no conflict marker left (see `markers_gone`) yet isn't our side as it was, which git
+// leaves without markers for a file it doesn't merge, like one with the `-merge` attribute. A
+// binary file, a side deleted, a symlink or a submodule is resolved by picking a side instead.
+// Only asked when staging or showing a conflict, never on a reload: staging takes the index's
+// lock, see `git_command`.
+pub fn hand_resolved(
+    repository: &Path,
+    paths: &[&str],
+) -> std::result::Result<Vec<(String, bool)>, String> {
+    let unmerged = unmerged_under(repository, paths)?;
+    let texts: Vec<&str> = unmerged
+        .iter()
+        .filter(|(_, ours)| ours.is_some())
+        .map(|(path, _)| path.as_str())
+        .collect();
     // the size of the markers git wrote in each, in one call for all, like lazygit
-    let sizes: FxHashMap<String, usize> = check_attr(repository, "conflict-marker-size", &paths)
+    let sizes: FxHashMap<String, usize> = check_attr(repository, "conflict-marker-size", &texts)
         .into_iter()
         .map(|(path, value)| (path, marker_size(&value)))
         .collect();
-    let no_markers = |path: &str| {
-        let size = sizes.get(path).copied().unwrap_or(DEFAULT_MARKER_SIZE);
-        let file = work_path(repository, path);
-        // before reading it: a FIFO, or a link to /dev/zero, would be read for good
-        let regular = std::fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_file());
-        let Some(content) = regular.then(|| std::fs::read(&file).ok()).flatten() else {
-            return false;
-        };
-        // the start and end markers only, the others being more ambiguous, like lazygit
-        !is_binary(&content)
-            && !String::from_utf8_lossy(&content).lines().any(|line| {
-                is_conflict_marker(line, b'<', size) || is_conflict_marker(line, b'>', size)
-            })
+    let edited: Vec<(&str, &str)> = unmerged
+        .iter()
+        .filter_map(|(path, ours)| {
+            let ours = ours.as_deref()?;
+            let size = sizes.get(path).copied().unwrap_or(DEFAULT_MARKER_SIZE);
+            let file = work_path(repository, path);
+            // before reading it: a FIFO, or a link to /dev/zero, would be read for good
+            let regular = std::fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_file());
+            let content = regular.then(|| std::fs::read(&file).ok()).flatten()?;
+            markers_gone(&content, size).then_some((path.as_str(), ours))
+        })
+        .collect();
+    let unchanged = same_as_ours(repository, &edited)?;
+    let resolved: FxHashSet<&str> = edited
+        .iter()
+        .zip(unchanged)
+        .filter(|(_, unchanged)| !unchanged)
+        .map(|((path, _), _)| *path)
+        .collect();
+    Ok(unmerged
+        .iter()
+        .map(|(path, _)| (path.clone(), resolved.contains(path.as_str())))
+        .collect())
+}
+
+// Whether the conflicted file at `path`, `content` in the working tree with markers of `size`, is
+// resolved by hand, see `hand_resolved`: for its conflict panel, which read the file already.
+pub fn resolved_by_hand(
+    repository: &Path,
+    path: &str,
+    content: &[u8],
+    size: usize,
+) -> std::result::Result<bool, String> {
+    if !markers_gone(content, size) {
+        return Ok(false);
+    }
+    let unmerged = unmerged_under(repository, &[path])?;
+    let Some(ours) = unmerged
+        .iter()
+        .find(|(p, _)| p == path)
+        .and_then(|(_, o)| o.as_deref())
+    else {
+        return Ok(false);
     };
-    paths
+    Ok(same_as_ours(repository, &[(path, ours)])? == [false])
+}
+
+// The files git has conflicted under `paths`, files or directories, with the object of our side
+// when both sides are a regular file, the only conflict resolved by editing the file; in one call
+// for many, one a file took seconds for thousands.
+fn unmerged_under(
+    repository: &Path,
+    paths: &[&str],
+) -> std::result::Result<Vec<(String, Option<String>)>, String> {
+    // the sides of each, a bit for stage 2 and one for stage 3, and our side's object
+    let mut files: std::collections::BTreeMap<String, (u8, Option<String>)> = Default::default();
+    for part in pathspec_parts(paths) {
+        let mut args = vec!["ls-files", "-u", "-z", "--"];
+        args.extend(part.iter().map(String::as_str));
+        let out = git_output(repository, &args)?;
+        for (path, stage, mode, object) in index_entries(&out) {
+            let (sides, ours) = files.entry(path.to_string()).or_default();
+            if matches!(stage, 2 | 3) && matches!(mode, "100644" | "100755") {
+                *sides |= 1 << stage;
+                if stage == 2 {
+                    *ours = Some(object.to_string());
+                }
+            }
+        }
+    }
+    Ok(files
         .into_iter()
-        .filter(|path| no_markers(path))
-        .map(String::from)
-        .collect()
+        .map(|(path, (sides, ours))| (path, ours.filter(|_| sides == 1 << 2 | 1 << 3)))
+        .collect())
+}
+
+// Whether `content` has no start or end conflict marker of `size` left, the others being more
+// ambiguous, like lazygit, and is text: a binary file has none to remove.
+fn markers_gone(content: &[u8], size: usize) -> bool {
+    !is_binary(content)
+        && !String::from_utf8_lossy(content).lines().any(|line| {
+            is_conflict_marker(line, b'<', size) || is_conflict_marker(line, b'>', size)
+        })
+}
+
+// Whether each of `files`, (path, object of our side), is our side as it was in the working tree:
+// hashed as `git add` would store it, its filters applied, in one call for all.
+fn same_as_ours(
+    repository: &Path,
+    files: &[(&str, &str)],
+) -> std::result::Result<Vec<bool>, String> {
+    let mut hashes = Vec::new();
+    let paths = files.iter().map(|(path, _)| path.to_string()).collect();
+    for part in command_line_parts(paths) {
+        let mut args = vec!["hash-object", "--"];
+        args.extend(part.iter().map(String::as_str));
+        let out = git_output(repository, &args)?;
+        hashes.extend(out.lines().map(String::from));
+    }
+    Ok(files
+        .iter()
+        .zip(&hashes)
+        .map(|((_, ours), hash)| ours == hash)
+        .collect())
 }
 
 // What a side of a conflicted file is in the index of `repository`: a file, a symlink, a submodule
@@ -438,14 +525,86 @@ mod tests {
         // the start marker removed by hand, the rest left
         write("half", "ours\n=======\ntheirs\n>>>>>>> incoming\n");
 
-        assert!(resolved_conflicts(path, &["wide", "half"]).is_empty());
+        let resolved = |paths: &[&str]| -> Vec<String> {
+            let files = hand_resolved(path, paths).unwrap();
+            files
+                .into_iter()
+                .filter(|(_, r)| *r)
+                .map(|(p, _)| p)
+                .collect()
+        };
+        assert!(resolved(&["wide", "half"]).is_empty());
         // a line of 7 `<` isn't a marker of size 10, so that file is resolved
         write("wide", "<<<<<<< not a marker\n");
         write("half", "both\n");
+        assert_eq!(resolved(&["wide", "half"]), ["half", "wide"]);
+    }
+
+    // A text file git doesn't merge, like one with `-merge`, conflicts with no markers, our side
+    // left in it: it isn't resolved until edited, else staging it kept ours and lost theirs.
+    #[test]
+    fn test_file_git_left_without_markers_is_not_resolved() {
+        use crate::test_support::git::GitRepository;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let repo = GitRepository::new(path);
+        repo.init();
+        let write = |content: &str| std::fs::write(path.join("lock"), content).unwrap();
+        write("base\n");
+        repo.add(&["lock"]);
+        repo.commit("base", "2024-01-01");
+        repo.checkout_b("incoming");
+        write("theirs\n");
+        repo.add(&["lock"]);
+        repo.commit("incoming", "2024-01-02");
+        repo.checkout("master");
+        write("ours\n");
+        repo.add(&["lock"]);
+        repo.commit("existing", "2024-01-03");
+        std::fs::write(path.join(".git/info/attributes"), "lock -merge\n").unwrap();
+        assert!(git_output(path, &["merge", "incoming"]).is_err());
         assert_eq!(
-            resolved_conflicts(path, &["wide", "half"]),
-            ["wide", "half"]
+            std::fs::read_to_string(path.join("lock")).unwrap(),
+            "ours\n"
         );
+
+        let resolved = |content: &[u8]| resolved_by_hand(path, "lock", content, 7).unwrap();
+        assert_eq!(
+            hand_resolved(path, &["lock"]).unwrap(),
+            [("lock".to_string(), false)]
+        );
+        assert!(!resolved(b"ours\n"));
+        write("both\n");
+        assert_eq!(
+            hand_resolved(path, &["lock"]).unwrap(),
+            [("lock".to_string(), true)]
+        );
+        assert!(resolved(b"both\n"));
+        let worktree = Repository::load(path, SortCommit::Chronological, None, false)
+            .unwrap()
+            .work_tree();
+        assert!(worktree.check_resolved(&["lock"]).is_ok());
+    }
+
+    // When git can't tell which files are conflicted, like with a broken index, its error is
+    // shown, not a conflict that may not be there.
+    #[test]
+    fn test_check_resolved_shows_the_error_of_git() {
+        use crate::test_support::git::GitRepository;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let repo = GitRepository::new(path);
+        repo.init();
+        repo.commit("base", "2024-01-01");
+        let worktree = Repository::load(path, SortCommit::Chronological, None, false)
+            .unwrap()
+            .work_tree();
+        std::fs::write(path.join(".git/index"), "broken").unwrap();
+        let err = worktree.check_resolved(&["a"]).unwrap_err();
+        assert!(err.contains("index"), "{err}");
+        assert!(!err.contains("merge conflicts"), "{err}");
     }
 
     #[test]
@@ -482,11 +641,28 @@ mod tests {
 
         let conflicted = ["text", "binary", "gone"];
         // the markers still there
-        assert!(resolved_conflicts(path, &conflicted).is_empty());
+        let resolved = |paths: &[&str]| -> Vec<String> {
+            let files = hand_resolved(path, paths).unwrap();
+            files
+                .into_iter()
+                .filter(|(_, r)| *r)
+                .map(|(p, _)| p)
+                .collect()
+        };
+        assert!(resolved(&conflicted).is_empty());
         // the text edited: resolved. A binary file has no markers to remove, and a side deleted
         // nothing to edit: both are resolved by picking a side
         write("text", b"both\n");
-        assert_eq!(resolved_conflicts(path, &conflicted), ["text"]);
+        assert_eq!(resolved(&conflicted), ["text"]);
+        // the directory they are in: each, as git has them
+        assert_eq!(
+            hand_resolved(path, &[":/"]).unwrap(),
+            [
+                ("binary".to_string(), false),
+                ("gone".to_string(), false),
+                ("text".to_string(), true)
+            ]
+        );
         // replaced by a FIFO, which isn't read: reading it waited for a writer for good
         std::fs::remove_file(path.join("text")).unwrap();
         let made = std::process::Command::new("mkfifo")
@@ -496,12 +672,12 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let repository = path.to_path_buf();
         std::thread::spawn(move || {
-            let _ = tx.send(resolved_conflicts(&repository, &["text"]));
+            let _ = tx.send(hand_resolved(&repository, &["text"]));
         });
         let resolved = rx.recv_timeout(std::time::Duration::from_secs(3));
         assert_eq!(
             resolved.expect("it hung reading the FIFO"),
-            Vec::<String>::new()
+            Ok(vec![("text".to_string(), false)])
         );
     }
 
