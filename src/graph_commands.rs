@@ -426,10 +426,11 @@ fn merge_conflict(repository: &Repository, source: &str) -> ConflictWork {
     repository.first_conflict_work("HEAD", vec![(None, source.to_string())])
 }
 
-// The branches at the commit to check out, and the commit itself.
+// What checks out the commit: its branches, the commit itself, then its tags (detached).
 fn checkout_targets(repository: &Repository, hash: &CommitHash) -> Vec<CheckoutTarget> {
     let current = repository.current_branch();
     let mut targets = vec![];
+    let mut tags = vec![];
     for r in repository.refs(hash) {
         match r {
             Ref::Branch { name, .. } if Some(name) != current.as_ref() => {
@@ -449,6 +450,11 @@ fn checkout_targets(repository: &Repository, hash: &CommitHash) -> Vec<CheckoutT
                     });
                 }
             }
+            // in full, a branch can have the tag's name
+            Ref::Tag { name, .. } => tags.push(CheckoutTarget::Detach {
+                revision: format!("refs/tags/{name}"),
+                label: name.clone(),
+            }),
             _ => {}
         }
     }
@@ -456,6 +462,7 @@ fn checkout_targets(repository: &Repository, hash: &CommitHash) -> Vec<CheckoutT
         revision: hash.as_str().into(),
         label: hash.as_short_hash().into(),
     });
+    targets.extend(tags);
     targets
 }
 
@@ -1122,6 +1129,39 @@ mod tests {
         let branch = NamedRef::Branch(current);
         let command = ref_graph_command(&repository, UserEvent::Merge, &branch, hashes[0].clone());
         assert!(matches!(command, Some(Err(_))));
+    }
+
+    // Checking out a commit offers its branches, then the commit, then its tags.
+    #[test]
+    fn test_checkout_commit_offers_branch_commit_then_tag() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent};
+        let (dir, git) = rewrite_repo();
+        git(&["branch", "feat", "HEAD~2"]);
+        git(&["tag", "v1", "HEAD~2"]);
+        let (repository, hashes) = load(dir.path());
+        let Ok(GraphCommand::Dialog(mut dialog)) =
+            command(&repository, UserEvent::Checkout, &hashes[2], &[])
+        else {
+            panic!("no popup");
+        };
+        let shown = |dialog: &GitDialog| dialog.command().unwrap().unwrap().commands[0].to_string();
+        let mut seen = vec![shown(&dialog)];
+        for _ in 0..3 {
+            dialog.handle_key(
+                Some(UserEvent::NavigateRight),
+                KeyEvent::from(KeyCode::Null),
+            );
+            seen.push(shown(&dialog));
+        }
+        assert_eq!(
+            seen,
+            [
+                "checkout feat".to_string(),
+                format!("checkout --detach {}", hashes[2].as_str()),
+                "checkout --detach refs/tags/v1".to_string(),
+                "checkout feat".to_string(),
+            ]
+        );
     }
 
     #[test]
