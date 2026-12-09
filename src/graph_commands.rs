@@ -5,7 +5,10 @@
 use rustc_hash::FxHashMap;
 
 use crate::{
-    git::{CommitHash, ConflictWork, GitCommand, NamedRef, Ref, RemoteBranch, Repository, Rev},
+    git::{
+        CommitHash, ConflictWork, GitCommand, NamedRef, Ref, RemoteBranch, Repository, Rev,
+        TrackState,
+    },
     keybind::UserEvent,
     widget::git_dialog::{CheckoutTarget, DialogCommit, GitDialog, StartPoint},
 };
@@ -426,9 +429,12 @@ fn merge_conflict(repository: &Repository, source: &str) -> ConflictWork {
     repository.first_conflict_work("HEAD", vec![(None, source.to_string())])
 }
 
-// What checks out the commit: its branches, the commit itself, then its tags (detached).
+// What checks out the commit: its branches, the commit itself, then its tags (detached). A remote
+// branch is checked out as a new local branch tracking it, or as the local branch it is the
+// upstream of, fast-forwarded to it, when that one is only behind.
 fn checkout_targets(repository: &Repository, hash: &CommitHash) -> Vec<CheckoutTarget> {
     let current = repository.current_branch();
+    let tracking = repository.branch_tracking();
     let mut targets = vec![];
     let mut tags = vec![];
     for r in repository.refs(hash) {
@@ -443,7 +449,16 @@ fn checkout_targets(repository: &Repository, hash: &CommitHash) -> Vec<CheckoutT
                 else {
                     continue;
                 };
-                if local != "HEAD" && !is_branch(repository, &local) {
+                let behind = tracking.get(&local).is_some_and(|t| {
+                    t.upstream == *name
+                        && matches!(t.state, TrackState::Counts { ahead: 0, behind } if behind > 0)
+                });
+                if behind && current.as_ref() != Some(&local) {
+                    targets.push(CheckoutTarget::FastForward {
+                        local,
+                        remote_branch: name.clone(),
+                    });
+                } else if local != "HEAD" && !is_branch(repository, &local) {
                     targets.push(CheckoutTarget::Track {
                         local,
                         remote_branch: name.clone(),
@@ -1162,6 +1177,39 @@ mod tests {
                 "checkout feat".to_string(),
             ]
         );
+    }
+
+    // A remote branch whose local branch only lacks its commits checks that one out, fast-forwarded,
+    // from the remote branch in the sidebar or from its commit.
+    #[test]
+    fn test_checkout_remote_branch_fast_forwards_its_local_one() {
+        let (dir, git) = rewrite_repo();
+        let path = dir.path();
+        git(&["branch", "feat", "HEAD~2"]);
+        git(&["remote", "add", "origin", "https://example.com/repo.git"]);
+        git(&["update-ref", "refs/remotes/origin/feat", "HEAD~1"]);
+        git(&["branch", "-q", "--set-upstream-to=origin/feat", "feat"]);
+        let (repository, hashes) = load(path);
+        let remote = NamedRef::RemoteBranch("origin/feat".into());
+        let from_ref =
+            ref_graph_command(&repository, UserEvent::Checkout, &remote, hashes[1].clone());
+        let from_commit = command(&repository, UserEvent::Checkout, &hashes[1], &[]);
+        for checkout in [from_ref.unwrap(), from_commit] {
+            let Ok(GraphCommand::Dialog(dialog)) = &checkout else {
+                panic!("no popup");
+            };
+            let task = dialog.command().unwrap().unwrap();
+            let shown: Vec<String> = task.commands.iter().map(ToString::to_string).collect();
+            assert_eq!(
+                shown,
+                ["checkout feat", "merge --ff-only refs/remotes/origin/feat"]
+            );
+        }
+        let checkout =
+            ref_graph_command(&repository, UserEvent::Checkout, &remote, hashes[1].clone());
+        run(path, checkout.unwrap(), "");
+        assert_eq!(git(&["branch", "--show-current"]).trim(), "feat");
+        assert_eq!(git(&["rev-parse", "feat"]).trim(), hashes[1].as_str());
     }
 
     #[test]

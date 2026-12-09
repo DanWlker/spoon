@@ -64,6 +64,11 @@ pub enum CheckoutTarget {
         local: String,
         remote_branch: String,
     },
+    // the local branch `local`, then fast-forwarded to its upstream `remote_branch`, which is ahead
+    FastForward {
+        local: String,
+        remote_branch: String,
+    },
     // a commit or a tag on no branch, shown as `label`: the tag, or the short hash
     Detach {
         revision: String,
@@ -79,13 +84,19 @@ impl CheckoutTarget {
                 local,
                 remote_branch,
             } => format!("{local} (new, tracking {remote_branch})"),
+            CheckoutTarget::FastForward {
+                local,
+                remote_branch,
+            } => format!("{local} (fast-forward to {remote_branch})"),
             CheckoutTarget::Detach { label, .. } => format!("{label} (detached HEAD)"),
         }
     }
 
     fn args(&self) -> Vec<String> {
         match self {
-            CheckoutTarget::Branch(name) => vec![name.clone()],
+            CheckoutTarget::Branch(name) | CheckoutTarget::FastForward { local: name, .. } => {
+                vec![name.clone()]
+            }
             // in full, a tag or a local branch can have the name of the remote branch; the local
             // branch named, as the popup does
             CheckoutTarget::Track {
@@ -105,7 +116,8 @@ impl CheckoutTarget {
     pub fn is_of(&self, name: &str) -> bool {
         match self {
             CheckoutTarget::Branch(branch) => branch == name,
-            CheckoutTarget::Track { remote_branch, .. } => remote_branch == name,
+            CheckoutTarget::Track { remote_branch, .. }
+            | CheckoutTarget::FastForward { remote_branch, .. } => remote_branch == name,
             CheckoutTarget::Detach { .. } => false,
         }
     }
@@ -1405,8 +1417,16 @@ impl GitDialog {
             args.push("--force".to_string());
         }
         args.extend(target.args());
+        let mut commands = vec![GitCommand::Checkout.args(args)];
+        // in full, a tag or a local branch can have the name of the remote branch
+        if let CheckoutTarget::FastForward { remote_branch, .. } = target {
+            commands.push(
+                GitCommand::Merge
+                    .args(["--ff-only".into(), format!("refs/remotes/{remote_branch}")]),
+            );
+        }
         Ok(GitTask {
-            commands: vec![GitCommand::Checkout.args(args)],
+            commands,
             stash: local_changes == LocalChanges::Stash,
             running: format!("Checking out {}", target.label()),
             done: format!("Checked out {}", target.label()),
