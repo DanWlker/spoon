@@ -453,7 +453,7 @@ fn checkout_targets(repository: &Repository, hash: &CommitHash) -> Vec<CheckoutT
                     t.upstream == *name
                         && matches!(t.state, TrackState::Counts { ahead: 0, behind } if behind > 0)
                 });
-                if behind && current.as_ref() != Some(&local) {
+                if behind {
                     targets.push(CheckoutTarget::FastForward {
                         local,
                         remote_branch: name.clone(),
@@ -1210,6 +1210,37 @@ mod tests {
         run(path, checkout.unwrap(), "");
         assert_eq!(git(&["branch", "--show-current"]).trim(), "feat");
         assert_eq!(git(&["rev-parse", "feat"]).trim(), hashes[1].as_str());
+    }
+
+    // The remote branch of the branch checked out, ahead of it, fast-forwards it too.
+    #[test]
+    fn test_checkout_remote_branch_fast_forwards_the_current_one() {
+        let (dir, git) = rewrite_repo();
+        let path = dir.path();
+        git(&["checkout", "-q", "-b", "feat", "HEAD~2"]);
+        git(&["remote", "add", "origin", "https://example.com/repo.git"]);
+        git(&["update-ref", "refs/remotes/origin/feat", "master~1"]);
+        git(&["branch", "-q", "--set-upstream-to=origin/feat", "feat"]);
+        let (repository, _) = load(path);
+        let ahead = CommitHash::from(git(&["rev-parse", "master~1"]).trim());
+        let remote = NamedRef::RemoteBranch("origin/feat".into());
+        let from_ref = ref_graph_command(&repository, UserEvent::Checkout, &remote, ahead.clone());
+        let from_commit = command(&repository, UserEvent::Checkout, &ahead, &[]);
+        for checkout in [from_ref.unwrap(), from_commit] {
+            let Ok(GraphCommand::Dialog(dialog)) = &checkout else {
+                panic!("no popup");
+            };
+            let task = dialog.command().unwrap().unwrap();
+            let shown: Vec<String> = task.commands.iter().map(ToString::to_string).collect();
+            assert_eq!(
+                shown,
+                ["checkout feat", "merge --ff-only refs/remotes/origin/feat"]
+            );
+        }
+        let checkout = ref_graph_command(&repository, UserEvent::Checkout, &remote, ahead.clone());
+        run(path, checkout.unwrap(), "");
+        assert_eq!(git(&["branch", "--show-current"]).trim(), "feat");
+        assert_eq!(git(&["rev-parse", "feat"]).trim(), ahead.as_str());
     }
 
     #[test]
