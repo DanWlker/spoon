@@ -1,4 +1,4 @@
-use std::{ops::Range, sync::Arc};
+use std::{cmp::Reverse, collections::BTreeMap, ops::Range, sync::Arc};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -332,64 +332,97 @@ fn calc_commit_positions<'a>(
     min_col: usize,
     cancel: &Cancel,
 ) -> Option<CommitPosMap<'a>> {
+    let repository = links.repository;
     let mut commit_pos_map: CommitPosMap = FxHashMap::default();
-    let mut commit_line_state: Vec<Option<&CommitHash>> = Vec::new();
-    let mut line_last_occupied_pos_y: Vec<usize> = Vec::new();
-    let mut first_parent_children = Vec::new();
+    let mut commit_line_state: Vec<Option<&CommitHash>> = vec![None; min_col];
+    let mut detour_columns: FxHashMap<usize, &Commit> = FxHashMap::default();
+
+    let has_merged_tip = |merge: &Commit| {
+        let Some(tip) = links.parents_hash(&merge.commit_hash).get(1) else {
+            return false;
+        };
+        let mut children = links.children_hash(tip);
+        repository.commit(tip).is_some()
+            && !primary_spine.contains(tip)
+            && children.next() == Some(&merge.commit_hash)
+            && children.next().is_none()
+    };
 
     for (pos_y, commit) in commits.iter().enumerate() {
         if stopped(pos_y, cancel) {
             return None;
         }
-        let is_primary = primary_spine.contains(&commit.commit_hash);
-        first_parent_children.clear();
-        first_parent_children.extend(links.children_hash(&commit.commit_hash).filter(
-            |child_hash| links.parents_hash(child_hash).first() == Some(&commit.commit_hash),
-        ));
-        if first_parent_children.is_empty() {
-            let merge_child_pos_y = links
-                .children_hash(&commit.commit_hash)
-                .map(|hash| commit_pos_map[hash].1)
-                .min();
+        let hash = &commit.commit_hash;
 
-            // the tip of the primary branch takes column 0 when it is vacant and no merge line
-            // above crosses it
-            let col_0_vacant = commit_line_state.first().is_none_or(|c| c.is_none());
-            let col_0_no_overlap = merge_child_pos_y.is_none_or(|child_y| {
-                line_last_occupied_pos_y.first().copied().unwrap_or(0) <= child_y
-            });
-            let pos_x = if is_primary && col_0_vacant && col_0_no_overlap {
-                0
-            } else {
-                get_first_vacant_line(
-                    &commit_line_state,
-                    &line_last_occupied_pos_y,
-                    merge_child_pos_y,
-                    min_col,
-                )
-            };
-            add_commit_line(commit, &mut commit_line_state, pos_x);
-            commit_pos_map.insert(&commit.commit_hash, (pos_x, pos_y));
-            occupy_line(&mut line_last_occupied_pos_y, pos_x, pos_y);
+        // Release all first-parent lines, inheriting the leftmost column.
+        let inherited_x = links
+            .children_hash(hash)
+            .filter_map(|child| {
+                let (x, y) = commit_pos_map[child];
+                if commits[y].parent_commit_hashes[0] != *hash {
+                    return None;
+                }
+                commit_line_state[x] = None;
+                Some(x)
+            })
+            .min();
+
+        let pos_x = if primary_spine.contains(hash) {
+            0
+        } else if let Some(x) = inherited_x {
+            x
         } else {
-            let mut pos_x =
-                update_commit_line(commit, &mut commit_line_state, &first_parent_children);
+            // Unmerged tips can take any vacancy. Merged tips can only reuse
+            // a column reserved for them at their first merge.
+            let slot = links.children_hash(hash).next().map(|_| hash);
+            (min_col..commit_line_state.len())
+                .find(|&x| commit_line_state[x] == slot)
+                .unwrap_or(commit_line_state.len())
+        };
+        if pos_x == commit_line_state.len() {
+            commit_line_state.push(Some(hash));
+        } else {
+            commit_line_state[pos_x] = Some(hash);
+        }
 
-            // If this is a primary spine commit and update_commit_line placed it in a column > 0
-            // (e.g. because first-parent children were on non-zero columns), properly relocate
-            // the state line to column 0 if vacant to keep commit_line_state and commit_pos_map synchronized.
-            if is_primary && pos_x != 0 && commit_line_state.first().is_none_or(|c| c.is_none()) {
-                commit_line_state[pos_x] = None;
-                commit_line_state[0] = Some(&commit.commit_hash);
-                pos_x = 0;
+        // Stop protecting a detour once it reaches its parent or a tip takes its column.
+        detour_columns
+            .retain(|&x, parent| &parent.commit_hash != hash && commit_line_state[x].is_none());
+
+        // Reserve a vacant column where a merged branch first appears on screen.
+        // Allocate new columns only at the tip to preserve the order of parallel branches.
+        for parent in links.parents_hash(hash).iter().skip(1) {
+            let Some(parent_commit) = repository.commit(parent) else {
+                continue;
+            };
+            if links.children_hash(parent).next() != Some(hash) {
+                continue;
             }
-
-            commit_pos_map.insert(&commit.commit_hash, (pos_x, pos_y));
-            for &child_hash in &first_parent_children {
-                let child_pos_x = commit_pos_map[child_hash].0;
-                occupy_line(&mut line_last_occupied_pos_y, child_pos_x, pos_y);
+            let mut vacant =
+                (min_col..commit_line_state.len()).filter(|&x| commit_line_state[x].is_none());
+            let mut clear = vacant.clone().filter(|x| !detour_columns.contains_key(x));
+            if links
+                .children_hash(parent)
+                .any(|child| links.parents_hash(child).first() == Some(parent))
+            {
+                // A first-parent child between this merge and its parent can
+                // force a detour. Keep the rightmost vacancy clear so other
+                // branches can still take the leftmost columns.
+                if let Some(x) = clear.next_back() {
+                    detour_columns.insert(x, parent_commit);
+                }
+            } else if !primary_spine.contains(parent) {
+                // A sync that ends at another merge can hand its column to
+                // that merge's tip. Keep it clear across intervening merges.
+                let can_reuse =
+                    |x: &usize| !detour_columns.get(x).copied().is_some_and(has_merged_tip);
+                if let Some(x) = clear.next().or_else(|| vacant.find(can_reuse)) {
+                    commit_line_state[x] = Some(parent);
+                }
             }
         }
+
+        commit_pos_map.insert(hash, (pos_x, pos_y));
     }
 
     Some(commit_pos_map)
@@ -398,73 +431,6 @@ fn calc_commit_positions<'a>(
 // Whether the layout stops at row `y`, looked at every few thousand rows, see `GraphLayout::calc`.
 fn stopped(y: usize, cancel: &Cancel) -> bool {
     y.is_multiple_of(4096) && cancel.is_cancelled()
-}
-
-fn get_first_vacant_line(
-    commit_line_state: &[Option<&CommitHash>],
-    line_last_occupied_pos_y: &[usize],
-    merge_child_pos_y: Option<usize>,
-    min_col: usize,
-) -> usize {
-    commit_line_state
-        .iter()
-        .enumerate()
-        .skip(min_col)
-        .position(|(pos_x, commit)| {
-            // A line can be vacant in the current state while still containing an edge above
-            // this row. Reusing it for a merge edge that reaches above that edge would make two
-            // unrelated branches appear to be connected.
-            commit.is_none()
-                && merge_child_pos_y.is_none_or(|merge_child_pos_y| {
-                    line_last_occupied_pos_y.get(pos_x).copied().unwrap_or(0) <= merge_child_pos_y
-                })
-        })
-        .map(|pos_x| pos_x + min_col)
-        .unwrap_or_else(|| commit_line_state.len().max(min_col))
-}
-
-fn occupy_line(line_last_occupied_pos_y: &mut Vec<usize>, pos_x: usize, pos_y: usize) {
-    if line_last_occupied_pos_y.len() <= pos_x {
-        line_last_occupied_pos_y.resize(pos_x + 1, 0);
-    }
-    line_last_occupied_pos_y[pos_x] = pos_y;
-}
-
-fn add_commit_line<'a>(
-    commit: &'a Commit,
-    commit_line_state: &mut Vec<Option<&'a CommitHash>>,
-    pos_x: usize,
-) {
-    if commit_line_state.len() <= pos_x {
-        commit_line_state.resize(pos_x + 1, None);
-    }
-    commit_line_state[pos_x] = Some(&commit.commit_hash);
-}
-
-fn update_commit_line<'a>(
-    commit: &'a Commit,
-    commit_line_state: &mut [Option<&'a CommitHash>],
-    target_commit_hashes: &[&CommitHash],
-) -> usize {
-    if commit_line_state.is_empty() {
-        return 0;
-    }
-    let mut min_pos_x = commit_line_state.len().saturating_sub(1);
-    for target_hash in target_commit_hashes {
-        for (pos_x, commit_hash) in commit_line_state.iter().enumerate() {
-            if let Some(hash) = commit_hash {
-                if hash == target_hash {
-                    commit_line_state[pos_x] = None;
-                    if min_pos_x > pos_x {
-                        min_pos_x = pos_x;
-                    }
-                    break;
-                }
-            }
-        }
-    }
-    commit_line_state[min_pos_x] = Some(&commit.commit_hash);
-    min_pos_x
 }
 
 // The rows of chunk of rows the vertical runs are found by, see `GraphEdges`.
@@ -561,6 +527,19 @@ impl GraphEdges {
     }
 }
 
+struct MergeDetour {
+    parent: (usize, usize),
+    // Filtering the repository's children preserves display order, topmost first.
+    children: Vec<(usize, usize)>,
+}
+
+impl MergeDetour {
+    // A column that works for the longest connection also works for all shorter ones.
+    fn top_child(&self) -> (usize, usize) {
+        self.children[0]
+    }
+}
+
 fn calc_edges(
     commit_pos_map: &CommitPosMap,
     commits: &[&Commit],
@@ -568,144 +547,198 @@ fn calc_edges(
     min_col: usize,
     cancel: &Cancel,
 ) -> Option<(GraphEdges, usize)> {
-    let mut max_pos_x = 0;
     let mut edges = GraphEdges::new(commits.len());
+    let mut last_commit_y = Vec::new();
+    let mut detours = Vec::new();
 
-    // Draw first-parent lines before selecting columns for merge edges.
+    // Draw first-parent lines and direct merges before routing any detours.
     for commit in commits {
-        let (pos_x, pos_y) = commit_pos_map[&commit.commit_hash];
+        let hash = &commit.commit_hash;
+        let parent = commit_pos_map[hash];
+        let (pos_x, pos_y) = parent;
         if stopped(pos_y, cancel) {
             return None;
         }
-        let hash = &commit.commit_hash;
-
-        for child_hash in links.children_hash(hash) {
-            let child_pos = commit_pos_map[child_hash];
-            if commits[child_pos.1].parent_commit_hashes[0] == *hash {
-                draw_connection(
-                    &mut edges,
-                    (pos_x, pos_y),
-                    child_pos,
-                    child_pos.0,
-                    child_pos.0,
-                );
-            }
+        if pos_x >= last_commit_y.len() {
+            last_commit_y.resize(pos_x + 1, None);
         }
 
-        max_pos_x = max_pos_x.max(pos_x);
+        let mut blocked_children = Vec::new();
+        for child_hash in links.children_hash(hash) {
+            let child = commit_pos_map[child_hash];
+            let line_x = if commits[child.1].parent_commit_hashes[0] == *hash {
+                child.0
+            } else if last_commit_y[pos_x].is_some_and(|y| y > child.1) {
+                // A reused column is either inherited from a first-parent child
+                // or reserved at the first merge. Only an intervening commit in
+                // that column can block a direct merge.
+                blocked_children.push(child);
+                continue;
+            } else {
+                pos_x
+            };
+            draw_connections(&mut edges, parent, &[child], line_x, line_x);
+        }
+        last_commit_y[pos_x] = Some(pos_y);
+        if !blocked_children.is_empty() {
+            detours.push(MergeDetour {
+                parent,
+                children: blocked_children,
+            });
+        }
 
-        // draw down edge if has parent but parent not in the graph (when max_count is set)
-        if !commit.parent_commit_hashes.is_empty()
-            && links
-                .repository
-                .commit(&commit.parent_commit_hashes[0])
-                .is_none()
+        // Continue to the bottom when max_count excludes the first parent.
+        if commit
+            .parent_commit_hashes
+            .first()
+            .is_some_and(|parent| !commit_pos_map.contains_key(parent))
         {
             edges.push(pos_y, Edge::new(EdgeType::Down, pos_x, pos_x));
             edges.push_run(pos_y..commits.len(), pos_x, pos_x, pos_y);
         }
     }
 
+    let commit_width = last_commit_y.len();
+    let mut max_pos_x = commit_width.saturating_sub(1);
     // the rows of each lane's commits, in order, to tell one between two rows in no time
-    let mut lane_rows: Vec<Vec<usize>> = vec![Vec::new(); max_pos_x + 1];
+    let mut lane_rows: Vec<Vec<usize>> = vec![Vec::new(); commit_width];
     for (y, c) in commits.iter().enumerate() {
         lane_rows[commit_pos_map[&c.commit_hash].0].push(y);
     }
-    let commit_in = |x: usize, rows: &Range<usize>| {
-        lane_rows.get(x).is_some_and(|ys| {
-            let first = ys.partition_point(|y| *y < rows.start);
-            ys.get(first).is_some_and(|y| *y < rows.end)
-        })
-    };
-    let mut occupied_columns = Vec::new();
-    // Check every merge edge for overlaps, including edges whose endpoints share a column.
-    for commit in commits {
-        let (pos_x, pos_y) = commit_pos_map[&commit.commit_hash];
-        if stopped(pos_y, cancel) {
-            return None;
+    let mut remaining = detours.as_slice();
+    while let Some(last) = remaining.last() {
+        // Detours are in parent row order. Walk up to find the whole group of
+        // overlapping spans so a change in routing stays local to that group.
+        let mut start = remaining.len() - 1;
+        let mut top = last.top_child().1;
+        while start > 0 && remaining[start - 1].parent.1 > top {
+            start -= 1;
+            top = top.min(remaining[start].top_child().1);
         }
-        let hash = &commit.commit_hash;
+        let (rest, group) = remaining.split_at(start);
+        remaining = rest;
 
-        for child_hash in links.children_hash(hash) {
-            let (child_pos_x, child_pos_y) = commit_pos_map[child_hash];
-            if commits[child_pos_y].parent_commit_hashes[0] == *hash {
-                continue;
-            }
-
-            let between = (child_pos_y + 1)..pos_y;
-            // the lines of other commits over these rows, their ends included when they face
-            // the rows between
-            let other_lines = || {
-                edges
-                    .runs_crossing(child_pos_y..pos_y)
-                    .filter(|run| run.parent != pos_y)
-            };
-            let in_the_way =
-                commit_in(pos_x, &between) || other_lines().any(|run| run.pos_x == pos_x);
-            let line_pos_x = if in_the_way {
-                occupied_columns.clear();
-                occupied_columns
-                    .extend((0..max_pos_x + 2).map(|x| x < min_col || commit_in(x, &between)));
-                for run in other_lines() {
-                    occupied_columns[run.pos_x] = true;
-                }
-                // Prefer an existing column, then the shortest connection on either side.
-                (0..occupied_columns.len())
-                    .filter(|&x| !occupied_columns[x])
-                    .min_by_key(|&x| {
-                        (
-                            x > max_pos_x,
-                            x.abs_diff(pos_x) + x.abs_diff(child_pos_x),
-                            x,
-                        )
-                    })
-                    .expect("no commit or line is right of max_pos_x yet")
-            } else {
-                pos_x
-            };
-
-            draw_connection(
+        let columns = detour_columns(group, commit_width, min_col, &lane_rows, &edges);
+        for (detour, line_x) in group.iter().zip(columns) {
+            draw_connections(
                 &mut edges,
-                (pos_x, pos_y),
-                (child_pos_x, child_pos_y),
-                line_pos_x,
-                pos_x,
+                detour.parent,
+                &detour.children,
+                line_x,
+                detour.parent.0,
             );
-            max_pos_x = max_pos_x.max(line_pos_x);
+            max_pos_x = max_pos_x.max(line_x);
         }
     }
 
     Some((edges, max_pos_x))
 }
 
-// The line from the commit at `parent` up to its child at `child`, going vertically in column
-// `line_x`, in the colour of the lane `color_x`.
-fn draw_connection(
+// The columns for the merge lines of `group`, overlapping each other, that can't go straight up
+// their parent's column, each clear of the commits and the other lines over its rows.
+fn detour_columns(
+    group: &[MergeDetour],
+    commit_width: usize,
+    min_col: usize,
+    lane_rows: &[Vec<usize>],
+    edges: &GraphEdges,
+) -> Vec<usize> {
+    // Commit positions and direct edges are the same for every routing order.
+    let blocked: Vec<Vec<bool>> = group
+        .iter()
+        .map(|detour| {
+            let (parent_y, child_y) = (detour.parent.1, detour.top_child().1);
+            let between = (child_y + 1)..parent_y;
+            // the column of the primary branch is left to it, and those with a commit between
+            let mut occupied: Vec<bool> = lane_rows
+                .iter()
+                .enumerate()
+                .map(|(x, ys)| {
+                    let first = ys.partition_point(|y| *y < between.start);
+                    x < min_col || ys.get(first).is_some_and(|y| *y < between.end)
+                })
+                .collect();
+            // the lines of other commits over these rows, their ends included when they face
+            // the rows between
+            for run in edges
+                .runs_crossing(child_y..parent_y)
+                .filter(|run| run.parent != parent_y)
+            {
+                occupied[run.pos_x] = true;
+            }
+            occupied
+        })
+        .collect();
+
+    let assign = |order: &[usize]| {
+        let mut spans = vec![BTreeMap::new(); commit_width];
+        let mut columns = vec![0; group.len()];
+        for &i in order {
+            let (parent_x, parent_y) = group[i].parent;
+            let (child_x, child_y) = group[i].top_child();
+
+            // Spans in a column are disjoint. Check the last one starting before
+            // this parent, even when detours are assigned out of row order.
+            let line_x = (0..spans.len())
+                .filter(|&x| x >= commit_width || !blocked[i][x])
+                .filter(|&x| {
+                    spans[x]
+                        .range(..parent_y)
+                        .next_back()
+                        .is_none_or(|(_, &end)| end <= child_y)
+                })
+                .min_by_key(|&x| (x.abs_diff(parent_x) + x.abs_diff(child_x), x))
+                .unwrap_or(spans.len());
+            if line_x == spans.len() {
+                spans.push(BTreeMap::new());
+            }
+            spans[line_x].insert(child_y, parent_y);
+            columns[i] = line_x;
+        }
+        // Unrelated branches can make the graph wider than this group.
+        // Compare only the rightmost column the detours actually use.
+        let rightmost = columns.iter().copied().max().expect("a group has a detour");
+        (rightmost, columns)
+    };
+
+    let mut order: Vec<_> = (0..group.len()).collect();
+    let mut best = assign(&order);
+    if group.len() > 1 {
+        order.reverse();
+        let reverse = assign(&order);
+        if reverse.0 < best.0 {
+            best = reverse;
+        }
+    }
+
+    // Both parent orders can split a column needed by a longer connection.
+    // Give the longest spans first choice, keeping the earlier plans on ties.
+    if group.len() > 2 {
+        order.sort_unstable_by_key(|&i| {
+            let detour = &group[i];
+            (Reverse(detour.parent.1 - detour.top_child().1), i)
+        });
+        let longest_first = assign(&order);
+        if longest_first.0 < best.0 {
+            best = longest_first;
+        }
+    }
+    best.1
+}
+
+// The lines from the commit at `parent` up to its `children`, topmost first, going vertically in
+// column `line_x`, in the colour of the lane `color_x`: one line, the children joining it.
+fn draw_connections(
     edges: &mut GraphEdges,
-    (parent_x, parent_y): (usize, usize),
-    (child_x, child_y): (usize, usize),
+    parent: (usize, usize),
+    children: &[(usize, usize)],
     line_x: usize,
     color_x: usize,
 ) {
-    for (y, x, straight, left_corner, right_corner) in [
-        (
-            parent_y,
-            parent_x,
-            EdgeType::Up,
-            EdgeType::LeftBottom,
-            EdgeType::RightBottom,
-        ),
-        (
-            child_y,
-            child_x,
-            EdgeType::Down,
-            EdgeType::LeftTop,
-            EdgeType::RightTop,
-        ),
-    ] {
+    let mut draw_endpoint = |(x, y): (usize, usize), straight, left_corner, right_corner| {
         if line_x == x {
             edges.push(y, Edge::new(straight, x, color_x));
-            continue;
+            return;
         }
         let (side, corner) = if line_x < x {
             (EdgeType::Left, left_corner)
@@ -717,8 +750,18 @@ fn draw_connection(
             edges.push(y, Edge::new(EdgeType::Horizontal, x, color_x));
         }
         edges.push(y, Edge::new(corner, line_x, color_x));
+    };
+
+    draw_endpoint(
+        parent,
+        EdgeType::Up,
+        EdgeType::LeftBottom,
+        EdgeType::RightBottom,
+    );
+    for &child in children {
+        draw_endpoint(child, EdgeType::Down, EdgeType::LeftTop, EdgeType::RightTop);
     }
-    edges.push_run(child_y..parent_y, line_x, color_x, parent_y);
+    edges.push_run(children[0].1..parent.1, line_x, color_x, parent.1);
 }
 
 #[cfg(test)]
