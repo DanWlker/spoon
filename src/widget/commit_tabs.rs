@@ -2133,11 +2133,16 @@ mod tests {
         assert!(!state.pane.is_focused());
         assert!(state.pane.enter());
         assert_eq!(
-            state.pane.selected_text().unwrap().lines().nth(2),
-            Some("-line 2")
+            state.pane.selected_text().unwrap().lines().nth(1),
+            Some("line 2")
         );
         state.pane.step(Step::Next);
-        assert!(state.pane.selected_text().unwrap().contains("+eighteen"));
+        assert!(state
+            .pane
+            .selected_text()
+            .unwrap()
+            .lines()
+            .any(|l| l == "eighteen"));
         state.pane.enter();
         assert!(state.pane.is_selecting_lines());
         assert_eq!(state.pane.selected_text().as_deref(), Some("line 18"));

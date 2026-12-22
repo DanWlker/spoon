@@ -475,7 +475,7 @@ impl DiffPane {
         }
     }
 
-    // The selected line as in the file, or the selected hunk as a diff, to copy.
+    // The selected lines, or all lines of the selected hunk, as in the file, to copy.
     pub fn selected_text(&self) -> Option<String> {
         let diff = self.diff().filter(|_| self.is_focused())?;
         self.cursor.selected_text(diff, self.selected_part())
@@ -978,6 +978,19 @@ mod tests {
             (bar(1), bar(2), bar(3), bar(4)),
             (false, true, false, false)
         );
+    }
+
+    // The hunk copies as its lines in the file, without the "@@" header and the +/- marks, like the
+    // lines do. It used to copy them as a diff.
+    #[test]
+    fn test_hunk_copies_its_lines_as_in_the_file() {
+        let mut pane = DiffPane::default();
+        pane.set_diff(Some(parse_diff(concat!(
+            "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n",
+            " same\n-old\n+new\n\\ No newline at end of file\n",
+        ))));
+        assert!(pane.enter());
+        assert_eq!(pane.selected_text().as_deref(), Some("same\nold\nnew"));
     }
 
     // Side by side, j and k move along the side of the selected line, h and l to the nearest line

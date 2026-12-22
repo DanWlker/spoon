@@ -123,11 +123,6 @@ impl DiffHunk {
         format!("{file_header}{}{}", self.header(), self.body())
     }
 
-    // The hunk as shown in a diff: its header and lines.
-    pub fn text(&self) -> String {
-        format!("{}{}", self.header(), self.body())
-    }
-
     // A patch applying only the `selected` lines (indices into `lines`) of this hunk.
     //
     // The patch is applied in `direction`: forward to stage, in reverse to unstage or discard.
@@ -1343,23 +1338,19 @@ impl DiffCursor {
         let hunk = self.selected_hunk(diff)?;
         let first = hunk.rows.start + 1;
         let rows = self.line_rows();
-        let lines: Vec<&str> = hunk
-            .lines()
-            .enumerate()
-            .filter(|(i, _)| rows.binary_search(&(first + i)).is_ok())
-            .map(|(_, line)| line)
-            // "\ No newline at end of file" isn't a line of the file
-            .filter(|line| !line.starts_with('\\'))
-            .filter_map(|line| Some(line.get(1..)?.trim_end_matches(['\n', '\r'])))
-            .collect();
-        (!lines.is_empty()).then(|| lines.join("\n"))
+        file_text(
+            hunk.lines()
+                .enumerate()
+                .filter(|(i, _)| rows.binary_search(&(first + i)).is_ok())
+                .map(|(_, line)| line),
+        )
     }
 
-    // The selected line as in the file, or the selected hunk as a diff, to copy.
+    // The selected lines, or all lines of the selected hunk, as in the file, to copy.
     pub fn selected_text(&self, diff: &ParsedDiff, part: DiffPart) -> Option<String> {
         match part {
             DiffPart::Line => self.line_text(diff),
-            DiffPart::Hunk => self.selected_hunk(diff).map(DiffHunk::text),
+            DiffPart::Hunk => file_text(self.selected_hunk(diff)?.lines()),
         }
     }
 
@@ -1368,6 +1359,16 @@ impl DiffCursor {
     pub fn leave_lines(&mut self, diff: &ParsedDiff) {
         self.select_hunk(diff, self.hunk);
     }
+}
+
+// Lines of a hunk as in the file, without their +/- and line endings, one per line.
+fn file_text<'a>(lines: impl Iterator<Item = &'a str>) -> Option<String> {
+    let lines: Vec<&str> = lines
+        // "\ No newline at end of file" isn't a line of the file
+        .filter(|line| !line.starts_with('\\'))
+        .filter_map(|line| Some(line.get(1..)?.trim_end_matches(['\n', '\r'])))
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 fn changed_rows(diff: &ParsedDiff) -> impl DoubleEndedIterator<Item = usize> + '_ {
@@ -2449,7 +2450,6 @@ mod tests {
                 format!("{other}{hunk3}")
             ]
         );
-        assert_eq!(diff.hunks[2].text(), hunk3);
     }
 
     #[test]

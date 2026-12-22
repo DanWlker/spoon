@@ -3433,7 +3433,11 @@ mod tests {
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "a.txt");
         state.enter()?;
-        assert!(state.selected_diff_text().unwrap().contains("+new A"));
+        assert!(state
+            .selected_diff_text()
+            .unwrap()
+            .lines()
+            .any(|l| l == "new A"));
 
         // the search of the diff selects the line matched; the files' query is left alone
         state.start_query();
