@@ -1603,9 +1603,11 @@ fn test_commands_run_beside_a_fetch() {
 fn test_no_reload_while_staging() {
     let dir = tempfile::tempdir().unwrap();
     let path = repository(dir.path());
-    // staging f.txt takes long, then fails
+    // staging f.txt takes long, then fails, once `.git/fail` is there; git status runs the filter
+    // too (since git 2.98), which goes on listing f.txt
     std::fs::write(path.join(".git/info/attributes"), "f.txt filter=slow\n").unwrap();
-    git(&path, &["config", "filter.slow.clean", "sleep 1; exit 1"]);
+    let slow = "test -e .git/fail && rm .git/fail && sleep 1 && exit 1; cat";
+    git(&path, &["config", "filter.slow.clean", slow]);
     git(&path, &["config", "filter.slow.required", "true"]);
     std::fs::write(path.join("f.txt"), "changed\n").unwrap();
     let launch = Launch {
@@ -1616,6 +1618,7 @@ fn test_no_reload_while_staging() {
     harness.run(vec![
         keys("j"),
         vec![Step::Act(Box::new(|app| {
+            std::fs::write(app.repository.path().join(".git/fail"), "").unwrap();
             app.handle_event(AppEvent::Key(parse_key_event("space").unwrap()));
             assert!(app.view.is_files_loading());
             git(app.repository.path(), &["branch", "outside"]);
