@@ -131,7 +131,9 @@ impl CommitDetail<'_> {
 
         let divider = || Line::from(divider(area.width as usize, &self.ctx.color_theme));
         value_lines.push(divider());
-        value_lines.extend(self.commit_message_lines());
+        // the values' column: right of the labels, inside its padding
+        let width = area.width.saturating_sub(12 + 2) as usize;
+        value_lines.extend(self.commit_message_lines(width));
         value_lines.push(divider());
 
         (label_lines, value_lines)
@@ -192,19 +194,25 @@ impl CommitDetail<'_> {
         matches!(self.head, Head::Detached { target } if *target == self.commit.commit_hash)
     }
 
-    fn commit_message_lines(&self) -> Vec<Line<'_>> {
-        let subject_line = Line::from(tabs_shown(&self.commit.subject).bold());
-
-        let mut lines = vec![subject_line];
+    // The subject and body, each line broken at spaces where it can to fit `width`, else anywhere.
+    fn commit_message_lines(&self, width: usize) -> Vec<Line<'_>> {
+        let wrapped = |text: &str| -> Vec<String> {
+            textwrap::wrap(&tabs_shown(text), width.max(1))
+                .into_iter()
+                .map(String::from)
+                .collect()
+        };
+        let mut lines: Vec<Line> = wrapped(&self.commit.subject)
+            .into_iter()
+            .map(|l| Line::from(l).bold())
+            .collect();
 
         if self.commit.body.is_empty() {
             return lines;
         }
 
-        let body_lines = self.commit.body.lines().map(|l| Line::raw(tabs_shown(l)));
-
         lines.push(Line::default());
-        lines.extend(body_lines);
+        lines.extend(self.commit.body.lines().flat_map(wrapped).map(Line::raw));
 
         lines
     }
@@ -268,6 +276,41 @@ mod tests {
         .render(area, &mut buf, &mut ScrollState::default());
         let border: String = (0..10).map(|y| buf[(60, y)].symbol()).collect();
         assert!(border.contains('█'), "{border:?}");
+    }
+
+    #[test]
+    fn test_long_message_lines_wrap() {
+        let commit = Commit {
+            subject: "the subject that is long".into(),
+            body: "a body line that is long too".into(),
+            ..Default::default()
+        };
+        let tracking = FxHashMap::default();
+        // 12 columns of labels and 2 of padding leave the message 12
+        let area = Rect::new(0, 0, 26, 12);
+        // the border right of the details
+        let mut buf = Buffer::empty(Rect::new(0, 0, 27, 12));
+        CommitDetail::new(
+            &commit,
+            &[],
+            &vec![],
+            &Head::None,
+            &tracking,
+            true,
+            test_ctx(),
+        )
+        .render(area, &mut buf, &mut ScrollState::default());
+        let rows: Vec<String> = (0..12).map(|y| row_text(&buf, y)).collect();
+        let message: Vec<&str> = rows.iter().map(|r| r[13..].trim_end()).collect();
+        for words in [
+            "the subject",
+            "that is long",
+            "a body line",
+            "that is long",
+            "too",
+        ] {
+            assert!(message.contains(&words), "{words:?} in {rows:#?}");
+        }
     }
 
     // The changed files are made for the rows shown alone: scrolled, they are those at the
