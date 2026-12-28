@@ -285,6 +285,9 @@ pub struct Repository {
     // the local changes last loaded, for the page bar to count and the local changes page to open
     // with, see `take_loaded_local_changes`
     loaded_local_changes: Mutex<LoadedFiles>,
+    // why `git status` failed when loaded in a working tree, like a required filter failing, see
+    // `local_changes_error`
+    local_changes_error: Option<String>,
     // when the last ones it holds started loading, see `set_local_changes`
     local_changes_started: Mutex<Instant>,
     // the fingerprint of the refs when loaded, see `refs_snapshot`

@@ -85,9 +85,10 @@ impl Repository {
             AFTER_LISTED.with(|hook| hook.take().map(|hook| hook()));
             repository.remotes = joined(remotes);
             repository.textconv_drivers = joined(textconv_drivers);
-            // none in a bare repository, which has no work tree; nothing shown yet to keep when
-            // `git status` fails otherwise
-            let local_changes = joined(local_changes).unwrap_or_else(|_| {
+            // none in a bare repository, which has no work tree, where it fails saying nothing;
+            // nothing shown yet to keep when `git status` fails otherwise
+            let local_changes = joined(local_changes).unwrap_or_else(|err| {
+                repository.local_changes_error = toplevel.is_some().then_some(err);
                 FilesSnapshot::of(Default::default(), 0, local_changes_started)
             });
             repository.loaded_local_changes = Mutex::new(LoadedFiles {
@@ -184,6 +185,7 @@ impl Repository {
                 files: FilesSnapshot::of(Default::default(), 0, Instant::now()),
                 seen: Seen::First,
             }),
+            local_changes_error: None,
             local_changes_started: Mutex::new(Instant::now()),
             refs_snapshot: None,
             operation: None,
@@ -869,6 +871,36 @@ mod tests {
         assert_eq!(loaded.unwrap().unwrap().all_commits().len(), 1);
         let stopped = Repository::load_graph(dir.path(), &revisions, &Cancel::cancelled());
         assert!(stopped.is_err());
+    }
+
+    // `git status` failing in a working tree, like on a required filter failing, is told; in a
+    // bare repository, which has no working tree, it isn't.
+    #[test]
+    fn test_load_tells_git_status_failing() {
+        use crate::test_support::git::{git, GitRepository};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wt");
+        std::fs::create_dir(&path).unwrap();
+        let repo = GitRepository::new(&path);
+        repo.init();
+        std::fs::write(path.join("f.txt"), "one\n").unwrap();
+        repo.add(&["f.txt"]);
+        repo.commit("one", "2024-01-01");
+        let load = |path: &Path| Repository::load(path, SortCommit::Chronological, None, false);
+        assert_eq!(load(&path).unwrap().local_changes_error(), None);
+
+        std::fs::write(path.join(".git/info/attributes"), "f.txt filter=broken\n").unwrap();
+        git(&path, &["config", "filter.broken.clean", "exit 1"]);
+        git(&path, &["config", "filter.broken.required", "true"]);
+        std::fs::write(path.join("f.txt"), "changed\n").unwrap();
+        let repository = load(&path).unwrap();
+        let err = repository.local_changes_error().unwrap();
+        assert!(err.contains("clean filter 'broken' failed"), "{err}");
+
+        let bare = dir.path().join("bare.git");
+        git(dir.path(), &["clone", "-q", "--bare", "wt", "bare.git"]);
+        assert_eq!(load(&bare).unwrap().local_changes_error(), None);
     }
 
     // `git branch refs/heads/foo` makes `refs/heads/refs/heads/foo`, which used to be read as the

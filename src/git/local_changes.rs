@@ -22,6 +22,12 @@ impl Repository {
         load_local_changes(&self.path).unwrap()
     }
 
+    // Why `git status` failed in the working tree when the repository was loaded, the local
+    // changes shown as none.
+    pub fn local_changes_error(&self) -> Option<&str> {
+        self.local_changes_error.as_deref()
+    }
+
     // The number of local changes, as they were last loaded, counted then, see `FilesSnapshot`.
     pub fn loaded_local_change_count(&self) -> usize {
         lock(&self.loaded_local_changes).files.count

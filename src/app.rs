@@ -673,6 +673,9 @@ impl<'a> App<'a> {
         if let Some(warning) = &warning {
             app.notify(Notice::warning, warning.clone());
         }
+        if let Some(err) = repository.local_changes_error() {
+            app.notify(Notice::error, err.to_string());
+        }
 
         match refresh_view_context {
             Some(context) => app.init_with_context(context),

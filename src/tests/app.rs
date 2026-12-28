@@ -1597,6 +1597,20 @@ fn test_commands_run_beside_a_fetch() {
     assert_eq!(git(&path, &["diff", "--cached", "--name-only"]), "f.txt\n");
 }
 
+// `git status` failing on launch, like on a required filter failing, is told rather than showing
+// no local changes.
+#[test]
+fn test_launch_tells_git_status_failing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path());
+    std::fs::write(path.join(".git/info/attributes"), "f.txt filter=broken\n").unwrap();
+    git(&path, &["config", "filter.broken.clean", "exit 1"]);
+    git(&path, &["config", "filter.broken.required", "true"]);
+    std::fs::write(path.join("f.txt"), "changed\n").unwrap();
+    let mut harness = Harness::new(&path, launch());
+    harness.run(vec![check(|app| assert_notice(app, "git status failed"))]);
+}
+
 // A ref changed outside while the local changes are staged doesn't reload meanwhile, which would
 // drop the staging and its error: it reloads once staged.
 #[test]
