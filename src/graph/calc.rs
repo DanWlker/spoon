@@ -59,7 +59,7 @@ impl<'a, 'f> Links<'a, 'f> {
             .all_commits()
             .iter()
             .map(|c| &c.commit_hash)
-            .filter(|h| repository.children_hash(h).is_empty() || head.as_ref() == Some(*h))
+            .filter(|&h| repository.children_hash(h).is_empty() || head.as_ref() == Some(h))
             .collect();
         let mut shown = FxHashSet::default();
         while let Some(hash) = stack.pop() {
@@ -207,7 +207,7 @@ impl GraphLayout {
         let rows: Vec<usize> = (0..all.len())
             .filter(|&index| links.is_shown(&all[index].commit_hash))
             .collect();
-        let commits: Vec<&Commit> = rows.iter().map(|&index| &all[index]).collect();
+        let commits: Vec<&Commit> = rows.iter().map(|&index| &*all[index]).collect();
 
         let (primary_spine, warning) = primary_branch_spine(&commits, &links, primary_branch);
         // the first column is the primary branch's when it is shown
@@ -263,7 +263,7 @@ impl<'a> Graph<'a> {
         let all = repository.all_commits();
         let mismatch = "laid out from another repository";
         assert_eq!(all.len(), layout.commit_count, "{mismatch}");
-        let commits: Vec<&Commit> = layout.rows.iter().map(|&index| &all[index]).collect();
+        let commits: Vec<&Commit> = layout.rows.iter().map(|&index| &*all[index]).collect();
         for row in [0, commits.len().saturating_sub(1)]
             .into_iter()
             .filter(|&row| row < commits.len())

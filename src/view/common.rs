@@ -8,13 +8,14 @@ use ratatui::{style::Style, text::Span};
 
 use crate::path_tree::{FileTreeRow, ROOT_PATH};
 use crate::{
+    background::Job,
     browse::{LinkAction, LinkTarget},
     context::AppContext,
-    event::AppEvent,
+    event::{AppEvent, Sender},
     external::editor_command,
     git::{
-        git_bytes, work_path, AfterTask, CommitHash, FileRevision, GitCommand, GitTask,
-        PatchDirection, Repository,
+        git_bytes, work_path, AfterTask, CommitHash, FileHistoryResult, FileRevision, GitCommand,
+        GitTask, PatchDirection, Repository,
     },
     graph_commands::{moves_head, single_commit_command, Compare},
     keybind::UserEvent,
@@ -27,7 +28,7 @@ use crate::{
         commit_tabs::DetailTab,
         diff_pane::DiffPane,
         file_tree::Entry,
-        style::ListCursor,
+        style::{loading_note, ListCursor},
         tree_query::{highlighted_text, name_matches, TreeQuery},
     },
 };
@@ -172,6 +173,72 @@ pub fn commit_event(event: UserEvent, commit: &CommitHash) -> Option<AppEvent> {
         UserEvent::Checkout => Some(AppEvent::Checkout(commit.clone())),
         UserEvent::Confirm => Some(AppEvent::ShowCommit(commit.clone())),
         _ => None,
+    }
+}
+
+// The commits changing a file, the newest first: only the one the blame or the timeline opened on
+// until the whole history is walked on another thread, which takes seconds in a big repository.
+#[derive(Debug)]
+pub struct FileHistory {
+    revisions: Vec<FileRevision>,
+    walking: Option<Job<FileHistoryResult>>,
+}
+
+impl std::ops::Deref for FileHistory {
+    type Target = [FileRevision];
+
+    fn deref(&self) -> &[FileRevision] {
+        &self.revisions
+    }
+}
+
+impl FileHistory {
+    // `walking` is the work of `Repository::file_history_work` for the file of `revision`.
+    pub fn of(revision: FileRevision, walking: Job<FileHistoryResult>) -> Self {
+        FileHistory {
+            revisions: vec![revision],
+            walking: Some(walking),
+        }
+    }
+
+    pub fn is_walking(&self) -> bool {
+        self.walking.is_some()
+    }
+
+    // Before drawing: the history once walked, giving where the commit opened on is in it.
+    pub fn poll(&mut self, tx: &Sender) -> Option<usize> {
+        let walked = self.walking.as_ref()?.try_take()?;
+        self.walking = None;
+        self.show(walked, tx)
+    }
+
+    // `poll`, waiting for it, before a key acts on the other commits.
+    pub fn wait(&mut self, tx: &Sender) -> Option<usize> {
+        let walked = self.walking.take()?.wait();
+        self.show(walked, tx)
+    }
+
+    // Failing, the commit opened on stays alone.
+    fn show(&mut self, walked: FileHistoryResult, tx: &Sender) -> Option<usize> {
+        match walked {
+            Ok((revisions, index)) => {
+                self.revisions = revisions;
+                Some(index)
+            }
+            Err(err) => {
+                tx.send(AppEvent::NotifyError(err));
+                None
+            }
+        }
+    }
+
+    // In the title of the panel: the number of the commit at `index` out of all, counted from the
+    // oldest, or that they still load.
+    pub fn position(&self, index: usize) -> Option<String> {
+        match &self.walking {
+            Some(walking) => loading_note(Some(walking.started())),
+            None => Some(format!("{}/{}", self.len() - index, self.len())),
+        }
     }
 }
 

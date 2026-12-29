@@ -12,7 +12,7 @@ use crate::{
     background::Loads,
     context::AppContext,
     event::{AppEvent, Sender},
-    git::{DiffWork, FileRevision, Repository},
+    git::{DiffWork, Repository},
     keybind::UserEvent,
     keys::{register_moving_keys, KeyList, Keys},
     layout::{fit_size, Direction, Edge, Panel, RowMap, Target},
@@ -21,7 +21,7 @@ use crate::{
     view::{
         apply_selection, commit_event, copy_paths, copy_selection, edit_files, file_link,
         query_or_search_status, register_apply_key, register_commit_keys, register_file_text_keys,
-        revision_matches, revision_spans, CopyForm,
+        revision_matches, revision_spans, CopyForm, FileHistory,
     },
     widget::diff_pane::register_diff_keys,
     widget::tree_query::{type_query, typing_keys},
@@ -40,8 +40,7 @@ use crate::{
 // them, see `UserEvent::Timeline`.
 #[derive(Debug)]
 pub struct TimelineView {
-    // the newest first
-    history: Vec<FileRevision>,
+    history: FileHistory,
     cursor: ListCursor,
     // the focus is on the commits while it is outside the diff
     pane: DiffPane,
@@ -55,9 +54,40 @@ pub struct TimelineView {
 }
 
 // The diff of the selected commit: the keys on it wait for it, moving through it too, and those
-// going into it; typed into the search of the commits, or acting on them, they don't.
+// going into it; typed into the search of the commits, or acting on them, they don't. The commits
+// to move through and search, and the file's newest name, which is opened in the editor, are those
+// of its history, see `FileHistory`.
 impl Loads for TimelineView {
     fn acts_on_loading(&self, event: UserEvent) -> bool {
+        self.acts_on_history(event) || self.acts_on_diff(event)
+    }
+
+    fn load_for(&mut self, event: UserEvent) {
+        if self.acts_on_history(event) {
+            let index = self.history.wait(&self.tx);
+            self.show_history(index);
+        }
+        if self.acts_on_diff(event) {
+            self.pane.wait_loading();
+        }
+    }
+}
+
+impl TimelineView {
+    fn acts_on_history(&self, event: UserEvent) -> bool {
+        use UserEvent::*;
+        // those going into the diff, or acting on the commit selected
+        let on_shown = matches!(
+            event,
+            NavigateRight | FocusPanel(_) | FocusRight | FocusLeft
+        ) || commit_event(event, &self.history[self.cursor.selected()].commit)
+            .is_some();
+        self.history.is_walking()
+            && (matches!(event, OlderCommit | NewerCommit | Edit)
+                || !(self.pane.is_focused() || on_shown))
+    }
+
+    fn acts_on_diff(&self, event: UserEvent) -> bool {
         use UserEvent::*;
         let into = matches!(event, Confirm | NavigateRight | FocusPanel(2) | FocusRight);
         !self.query.is_editing()
@@ -65,14 +95,17 @@ impl Loads for TimelineView {
             && (self.diff_stale || self.pane.loading_since().is_some())
     }
 
-    fn load_for(&mut self, event: UserEvent) {
-        if self.acts_on_loading(event) {
-            self.pane.wait_loading();
-        }
+    // The history walked, still on the commit it opened on, at `index` in it: its diff loads again
+    // when the file moved there, which only the commit before it tells, see `diff_work`.
+    fn show_history(&mut self, index: Option<usize>) {
+        let Some(index) = index else {
+            return;
+        };
+        self.cursor.select(index, self.history.len());
+        let older = self.history.get(index + 1);
+        self.diff_stale |= older.is_some_and(|older| older.path != self.history[index].path);
     }
-}
 
-impl TimelineView {
     // The commits changing the file, on the last one changing it up to `commit`.
     #[cfg(test)]
     pub fn new(
@@ -82,26 +115,23 @@ impl TimelineView {
         ctx: Rc<AppContext>,
         tx: Sender,
     ) -> Result<Self, String> {
-        let (history, selected) = repository.file_history(commit, path)?;
-        let mut view = Self::of(history, selected, ctx, tx);
+        let cancel = crate::background::Cancel::default();
+        let revision = repository.last_revision_work(commit, path)(&cancel)?;
+        let walking =
+            crate::background::Job::read(tx.clone(), repository.file_history_work(commit, path));
+        let mut view = Self::of(FileHistory::of(revision, walking), ctx, tx);
+        view.load_for(UserEvent::OlderCommit);
         view.show_selected(repository);
         view.pane.wait_loading();
         Ok(view)
     }
 
-    // The view of the file's `history` on the revision at `selected`, loaded on another thread,
-    // see `Repository::file_history_work`; its diff loads with `show_selected`.
-    pub fn of(
-        history: Vec<FileRevision>,
-        selected: usize,
-        ctx: Rc<AppContext>,
-        tx: Sender,
-    ) -> Self {
-        let mut cursor = ListCursor::default();
-        cursor.select(selected, history.len());
+    // The view of the file's `history` on the commit it opens on; its diff loads with
+    // `show_selected`.
+    pub fn of(history: FileHistory, ctx: Rc<AppContext>, tx: Sender) -> Self {
         TimelineView {
             history,
-            cursor,
+            cursor: ListCursor::default(),
             pane: DiffPane::default(),
             diff_stale: false,
             query: TreeQuery::default(),
@@ -137,8 +167,10 @@ impl TimelineView {
     }
 
     // Before drawing: the diff of the commit selected since starts loading, the diff loaded in
-    // the background shows once it is.
+    // the background shows once it is; so does the file's history.
     pub fn poll_loading(&mut self, repository: &Repository) {
+        let index = self.history.poll(&self.tx);
+        self.show_history(index);
         if std::mem::take(&mut self.diff_stale) {
             self.show_selected(repository);
         }
@@ -147,7 +179,7 @@ impl TimelineView {
 
     #[cfg(test)]
     pub fn is_loading(&self) -> bool {
-        self.diff_stale || self.pane.loading_since().is_some()
+        self.history.is_walking() || self.diff_stale || self.pane.loading_since().is_some()
     }
 
     // Selects another commit; in the diff, it stays there, on the first hunk.
@@ -503,8 +535,8 @@ impl TimelineView {
         let count = self.history.len();
         // the search in the title of the panel it applies to, like its highlights
         let indicator = |shown: bool| self.query.indicator(None).filter(|_| shown);
-        let position = format!("{}/{count}", count - self.cursor.selected());
-        let notes = [position].into_iter().chain(indicator(focused));
+        let position = self.history.position(self.cursor.selected());
+        let notes = position.into_iter().chain(indicator(focused));
         let block =
             panel_block(focused, theme).title(panel_title("[1] Commits", notes, focused, theme));
         let inner = block.inner(list_area);
@@ -660,6 +692,98 @@ mod tests {
             view.handle_event(UserEvent::Unknown, key, &repository);
         }
         assert_eq!(view.history[view.cursor.selected()].subject, "c2");
+    }
+
+    // The timeline opens on its commit before the file's history is walked: moving through the
+    // commits, searching them and opening the file under its newest name wait for it, acting on
+    // the commit shown doesn't. Once walked, the diff of a rename shows the name before.
+    #[test]
+    fn test_timeline_opens_before_its_history_is_walked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let repo = GitRepository::new(path);
+        repo.init();
+        fs::write(path.join("a"), "one\ntwo\n").unwrap();
+        repo.add(&["a"]);
+        repo.commit("c1", "2024-01-01");
+        git(path, &["mv", "a", "b"]);
+        repo.commit("c2", "2024-01-02");
+        let c2 = CommitHash::from(repo.rev_parse_head().as_str());
+        fs::write(path.join("b"), "one\nTWO\n").unwrap();
+        repo.add(&["b"]);
+        repo.commit("c3", "2024-01-03");
+        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let ec = EventController::without_terminal();
+        let cancel = crate::background::Cancel::default();
+        let revision = repository.last_revision_work(&c2, "b")(&cancel).unwrap();
+        let (walk, walked) = std::sync::mpsc::channel::<()>();
+        let work = repository.file_history_work(&c2, "b");
+        let walking = crate::background::Job::read(ec.sender(), move |cancel| {
+            walked.recv().unwrap();
+            work(cancel)
+        });
+        let history = FileHistory::of(revision, walking);
+        let mut view = TimelineView::of(history, test_ctx(), ec.sender());
+        view.show_selected(&repository);
+        view.pane.wait_loading();
+        view.poll_loading(&repository);
+        assert_eq!(view.path(), "b");
+        assert!(view.pane.diff().unwrap().raw.contains("+two"));
+
+        use UserEvent::*;
+        for event in [NavigateDown, OlderCommit, GoToBottom, Search, Edit] {
+            assert!(view.waits_for(event), "{event:?}");
+        }
+        for event in [ShortCopy, Checkout, Confirm, NavigateRight, Cancel] {
+            assert!(!view.waits_for(event), "{event:?}");
+        }
+        view.pane.enter();
+        assert!(!view.waits_for(NavigateDown));
+        assert!(view.waits_for(OlderCommit));
+        while view.pane.back() {}
+
+        walk.send(()).unwrap();
+        let key = KeyEvent::new(KeyCode::Null, KeyModifiers::NONE);
+        view.handle_event(OlderCommit, key, &repository);
+        // the commits after the one opened on are there too
+        let subjects: Vec<&str> = view.history.iter().map(|r| r.subject.as_str()).collect();
+        assert_eq!(subjects, ["c3", "c2", "c1"]);
+        assert_eq!(view.cursor.selected(), 2);
+        view.handle_event(NewerCommit, key, &repository);
+        view.poll_loading(&repository);
+        view.pane.wait_loading();
+        assert!(view.pane.diff().unwrap().raw.contains("rename from a"));
+    }
+
+    // Nothing pressed, the diff of a rename shows the name before once the history is walked.
+    #[test]
+    fn test_rename_shown_once_the_history_is_walked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let repo = GitRepository::new(path);
+        repo.init();
+        fs::write(path.join("a"), "one\ntwo\n").unwrap();
+        repo.add(&["a"]);
+        repo.commit("c1", "2024-01-01");
+        git(path, &["mv", "a", "b"]);
+        repo.commit("c2", "2024-01-02");
+        let head = CommitHash::from(repo.rev_parse_head().as_str());
+        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let ec = EventController::without_terminal();
+        let cancel = crate::background::Cancel::default();
+        let revision = repository.last_revision_work(&head, "b")(&cancel).unwrap();
+        let work = repository.file_history_work(&head, "b");
+        let history = FileHistory::of(revision, crate::background::Job::read(ec.sender(), work));
+        let mut view = TimelineView::of(history, test_ctx(), ec.sender());
+        // from the commit alone, a file added
+        view.show_selected(&repository);
+        view.pane.wait_loading();
+        assert!(!view.pane.diff().unwrap().raw.contains("rename from a"));
+        let index = view.history.wait(&view.tx);
+        view.show_history(index);
+        view.poll_loading(&repository);
+        view.pane.wait_loading();
+        assert!(view.pane.diff().unwrap().raw.contains("rename from a"));
     }
 
     // Selecting another commit, its diff loading, the diff before stays shown, the title saying so.

@@ -30,8 +30,8 @@ use crate::{
     external::{copy_to_clipboard, exec_interactive},
     git::{
         read_head_commit, refs_snapshot, run_task, AfterTask, CommitHash, FileBlameResult,
-        FileHistoryResult, FilesSnapshot, GitCommand, GitTask, Head, LoadOptions, Loaded, NamedRef,
-        RemoteBranch, RemoteInfo, Repository, Rev, RunningTask,
+        FileHistoryResult, FileRevision, FilesSnapshot, GitCommand, GitTask, Head, LoadOptions,
+        Loaded, NamedRef, RemoteBranch, RemoteInfo, Repository, Rev, RunningTask,
     },
     graph::{merges_hiding, Fold, GraphImageManager, GraphImages, GraphLayout},
     graph_commands::{
@@ -46,8 +46,8 @@ use crate::{
     search::{SearchKind, SearchOutcome},
     view::{
         query_or_search_status, register_graph_commands, BlameView, DetailFocus, DetailQueries,
-        HelpView, LocalChangesSnapshot, RefreshViewContext, Reselect, TimelineView, TreeViews,
-        View, ViewKind,
+        FileHistory, HelpView, LocalChangesSnapshot, RefreshViewContext, Reselect, TimelineView,
+        TreeViews, View, ViewKind,
     },
     widget::{
         action_menu::{left_out_of_menu, ActionMenu, MenuEntry, MenuOutcome},
@@ -132,14 +132,16 @@ mod status_bar;
 
 // Loads the repository of `options` with the history of `revisions` (None: all of it), and lays
 // its graph out with the `folded` merges: when the app starts, and reloads, on another thread,
-// stopping once `cancel` says so.
+// stopping once `cancel` says so. `before` is the repository a reload replaces, whose commits it
+// shares, see `Repository::load_scoped`.
 pub fn load_laid_out(
     options: &LoadOptions,
     revisions: Option<&[String]>,
     folded: &FxHashSet<CommitHash>,
+    before: Option<&Repository>,
     cancel: &Cancel,
 ) -> Result<(Loaded, GraphLayout), String> {
-    let loaded = options.load(revisions, cancel)?;
+    let loaded = options.load(revisions, before, cancel)?;
     if cancel.is_cancelled() {
         return Err("reload stopped".into());
     }
@@ -295,7 +297,8 @@ pub struct ReloadFailed {
     refs_snapshot: Option<String>,
 }
 
-// A window over everything whose file history loads on another thread, see `App::open_window`.
+// A window over everything opening once its file's last commit is loaded on another thread, see
+// `App::open_window`; the rest of the file's history is walked meanwhile, see `FileHistory`.
 #[derive(Debug)]
 struct Opening {
     window: OpeningWindow,
@@ -309,9 +312,13 @@ struct Opening {
 enum OpeningWindow {
     Blame {
         job: Job<FileBlameResult>,
+        history: Job<FileHistoryResult>,
         line: Option<usize>,
     },
-    Timeline(Job<FileHistoryResult>),
+    Timeline {
+        job: Job<Result<FileRevision, String>>,
+        history: Job<FileHistoryResult>,
+    },
 }
 
 impl Opening {
@@ -319,7 +326,7 @@ impl Opening {
     fn activity(&self) -> Option<String> {
         let (name, started) = match &self.window {
             OpeningWindow::Blame { job, .. } => ("blame", job.started()),
-            OpeningWindow::Timeline(job) => ("timeline", job.started()),
+            OpeningWindow::Timeline { job, .. } => ("timeline", job.started()),
         };
         shows_loading(started).then(|| format!("Loading the {name} of {}", self.path))
     }
@@ -879,17 +886,22 @@ impl App<'_> {
             AppEvent::CloseOverlay => {
                 self.shell.overlay = None;
             }
-            // walking the file's history takes long in a big repository: the window opens once it
-            // is loaded on another thread, see `open_window`
+            // blaming takes long in a big repository, and walking the file's history longer: the
+            // window opens once the blame, or the commit to show, is loaded on another thread, see
+            // `open_window`
             AppEvent::OpenBlame { commit, path, line } => {
                 let work = self.repository.file_blame_work(&commit, &path);
                 let job = Job::read(self.ec.sender(), work);
-                self.start_opening(OpeningWindow::Blame { job, line }, path);
+                let work = self.repository.file_history_work(&commit, &path);
+                let history = Job::read(self.ec.sender(), work);
+                self.start_opening(OpeningWindow::Blame { job, history, line }, path);
             }
             AppEvent::OpenTimeline { commit, path } => {
-                let work = self.repository.file_history_work(&commit, &path);
+                let work = self.repository.last_revision_work(&commit, &path);
                 let job = Job::read(self.ec.sender(), work);
-                self.start_opening(OpeningWindow::Timeline(job), path);
+                let work = self.repository.file_history_work(&commit, &path);
+                let history = Job::read(self.ec.sender(), work);
+                self.start_opening(OpeningWindow::Timeline { job, history }, path);
             }
             AppEvent::Checkout(commit) => {
                 let command = graph_command(self.repository, UserEvent::Checkout, commit, vec![]);
@@ -1056,32 +1068,33 @@ impl App<'_> {
         });
     }
 
-    // Opens the blame or timeline once its file history is loaded, see `AppEvent::OpenBlame`.
+    // Opens the blame or timeline once what it opens on is loaded, see `AppEvent::OpenBlame`.
     fn open_window(&mut self) {
         let (ctx, tx) = (self.ctx.clone(), self.ec.sender());
         let Some(opening) = self.shell.opening.take() else {
             return;
         };
         let window = match opening.window {
-            OpeningWindow::Blame { job, line } => match job.try_take() {
+            OpeningWindow::Blame { job, history, line } => match job.try_take() {
                 None => {
-                    let window = OpeningWindow::Blame { job, line };
+                    let window = OpeningWindow::Blame { job, history, line };
                     self.shell.opening = Some(Opening { window, ..opening });
                     return;
                 }
-                Some(loaded) => loaded.map(|(history, index, blame)| {
-                    let view = BlameView::of(history, index, blame, line, ctx, tx);
+                Some(loaded) => loaded.map(|(revision, blame)| {
+                    let history = FileHistory::of(revision, history);
+                    let view = BlameView::of(history, blame, line, ctx, tx);
                     FileWindow::Blame(Box::new(view))
                 }),
             },
-            OpeningWindow::Timeline(job) => match job.try_take() {
+            OpeningWindow::Timeline { job, history } => match job.try_take() {
                 None => {
-                    let window = OpeningWindow::Timeline(job);
+                    let window = OpeningWindow::Timeline { job, history };
                     self.shell.opening = Some(Opening { window, ..opening });
                     return;
                 }
-                Some(loaded) => loaded.map(|(history, selected)| {
-                    let mut view = TimelineView::of(history, selected, ctx, tx);
+                Some(loaded) => loaded.map(|revision| {
+                    let mut view = TimelineView::of(FileHistory::of(revision, history), ctx, tx);
                     view.show_selected(self.repository);
                     FileWindow::Timeline(Box::new(view))
                 }),
@@ -3553,19 +3566,19 @@ impl App<'_> {
         let options = self.load_options.clone();
         let revisions = self.shell.graph_revisions();
         let folded = self.shell.folded_merges.clone();
-        let (path, git_files) = (
-            self.repository.path().to_path_buf(),
-            self.repository.git_files().clone(),
-        );
+        let before = Arc::clone(self.repository);
         let tx = self.ec.sender();
         std::thread::spawn(move || {
             let spinning = spin(tx.clone());
-            let result = load_laid_out(&options, revisions.as_deref(), &folded, &cancel)
+            let revisions = revisions.as_deref();
+            let result = load_laid_out(&options, revisions, &folded, Some(&before), &cancel)
                 .map(|(loaded, layout)| Box::new(Reloaded { loaded, layout }))
                 .map_err(|error| ReloadFailed {
                     error,
-                    refs_snapshot: refs_snapshot(&path, &git_files).ok(),
+                    refs_snapshot: refs_snapshot(before.path(), before.git_files()).ok(),
                 });
+            // maybe the last of it, freed here, off the thread drawing
+            drop(before);
             drop(spinning);
             // the app may have quit meanwhile
             tx.try_send(AppEvent::Reloaded { generation, result });

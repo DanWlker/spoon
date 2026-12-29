@@ -2,10 +2,10 @@
 // alongside them.
 
 use std::{
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::Stdio,
-    sync::Mutex,
+    process::{Command, Stdio},
+    sync::{Arc, Mutex},
     time::Instant,
 };
 
@@ -39,11 +39,12 @@ impl Repository {
         mailmap: bool,
     ) -> Result<Self> {
         let cancel = Cancel::default();
-        Self::load_scoped(path, sort, max_count, mailmap, None, &cancel)
+        Self::load_scoped(path, sort, max_count, mailmap, None, None, &cancel)
     }
 
     // `revisions` loads only their history, like ["HEAD"] for the current branch; else that of
-    // every branch, tag and stash. The commits stop loading once `cancel` says so, see
+    // every branch, tag and stash. `before` is the one it replaces on a reload, whose commits are
+    // shared rather than read again. The commits stop loading once `cancel` says so, see
     // `load_all_commits`.
     pub fn load_scoped(
         path: &Path,
@@ -51,6 +52,7 @@ impl Repository {
         max_count: Option<usize>,
         mailmap: bool,
         revisions: Option<&[String]>,
+        before: Option<&Repository>,
         cancel: &Cancel,
     ) -> Result<Self> {
         let (toplevel, files) = locate_repository(path)?;
@@ -72,15 +74,10 @@ impl Repository {
             let tracking = scope.spawn(|| load_branch_tracking(path));
             let submodules = scope.spawn(|| load_submodules(path));
             let empty_tree = scope.spawn(|| empty_tree(path).ok());
-            let mut repository = Self::load_commits(
-                path,
-                files.clone(),
-                sort,
-                max_count,
-                mailmap,
-                revisions,
-                cancel,
-            )?;
+            let (commits, ref_map, head) =
+                load_commits(path, sort, max_count, mailmap, revisions, before, cancel)?;
+            let mut repository =
+                Self::new(path.to_path_buf(), files.clone(), commits, ref_map, head);
             #[cfg(test)]
             AFTER_LISTED.with(|hook| hook.take().map(|hook| hook()));
             repository.remotes = joined(remotes);
@@ -121,6 +118,7 @@ impl Repository {
             Listed::Revisions(revisions),
             None,
             false,
+            None,
             cancel,
         )?;
         if commits.is_empty() {
@@ -135,39 +133,11 @@ impl Repository {
         )))
     }
 
-    // The commits and refs, see `load_scoped`.
-    fn load_commits(
-        path: &Path,
-        files: GitFiles,
-        sort: SortCommit,
-        max_count: Option<usize>,
-        mailmap: bool,
-        revisions: Option<&[String]>,
-        cancel: &Cancel,
-    ) -> Result<Self> {
-        let (mut ref_map, head) = load_refs(path);
-
-        let (stashes, stash_ref_map) = load_stashes(path, mailmap);
-        // a graph of some refs leaves the stashes out, they stay in the sidebar
-        let stashes = if revisions.is_some() { vec![] } else { stashes };
-        let listed = match revisions {
-            Some(revisions) => Listed::Revisions(revisions),
-            None => Listed::All {
-                head: &head,
-                stashes: &stashes,
-            },
-        };
-        let commits = load_all_commits(path, sort, listed, max_count, mailmap, cancel)?;
-        let commits = merge_stashes_to_commits(commits, stashes);
-        merge_ref_maps(&mut ref_map, stash_ref_map);
-        Ok(Self::new(path.to_path_buf(), files, commits, ref_map, head))
-    }
-
     // `commits` in the order `git log` gave them.
     pub fn new(
         path: PathBuf,
         files: GitFiles,
-        commits: Vec<Commit>,
+        commits: Vec<Arc<Commit>>,
         ref_map: RefMap,
         head: Head,
     ) -> Self {
@@ -227,10 +197,12 @@ pub enum Loaded {
 
 impl LoadOptions {
     // Loads the history of `revisions`, see `Repository::load_scoped`, else that of every ref when
-    // one of them is gone; an error is a message, to send from the thread loading it.
+    // one of them is gone; `before` is the repository it replaces on a reload. An error is a
+    // message, to send from the thread loading it.
     pub fn load(
         &self,
         revisions: Option<&[String]>,
+        before: Option<&Repository>,
         cancel: &Cancel,
     ) -> std::result::Result<Loaded, String> {
         let load = |revisions| {
@@ -240,6 +212,7 @@ impl LoadOptions {
                 self.max_count,
                 self.mailmap,
                 revisions,
+                before,
                 cancel,
             )
             .map_err(|e| e.to_string())
@@ -397,6 +370,34 @@ impl GitFiles {
     }
 }
 
+// The commits and refs, see `Repository::load_scoped`.
+fn load_commits(
+    path: &Path,
+    sort: SortCommit,
+    max_count: Option<usize>,
+    mailmap: bool,
+    revisions: Option<&[String]>,
+    before: Option<&Repository>,
+    cancel: &Cancel,
+) -> std::result::Result<(Vec<Arc<Commit>>, RefMap, Head), String> {
+    let (mut ref_map, head) = load_refs(path);
+
+    let (stashes, stash_ref_map) = load_stashes(path, mailmap);
+    // a graph of some refs leaves the stashes out, they stay in the sidebar
+    let stashes = if revisions.is_some() { vec![] } else { stashes };
+    let listed = match revisions {
+        Some(revisions) => Listed::Revisions(revisions),
+        None => Listed::All {
+            head: &head,
+            stashes: &stashes,
+        },
+    };
+    let commits = load_all_commits(path, sort, listed, max_count, mailmap, before, cancel)?;
+    let commits = merge_stashes_to_commits(commits, stashes);
+    merge_ref_maps(&mut ref_map, stash_ref_map);
+    Ok((commits, ref_map, head))
+}
+
 // Which commits `load_all_commits` lists: those of every ref, with the stashes' and a detached
 // HEAD's, or those of some revisions only.
 enum Listed<'a> {
@@ -407,24 +408,30 @@ enum Listed<'a> {
     Revisions(&'a [String]),
 }
 
+// The commits listed, in git's order: git walks the history once for their hashes, then reads what
+// is in them with several processes, most of the time being spent unpacking them, on one core each.
+// Those `before`, the repository loaded before, has are taken from it rather than read again: a
+// commit never changes, but for its parents, compared here, which a shallow clone fetching more of
+// its history changes, and its names, which .mailmap does.
+// shortcut: a message replaced with `git replace --edit` shows after a restart, not a reload
 fn load_all_commits(
     path: &Path,
     sort: SortCommit,
     listed: Listed,
     max_count: Option<usize>,
     mailmap: bool,
+    before: Option<&Repository>,
     cancel: &Cancel,
-) -> std::result::Result<Vec<Commit>, String> {
+) -> std::result::Result<Vec<Arc<Commit>>, String> {
+    let before = before.filter(|_| !mailmap);
     let mut cmd = git_command();
-    cmd.arg("log");
-
-    cmd.arg(match sort {
+    cmd.current_dir(path).arg("rev-list").arg(match sort {
         SortCommit::Chronological => "--date-order",
         SortCommit::Topological => "--topo-order",
-    })
-    .arg(format!("--pretty={}", load_commits_format(mailmap)))
-    .arg("-z"); // use NUL as a delimiter
-
+    });
+    if before.is_some() {
+        cmd.arg("--parents");
+    }
     if let Some(n) = max_count {
         cmd.arg("--max-count").arg(n.to_string());
     }
@@ -454,51 +461,126 @@ fn load_all_commits(
     // the revisions are not paths
     cmd.arg("--");
 
-    // a broken ref or a missing object fails it, with git's error
-    cmd.current_dir(path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut process = cmd
-        .spawn()
-        .map_err(|e| format!("failed to run git log: {e}"))?;
-
-    let stdout = process.stdout.take().expect("failed to open stdout");
-    // read meanwhile: git waits once the pipe is full, like with a trace of every ref
-    // (GIT_TRACE_REFS) of a big repository, while the commits wait to be read
-    let stderr = super::task::read_pipe(process.stderr.take());
-
-    let reader = BufReader::new(stdout);
-
-    let mut commits = Vec::new();
-    let mut fields = Vec::with_capacity(COMMIT_FIELDS);
-
-    // each field ends with a NUL, which git keeps out of them, see `load_commits_format`
-    for bytes in reader.split(b'\0') {
-        // stopped once the job loading them is dropped, see `Job::read`; it only reads
-        if cancel.is_cancelled() {
-            let _ = process.kill();
-            let _ = process.wait();
-            return Err("git log stopped".into());
+    // each commit of `before`, None for one to read, its hash in `missing`
+    let mut commits: Vec<Option<Arc<Commit>>> = Vec::new();
+    let mut missing: Vec<CommitHash> = Vec::new();
+    // "<hash>", then its parents when asked for
+    read_records(cmd, "rev-list", String::new(), b'\n', cancel, |line| {
+        let mut hashes = line.split(' ');
+        let hash = CommitHash::from(hashes.next().unwrap_or_default());
+        let known = before
+            .and_then(|before| before.shared_commit(&hash))
+            .filter(|c| c.parent_commit_hashes.iter().map(|p| p.as_str()).eq(hashes));
+        if known.is_none() {
+            missing.push(hash);
         }
-        let bytes = bytes.map_err(|e| format!("failed to read git log: {e}"))?;
-        fields.push(text_from_git(&bytes));
+        commits.push(known.cloned());
+    })?;
+
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let processes = (missing.len() / COMMITS_PER_PROCESS).clamp(1, cores.min(MAX_LOG_PROCESSES));
+    let read = std::thread::scope(|scope| {
+        let reading: Vec<_> = missing
+            .chunks(missing.len().div_ceil(processes).max(1))
+            .map(|hashes| scope.spawn(move || read_commits(path, hashes, mailmap, cancel)))
+            .collect();
+        reading
+            .into_iter()
+            .map(joined)
+            .collect::<std::result::Result<Vec<_>, String>>()
+    })?;
+    let mut read = read.into_iter().flatten();
+    Ok(commits
+        .into_iter()
+        .map(|known| known.or_else(|| read.next().map(Arc::new)))
+        .map(|commit| commit.expect("as many read as missing, see `read_commits`"))
+        .collect())
+}
+
+// The fewest commits worth another `git log`, which takes about as long to start as to read 100.
+const COMMITS_PER_PROCESS: usize = 2000;
+
+// More gain little, reading a repository of 500k commits.
+const MAX_LOG_PROCESSES: usize = 8;
+
+// The commits of `hashes`, in their order, from one `git log`.
+fn read_commits(
+    path: &Path,
+    hashes: &[CommitHash],
+    mailmap: bool,
+    cancel: &Cancel,
+) -> std::result::Result<Vec<Commit>, String> {
+    let mut cmd = git_command();
+    cmd.current_dir(path)
+        .args(["log", "--no-walk=unsorted", "--stdin", "-z"])
+        .arg(format!("--pretty={}", load_commits_format(mailmap)));
+    let mut input = String::new();
+    for hash in hashes {
+        input.push_str(hash.as_str());
+        input.push('\n');
+    }
+
+    let mut commits = Vec::with_capacity(hashes.len());
+    let mut fields = Vec::with_capacity(COMMIT_FIELDS);
+    // each field ends with a NUL, which git keeps out of them, see `load_commits_format`
+    read_records(cmd, "log", input, b'\0', cancel, |field| {
+        fields.push(field);
         if fields.len() == COMMIT_FIELDS {
             commits.push(parse_commit(&fields));
             fields.clear();
         }
+    })?;
+    if commits.len() != hashes.len() {
+        return Err("git log failed: some commits are missing".into());
+    }
+    Ok(commits)
+}
+
+// Runs `cmd`, the git command `name`, with `input`, handing each piece of its output ending with
+// `end` to `take` as it comes. Stopped once the job it runs for is dropped, see `Job::read`; it
+// only reads. A broken ref or a missing object fails it, with git's error.
+fn read_records(
+    mut cmd: Command,
+    name: &str,
+    input: String,
+    end: u8,
+    cancel: &Cancel,
+    mut take: impl FnMut(String),
+) -> std::result::Result<(), String> {
+    let mut process = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to run git {name}: {e}"))?;
+    let mut stdin = process.stdin.take().expect("failed to open stdin");
+    let stdout = process.stdout.take().expect("failed to open stdout");
+    // read meanwhile: git waits once the pipe is full, like with a trace of every ref
+    // (GIT_TRACE_REFS) of a big repository, while the commits wait to be read
+    let stderr = super::task::read_pipe(process.stderr.take());
+    // written meanwhile too, for the same reason; git ending early says why itself
+    std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+
+    for bytes in BufReader::new(stdout).split(end) {
+        if cancel.is_cancelled() {
+            let _ = process.kill();
+            let _ = process.wait();
+            return Err(format!("git {name} stopped"));
+        }
+        let bytes = bytes.map_err(|e| format!("failed to read git {name}: {e}"))?;
+        take(text_from_git(&bytes));
     }
 
     let status = process
         .wait()
-        .map_err(|e| format!("failed to run git log: {e}"))?;
+        .map_err(|e| format!("failed to run git {name}: {e}"))?;
     if !status.success() {
         let stderr = stderr.join().unwrap_or_default();
         let stderr = String::from_utf8_lossy(&stderr);
         let error = stderr.lines().rfind(|l| !l.is_empty()).unwrap_or_default();
-        return Err(format!("git log failed: {error}"));
+        return Err(format!("git {name} failed: {error}"));
     }
-    Ok(commits)
+    Ok(())
 }
 
 // The stashes, as commits for the graph and as refs, from one `git stash list`.
@@ -591,7 +673,7 @@ fn parse_parent_commit_hashes(s: &str) -> Vec<CommitHash> {
     s.split(' ').map(|s| s.into()).collect()
 }
 
-fn build_children_map(commits: &[Commit]) -> ChildrenMap {
+fn build_children_map(commits: &[Arc<Commit>]) -> ChildrenMap {
     let mut children_map = ChildrenMap::default();
     for commit in commits {
         let hash = &commit.commit_hash;
@@ -606,7 +688,7 @@ fn build_children_map(commits: &[Commit]) -> ChildrenMap {
     children_map
 }
 
-fn merge_stashes_to_commits(commits: Vec<Commit>, stashes: Vec<Commit>) -> Vec<Commit> {
+fn merge_stashes_to_commits(commits: Vec<Arc<Commit>>, stashes: Vec<Commit>) -> Vec<Arc<Commit>> {
     // Stash commit has multiple parent commits, but the first parent commit is the commit that the stash was created from.
     // If the first parent commit is not found, or there is none, the stash commit is ignored.
     let mut ret = Vec::new();
@@ -626,7 +708,7 @@ fn merge_stashes_to_commits(commits: Vec<Commit>, stashes: Vec<Commit>) -> Vec<C
     for commit in commits {
         if let Some(stashes) = stash_map.remove(&commit.commit_hash) {
             for stash in stashes {
-                ret.push(stash);
+                ret.push(Arc::new(stash));
             }
         }
         ret.push(commit);
@@ -1141,7 +1223,197 @@ mod tests {
         let err = Repository::load(path, SortCommit::Chronological, None, false).unwrap_err();
         assert!(
             err.to_string()
-                .starts_with("git log failed: fatal: bad object"),
+                .starts_with("git rev-list failed: fatal: bad object"),
+            "{err}"
+        );
+    }
+
+    // Commits with one to three parents among those before, some dated before their parents, from
+    // `git fast-import`: enough for several `git log`, see `COMMITS_PER_PROCESS`.
+    fn import_history(path: &Path, commits: usize) {
+        let mut random = 7u64;
+        let mut below = |n: usize| {
+            random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (random >> 33) as usize % n
+        };
+        let mut stream = String::new();
+        for i in 1..=commits {
+            let date = 1_700_000_000 + i * 60 - below(5) * 90;
+            let branch = below(4);
+            stream += &format!("commit refs/heads/b{branch}\nmark :{i}\n");
+            stream += &format!("author Ann <ann@old> {date} +0100\n");
+            stream += &format!("committer Bo <bo@old> {date} +0100\n");
+            let message = format!("commit {i}\n\nbody\n");
+            stream += &format!("data {}\n{message}\n", message.len());
+            if i > 1 {
+                let nearby = |n: usize| (i - 1).saturating_sub(n).max(1);
+                let mut parents = vec![nearby(below(6))];
+                for _ in 0..below(8).saturating_sub(5) {
+                    parents.push(nearby(below(40)));
+                }
+                parents.dedup();
+                stream += &format!("from :{}\n", parents[0]);
+                for parent in &parents[1..] {
+                    stream += &format!("merge :{parent}\n");
+                }
+            }
+        }
+        let mut import = git_command()
+            // the branches move to commits not after theirs
+            .args(["fast-import", "--quiet", "--force"])
+            .current_dir(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = import.stdin.take().unwrap();
+        stdin.write_all(stream.as_bytes()).unwrap();
+        drop(stdin);
+        assert!(import.wait().unwrap().success());
+    }
+
+    fn shown(commits: &[Arc<Commit>]) -> Vec<String> {
+        commits.iter().map(|c| format!("{c:?}")).collect()
+    }
+
+    // The commits read by several processes are those of one `git log`, in its order.
+    #[rstest]
+    #[case(SortCommit::Chronological, "--date-order", None)]
+    #[case(SortCommit::Topological, "--topo-order", None)]
+    #[case(SortCommit::Chronological, "--date-order", Some(4500))]
+    fn test_load_commits_in_the_order_of_git_log(
+        #[case] sort: SortCommit,
+        #[case] order: &str,
+        #[case] max_count: Option<usize>,
+    ) {
+        use crate::test_support::git::{git, GitRepository};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        GitRepository::new(path).init();
+        import_history(path, 9000);
+        // a detached HEAD, on a commit of no branch
+        git(path, &["checkout", "-q", "--detach", "b0"]);
+        git(path, &["commit", "-q", "--allow-empty", "-m", "detached"]);
+
+        let repository = Repository::load(path, sort, max_count, false).unwrap();
+        let count = max_count.unwrap_or(usize::MAX).to_string();
+        let mut args = vec!["log", "--branches", "HEAD", order, "--format=%H %P|%an|%s"];
+        if max_count.is_some() {
+            args.extend(["--max-count", &count]);
+        }
+        let expected = git(path, &args);
+        let expected: Vec<&str> = expected.lines().collect();
+        assert!(
+            expected.len() > 2 * COMMITS_PER_PROCESS,
+            "{}",
+            expected.len()
+        );
+        let loaded: Vec<String> = repository
+            .all_commits()
+            .iter()
+            .map(|c| {
+                let parents: Vec<&str> =
+                    c.parent_commit_hashes.iter().map(|p| p.as_str()).collect();
+                let (hash, parents) = (c.commit_hash.as_str(), parents.join(" "));
+                format!("{hash} {parents}|{}|{}", c.author_name, c.subject)
+            })
+            .collect();
+        assert!(loaded.iter().map(String::as_str).eq(expected));
+    }
+
+    // Loaded again, a repository is as loaded anew, whatever changed: commits added, amended away,
+    // and gone with their branch. The commits it had are shared, not read again.
+    #[test]
+    fn test_reload_is_like_a_load() {
+        use crate::test_support::git::{git, GitRepository};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        GitRepository::new(path).init();
+        import_history(path, 300);
+        git(path, &["checkout", "-q", "b0"]);
+        let sort = SortCommit::Chronological;
+        let mut before = Repository::load(path, sort, None, false).unwrap();
+        let changes: [&[&str]; 5] = [
+            &["commit", "-q", "--allow-empty", "-m", "new"],
+            &["commit", "-q", "--allow-empty", "--amend", "-m", "amended"],
+            &["branch", "-q", "-D", "b1"],
+            &["reset", "-q", "--hard", "HEAD~3"],
+            &[
+                "merge", "-q", "--no-ff", "-s", "ours", "-m", "merge", "b2", "b3",
+            ],
+        ];
+        for change in changes {
+            git(path, change);
+            let cancel = Cancel::default();
+            let reloaded =
+                Repository::load_scoped(path, sort, None, false, None, Some(&before), &cancel)
+                    .unwrap();
+            let anew = Repository::load(path, sort, None, false).unwrap();
+            assert_eq!(shown(reloaded.all_commits()), shown(anew.all_commits()));
+            for commit in reloaded.all_commits() {
+                if let Some(kept) = before.shared_commit(&commit.commit_hash) {
+                    assert!(Arc::ptr_eq(kept, commit));
+                }
+            }
+            before = reloaded;
+        }
+    }
+
+    // What a reload can't take from the repository loaded before: the parents of the last commits
+    // of a shallow clone, which has them once it fetched more, and the names .mailmap changes.
+    #[test]
+    fn test_reload_reads_the_commits_that_changed() {
+        use crate::test_support::git::{git, GitRepository};
+
+        let dir = tempfile::tempdir().unwrap();
+        let origin = dir.path().join("origin");
+        std::fs::create_dir(&origin).unwrap();
+        GitRepository::new(&origin).init();
+        import_history(&origin, 20);
+        let url = format!("file://{}", origin.display());
+        let clone = ["clone", "-q", "--depth", "1", "-b", "b0", &url, "clone"];
+        git(dir.path(), &clone);
+        let path = dir.path().join("clone");
+        let sort = SortCommit::Chronological;
+        let load = |mailmap, before: Option<&Repository>| {
+            let cancel = Cancel::default();
+            Repository::load_scoped(&path, sort, None, mailmap, None, before, &cancel).unwrap()
+        };
+
+        let shallow = load(false, None);
+        assert_eq!(shallow.all_commits().len(), 1);
+        git(&path, &["fetch", "-q", "--unshallow"]);
+        let reloaded = load(false, Some(&shallow));
+        assert!(reloaded.all_commits().len() > 1);
+        assert_eq!(
+            shown(reloaded.all_commits()),
+            shown(load(false, None).all_commits())
+        );
+
+        let mapped = load(true, None);
+        assert_eq!(mapped.all_commits()[0].author_name, "Ann");
+        std::fs::write(path.join(".mailmap"), "Anna <ann@old>\n").unwrap();
+        let reloaded = load(true, Some(&mapped));
+        assert_eq!(reloaded.all_commits()[0].author_name, "Anna");
+    }
+
+    // A commit missing from a broken repository fails the load, with git's error.
+    #[test]
+    fn test_load_fails_on_a_missing_commit() {
+        use crate::test_support::git::GitRepository;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let repo = GitRepository::new(path);
+        repo.init();
+        repo.commit("one", "2024-01-01");
+        let hash = repo.rev_parse_head();
+        let missing = CommitHash::from("1234567890123456789012345678901234567890");
+        let hashes = [CommitHash::from(hash.trim()), missing];
+        let err = read_commits(path, &hashes, false, &Cancel::default()).unwrap_err();
+        assert!(
+            err.starts_with("git log failed: fatal: bad object"),
             "{err}"
         );
     }
@@ -1180,9 +1452,16 @@ mod tests {
         assert_eq!(subjects(&all), ["main", "-other", "base"]);
         let head = ["HEAD".to_string()];
         let sort = SortCommit::Chronological;
-        let head_only =
-            Repository::load_scoped(path, sort, None, false, Some(&head), &Cancel::default())
-                .unwrap();
+        let head_only = Repository::load_scoped(
+            path,
+            sort,
+            None,
+            false,
+            Some(&head),
+            None,
+            &Cancel::default(),
+        )
+        .unwrap();
         assert_eq!(subjects(&head_only), ["main", "base"]);
     }
 

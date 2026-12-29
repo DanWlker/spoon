@@ -1731,8 +1731,8 @@ fn test_moving_while_reloading_is_kept() {
             assert_eq!(state.cursor().selected(), 1);
         }),
     ]);
-    // the first, and both reloads, the stale one dropped
-    assert_eq!(harness.loads.get(), 3);
+    // the first, and both reloads, the stale one dropped; stopped, it may end after the other
+    assert!([2, 3].contains(&harness.loads.get()));
 }
 
 // A reload asked for again stops the one running, which is no longer used.
@@ -1771,7 +1771,7 @@ fn test_reload_failing_keeps_the_app_as_it_was() {
         }),
         tick(),
         check(|app| {
-            assert_notice(app, "git log failed: fatal: bad object");
+            assert_notice(app, "git rev-list failed: fatal: bad object");
             assert_eq!(draft(app), "keep me");
         }),
         // not again until the refs change

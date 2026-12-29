@@ -14,7 +14,7 @@ use crate::{
     background::{Job, Loads},
     context::AppContext,
     event::{AppEvent, Sender},
-    git::{Blame, CommitHash, FileRevision, Repository},
+    git::{Blame, CommitHash, Repository},
     keybind::UserEvent,
     keys::{register_moving_keys, KeyList, Keys},
     layout::{fit_size, Direction, Edge, Panel, RowMap, Target},
@@ -22,7 +22,8 @@ use crate::{
     search::{SearchKind, SearchOptions, SearchOutcome},
     view::{
         commit_event, copy_paths, copy_selection, edit_files, file_link, query_or_search_status,
-        register_commit_keys, register_file_text_keys, revision_spans, CopyForm, SHORT_HASH_WIDTH,
+        register_commit_keys, register_file_text_keys, revision_spans, CopyForm, FileHistory,
+        SHORT_HASH_WIDTH,
     },
     widget::tree_query::{type_query, typing_keys},
     widget::{
@@ -61,8 +62,7 @@ struct BlameLabel {
 // text, see `UserEvent::Blame`.
 #[derive(Debug)]
 pub struct BlameView {
-    // the commits changing the file, the newest first
-    history: Vec<FileRevision>,
+    history: FileHistory,
     // the commit shown, of `history`
     index: usize,
     // the commit of each line
@@ -90,16 +90,18 @@ struct Stepped {
 }
 
 // The blame of the commit stepped to: stepping again replaces it, the other keys act on its
-// lines, moving through them too.
+// lines, moving through them too. The commits to step through, and the file's newest name, which is
+// opened in the editor, are those of its history, see `FileHistory`.
 impl Loads for BlameView {
     fn acts_on_loading(&self, event: UserEvent) -> bool {
-        let steps = matches!(event, UserEvent::OlderCommit | UserEvent::NewerCommit)
-            || (self.focus == BlameFocus::Revision
-                && matches!(event, UserEvent::NavigateLeft | UserEvent::NavigateRight));
-        (self.query.is_editing() || !steps) && self.loading.is_some()
+        self.acts_on_history(event) || (!self.steps(event) && self.loading.is_some())
     }
 
     fn load_for(&mut self, event: UserEvent) {
+        if self.acts_on_history(event) {
+            let index = self.history.wait(&self.tx);
+            self.index = index.unwrap_or(self.index);
+        }
         if self.acts_on_loading(event) {
             self.wait_loading();
         }
@@ -117,16 +119,18 @@ impl BlameView {
         ctx: Rc<AppContext>,
         tx: Sender,
     ) -> Result<Self, String> {
-        let (history, index, blame) =
+        let (revision, blame) =
             repository.file_blame_work(commit, path)(&crate::background::Cancel::default())?;
-        Ok(Self::of(history, index, blame, line, ctx, tx))
+        let walking = Job::read(tx.clone(), repository.file_history_work(commit, path));
+        let mut view = Self::of(FileHistory::of(revision, walking), blame, line, ctx, tx);
+        view.load_for(UserEvent::OlderCommit);
+        Ok(view)
     }
 
-    // The view of the file's `history` with the `blame` of the revision at `index`, loaded on
-    // another thread, see `Repository::file_blame_work`.
+    // The view of the `blame` of the commit `history` opens on, loaded on another thread, see
+    // `Repository::file_blame_work`.
     pub fn of(
-        history: Vec<FileRevision>,
-        index: usize,
+        history: FileHistory,
         blame: Blame,
         line: Option<usize>,
         ctx: Rc<AppContext>,
@@ -134,7 +138,7 @@ impl BlameView {
     ) -> Self {
         let mut view = BlameView {
             history,
-            index,
+            index: 0,
             commits: Vec::new(),
             labels: FxHashMap::default(),
             author_width: 0,
@@ -153,6 +157,20 @@ impl BlameView {
             view.focus = BlameFocus::Text;
         }
         view
+    }
+
+    // Whether `event` steps to another commit changing the file.
+    fn steps(&self, event: UserEvent) -> bool {
+        use UserEvent::*;
+        !self.query.is_editing()
+            && (matches!(event, OlderCommit | NewerCommit)
+                || (self.focus == BlameFocus::Revision
+                    && matches!(event, NavigateLeft | NavigateRight)))
+    }
+
+    fn acts_on_history(&self, event: UserEvent) -> bool {
+        let edits = event == UserEvent::Edit && !self.query.is_editing();
+        self.history.is_walking() && (self.steps(event) || edits)
     }
 
     fn show(&mut self, blame: Blame) {
@@ -325,8 +343,11 @@ impl BlameView {
     }
 
     // Before drawing: the blame of the commit stepped to starts loading on another thread, and
-    // shows once loaded.
+    // shows once loaded; so does the file's history.
     pub fn poll_loading(&mut self, repository: &Repository) {
+        if let Some(index) = self.history.poll(&self.tx) {
+            self.index = index;
+        }
         if let Some(Stepped {
             job: job @ None, ..
         }) = &mut self.loading
@@ -374,7 +395,7 @@ impl BlameView {
 
     #[cfg(test)]
     pub fn is_loading(&self) -> bool {
-        self.loading.is_some()
+        self.history.is_walking() || self.loading.is_some()
     }
 
     // Searches what has the focus: the commits of the lines, by hash, author or date, from one run
@@ -608,10 +629,9 @@ impl BlameView {
         // the commit shown, with its date and subject, stepped through with left and right
         let focused = self.focus == BlameFocus::Revision;
         let (count, revision) = (self.history.len(), &self.history[self.index]);
-        let position = format!("{}/{count}", count - self.index);
         let block = panel_block(focused, theme).title(panel_title(
             "[1] Commit",
-            [position],
+            self.history.position(self.index),
             focused,
             theme,
         ));
@@ -781,6 +801,82 @@ mod tests {
         view.handle_event(UserEvent::Cancel, key, &repository);
         assert!(view.is_loading());
         assert!(matches!(ec.try_recv(), Some(AppEvent::CloseOverlay)));
+    }
+
+    // The blame shows before the file's history is walked: stepping through its commits and
+    // opening the file under its newest name wait for it, the other keys don't. The walk failing,
+    // the commit shown stays alone.
+    #[test]
+    fn test_blame_opens_before_its_history_is_walked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let repo = GitRepository::new(path);
+        repo.init();
+        for (name, date) in [
+            ("a", "2024-01-01"),
+            ("b", "2024-01-02"),
+            ("c", "2024-01-03"),
+        ] {
+            match name {
+                "a" => fs::write(path.join("a"), "one\n").unwrap(),
+                "b" => drop(git(path, &["mv", "a", "b"])),
+                _ => drop(git(path, &["mv", "b", "c"])),
+            }
+            repo.add(&[name]);
+            repo.commit(name, date);
+        }
+        let start = CommitHash::from(git(path, &["rev-parse", "HEAD~1"]).trim());
+        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let ec = EventController::without_terminal();
+        let open = |fails: bool| {
+            let cancel = crate::background::Cancel::default();
+            let (revision, blame) = repository.file_blame_work(&start, "b")(&cancel).unwrap();
+            let (walk, walked) = std::sync::mpsc::channel::<()>();
+            let work = repository.file_history_work(&start, "b");
+            let walking = Job::read(ec.sender(), move |cancel| {
+                walked.recv().unwrap();
+                match fails {
+                    true => Err("no walk".to_string()),
+                    false => work(cancel),
+                }
+            });
+            let history = FileHistory::of(revision, walking);
+            let view = BlameView::of(history, blame, None, test_ctx(), ec.sender());
+            (view, walk)
+        };
+        let key = KeyEvent::new(KeyCode::Null, KeyModifiers::NONE);
+
+        let (mut view, walk) = open(false);
+        view.poll_loading(&repository);
+        assert_eq!(view.path(), "b");
+        assert_eq!(view.commits.len(), 1);
+        for event in [
+            UserEvent::OlderCommit,
+            UserEvent::NewerCommit,
+            UserEvent::Edit,
+        ] {
+            assert!(view.waits_for(event), "{event:?}");
+        }
+        for event in [
+            UserEvent::NavigateDown,
+            UserEvent::Search,
+            UserEvent::Checkout,
+        ] {
+            assert!(!view.waits_for(event), "{event:?}");
+        }
+        walk.send(()).unwrap();
+        view.handle_event(UserEvent::NewerCommit, key, &repository);
+        assert_eq!(view.path(), "c");
+        assert_eq!(view.history.position(view.index).as_deref(), Some("3/3"));
+
+        let (mut view, walk) = open(true);
+        walk.send(()).unwrap();
+        while ec.try_recv().is_some() {}
+        view.handle_event(UserEvent::OlderCommit, key, &repository);
+        assert_eq!(view.path(), "b");
+        let told = std::iter::from_fn(|| ec.try_recv())
+            .any(|event| matches!(event, AppEvent::NotifyError(err) if err == "no walk"));
+        assert!(told);
     }
 
     #[test]

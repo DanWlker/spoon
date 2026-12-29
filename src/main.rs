@@ -310,8 +310,13 @@ impl Loader {
     {
         let options = self.options.clone();
         move || {
-            let (loaded, layout) =
-                app::load_laid_out(&options, None, &Default::default(), &Default::default())?;
+            let (loaded, layout) = app::load_laid_out(
+                &options,
+                None,
+                &Default::default(),
+                None,
+                &Default::default(),
+            )?;
             let (git::Loaded::Repository(repository) | git::Loaded::RefsGone(repository)) = loaded;
             Ok((repository, layout))
         }

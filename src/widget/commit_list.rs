@@ -1359,7 +1359,7 @@ mod tests {
         let repository = Repository::new(
             PathBuf::new(),
             crate::git::GitFiles::default(),
-            commits,
+            commits.into_iter().map(Arc::new).collect(),
             FxHashMap::default(),
             Head::None,
         );
@@ -1577,7 +1577,7 @@ mod tests {
         let repository = Arc::new(Repository::new(
             PathBuf::new(),
             crate::git::GitFiles::default(),
-            commits,
+            commits.into_iter().map(Arc::new).collect(),
             FxHashMap::default(),
             Head::None,
         ));

@@ -21,9 +21,12 @@ A key acting on what still loads in the background (a diff, the files, a blame, 
 | Details, the diff or preview | it | every key | |
 | Timeline, the commits | the diff | <kbd>Enter</kbd>, <kbd>l</kbd>, <kbd>2</kbd> and <kbd>Ctrl-l</kbd>, going into it | every other key |
 | Timeline, the diff | it | every key | |
+| Timeline, just opened | the other commits changing the file | <kbd>[</kbd>, <kbd>]</kbd>, <kbd>e</kbd>, and from the commits, moving through them and searching | acting on the commit shown, going into its diff and moving through it |
 | Blame | the blame of the commit stepped to | every key but stepping again | |
+| Blame, just opened | the other commits changing the file | <kbd>[</kbd>, <kbd>]</kbd> and stepping on the commit shown; <kbd>e</kbd>, opening the file under its newest name | every other key |
 | The commit list, searching | the matches, found on another thread once typing pauses for 150ms | every key acting on the list, like <kbd>n/N</kbd>, which starts it at once | typing the search |
-| The blame or timeline opening | its history | every key of the page under it | <kbd>Esc</kbd>, which stops it; the app's own keys |
+| The blame opening | the blame | every key of the page under it | <kbd>Esc</kbd>, which stops it; the app's own keys |
+| The timeline opening | its first commit | every key of the page under it | <kbd>Esc</kbd>, which stops it; the app's own keys |
 | A popup looking for conflicts | the check | <kbd>Enter</kbd>, which runs once none were found, else shows them first | every other key |
 
 

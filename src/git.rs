@@ -3,7 +3,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::Instant,
 };
 
@@ -301,7 +301,8 @@ pub struct Repository {
     // the submodules' own repositories, loaded for the pages that show their commits
     submodule_repositories: SubmoduleRepositories,
     // in the order `git log` gave them, which the graph lays out; by hash in `commit_indices`
-    commits: Vec<Commit>,
+    // shared with the one replacing it on a reload, see `load_all_commits`
+    commits: Vec<Arc<Commit>>,
     commit_indices: FxHashMap<CommitHash, usize>,
 
     children_map: ChildrenMap,
@@ -327,13 +328,17 @@ impl Repository {
     }
 
     pub fn commit(&self, commit_hash: &CommitHash) -> Option<&Commit> {
+        self.shared_commit(commit_hash).map(Arc::as_ref)
+    }
+
+    fn shared_commit(&self, commit_hash: &CommitHash) -> Option<&Arc<Commit>> {
         self.commit_indices
             .get(commit_hash)
             .map(|&index| &self.commits[index])
     }
 
     // In the order `git log` gave them.
-    pub fn all_commits(&self) -> &[Commit] {
+    pub fn all_commits(&self) -> &[Arc<Commit>] {
         &self.commits
     }
 
