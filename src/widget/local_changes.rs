@@ -739,7 +739,7 @@ impl<'a> LocalChangesState<'a> {
         if self.is_diff_focused() {
             // the other changed lines stay in the working tree, like when unstaging from the index
             let patch = self.pane.selected_patch(PatchDirection::Reverse);
-            let apply = GitCommand::Apply.args(["--reverse", "-"]);
+            let apply = GitCommand::Apply.args(["--whitespace=nowarn", "--reverse", "-"]);
             return Ok(patch.map(|patch| task(vec![apply], Some(patch))));
         }
 

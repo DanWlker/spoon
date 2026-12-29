@@ -3,7 +3,16 @@
 Compared spoon (da081a0) with `~/projects/rebased`, JetBrains' git client cut out of IntelliJ
 (`git4idea`, `vcs-log`, `vcs-impl`, `diff-impl`), in December 2026.
 
-**Status:** 1-4 are done, and the docs part of 5; 6-28 are open.
+**Status:** 1-4 are done, the docs part of 5, and 6-10, 12, 15 and 16. Decided: 14, 17, 18 and `--signoff`
+won't be done; 20-22 are in TODO.md; 19, 23-27 and the rest of 28 (kept message, prune checkbox, stacked
+branches, worktree marks) are next; 11, 13 and the tags of 28 are still discussed.
+
+- 6 is (a), and a double press shows the popup when the names differ.
+- 9 is the warning only, not the branch checked out in another worktree.
+- 10 is a warning, the page stays as it is.
+- 15 checks the branch, for every command changing the one checked out: rebase, merge, squash, drop, edit,
+  cherry-pick, revert, reset, pull and commit. The warning about pushed commits still looks at the upstream only.
+- 16 without the change of mode applied with a hunk.
 
 - 2 was done more simply than planned: git still lists the whole history in order, and only the
   commits not loaded yet are read. No joining, so the order is always git's, and it works after an

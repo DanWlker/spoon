@@ -459,7 +459,7 @@ pub fn apply_selection(pane: &DiffPane) -> Option<AppEvent> {
     let patch = pane.selected_patch(PatchDirection::Forward)?;
     let what = pane.selected_name();
     let task = GitTask {
-        commands: vec![GitCommand::Apply.args(["-"])],
+        commands: vec![GitCommand::Apply.args(["--whitespace=nowarn", "-"])],
         input: Some(patch),
         running: format!("Applying the {what} to the working tree"),
         done: format!("Applied the {what} to the working tree"),

@@ -7,7 +7,7 @@ use crate::{
     git::{CommitHash, Head, NamedRef, Ref, RemoteBranch, Repository, Stash},
     keybind::{Scope, UserEvent},
     widget::{
-        git_dialog::GitDialog,
+        git_dialog::{GitDialog, Unmerged},
         ref_list::{RefPicks, RefSection, RefSelection},
     },
 };
@@ -180,7 +180,6 @@ fn delete_refs(
                     "{current} is checked out, check out another branch to delete it"
                 ));
             }
-            let unmerged = repository.unmerged_branches(&names);
             // the upstreams still on their remotes
             let info = repository.remote_info();
             let mut upstreams: Vec<RemoteBranch> = names
@@ -195,6 +194,10 @@ fn delete_refs(
                 .collect();
             upstreams.sort();
             upstreams.dedup();
+            let unmerged = Unmerged {
+                locally: repository.unmerged_branches(&names, &[]),
+                with_upstreams: repository.unmerged_branches(&names, &upstreams),
+            };
             // the tips of the branches, looked up once for all of them
             let tips: FxHashMap<&str, &CommitHash> = repository
                 .all_refs()
@@ -653,7 +656,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(format!("{dialog:?}").contains(r#"unmerged: ["ahead"]"#));
+        assert!(format!("{dialog:?}").contains(r#"locally: ["ahead"]"#));
         run(path, UserEvent::DeleteRef, ahead, &[]);
         assert_eq!(branches(), "main \n");
 
@@ -661,6 +664,20 @@ mod tests {
         git(path, &["branch", "-q", "up"]);
         git(path, &["push", "-q", "-u", "origin", "up"]);
         let up = RefSelection::Ref(NamedRef::Branch("up".into()));
+        // its commits, on no other branch, are lost with its upstream only
+        git(path, &["checkout", "-q", "up"]);
+        git(path, &["commit", "-q", "--allow-empty", "-m", "up"]);
+        git(path, &["push", "-q"]);
+        // which origin/HEAD naming it doesn't keep
+        git(path, &["remote", "set-head", "origin", "up"]);
+        git(path, &["checkout", "-q", "main"]);
+        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let dialog = ref_command(&repository, UserEvent::DeleteRef, &up, &RefPicks::default());
+        let dialog = format!("{:?}", dialog.unwrap().unwrap());
+        assert!(
+            dialog.contains(r#"locally: [], with_upstreams: ["up"]"#),
+            "{dialog}"
+        );
         run(path, UserEvent::DeleteRef, up, &[Err(UserEvent::Select)]);
         assert_eq!(branches(), "main \n");
         assert_eq!(

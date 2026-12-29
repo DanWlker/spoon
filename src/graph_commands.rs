@@ -335,7 +335,7 @@ fn create_branch(repository: &Repository, from: NamedRef) -> GitDialog {
         .map(|r| r.name().to_string())
         .collect();
     branches.sort();
-    GitDialog::create_branch_from(from, branches)
+    GitDialog::create_branch_from(from, branches, repository.remotes())
 }
 
 // The commit as a line in a popup: its short hash and subject.
@@ -1350,7 +1350,7 @@ mod tests {
         let tag = ref_graph_command(&repository, UserEvent::CreateTag, &named, hashes[1].clone());
         assert_eq!(
             run(path, tag.unwrap(), "t2").commands,
-            [GitCommand::Tag.args(["t2", "refs/heads/topic"])]
+            [GitCommand::Tag.args(["--no-sign", "t2", "refs/heads/topic"])]
         );
 
         // a branch at a commit of the graph, checked out

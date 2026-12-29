@@ -20,7 +20,7 @@ use crate::{
     event::{AppEvent, Sender},
     git::{
         fits_a_command_line, parse_git_bool, stash_args, todo_action, AfterTask, BranchStatus,
-        CommitHash, Conflict, ConflictWork, FileChange, GitArgs, GitCommand, GitTask,
+        CommitHash, Conflict, ConflictWork, FileChange, GitArgs, GitCommand, GitTask, Head,
         LocalChangeFile, NamedRef, Operation, RemoteBranch, RemoteInfo, Stash, MAX_CONFLICT_STEPS,
     },
     keybind::UserEvent,
@@ -168,6 +168,15 @@ pub struct DialogCommit {
     pub line: String,
 }
 
+// The branches to delete whose commits are lost with them, see `Repository::unmerged_branches`.
+#[derive(Debug, Default)]
+pub struct Unmerged {
+    // deleting them here only
+    pub locally: Vec<String>,
+    // deleting their upstreams too
+    pub with_upstreams: Vec<String>,
+}
+
 #[derive(Debug)]
 enum DialogKind {
     Fetch {
@@ -241,6 +250,8 @@ enum DialogKind {
     // where it may start, chosen with `from`
     CreateBranch {
         starts: Vec<StartPoint>,
+        // the name on its remote of the first one, when it is a remote branch
+        on_remote: Option<String>,
         name: Text,
         from: Pick,
         checkout: Check,
@@ -250,7 +261,7 @@ enum DialogKind {
     DeleteBranches {
         // each with its commit as loaded, which it must still be, see `GitTask::verify`
         branches: Vec<(String, CommitHash)>,
-        unmerged: Vec<String>,
+        unmerged: Unmerged,
         upstreams: Vec<RemoteBranch>,
         also_upstreams: Option<Check>,
     },
@@ -500,7 +511,8 @@ impl MergeType {
             MergeType::FastForward => &["--ff", "--no-edit"],
             MergeType::MergeCommit => &["--no-ff", "--no-edit"],
             MergeType::FastForwardOnly => &["--ff-only"],
-            MergeType::Squash => &["--squash"],
+            // --ff as merge.ff=false can't squash
+            MergeType::Squash => &["--ff", "--squash"],
             MergeType::NoCommit => &["--no-ff", "--no-commit"],
         }
     }
@@ -628,7 +640,7 @@ impl Form {
 
     // `value` chosen among `options`, else the first.
     fn pick(&mut self, label: &str, options: Vec<String>, value: &str) -> Pick {
-        let index = options.iter().position(|o| o == value).unwrap_or(0);
+        let index = options.iter().position(|o| o == value).or(Some(0));
         Pick(self.push(label, Field::Choice { options, index }))
     }
 
@@ -642,7 +654,7 @@ impl Form {
 
     fn choose<C: Choice>(&mut self, label: &str, value: C) -> Choose<C> {
         let options = C::ALL.iter().map(|c| c.label().to_string()).collect();
-        let index = C::ALL.iter().position(|c| *c == value).unwrap_or(0);
+        let index = C::ALL.iter().position(|c| *c == value);
         let field = Field::Choice { options, index };
         Choose(self.push(label, field), std::marker::PhantomData)
     }
@@ -650,10 +662,10 @@ impl Form {
 
 #[derive(Debug)]
 enum Field {
-    // one of the options, changed with left/right
+    // one of the options, changed with left/right; None until one is chosen, which it must be
     Choice {
         options: Vec<String>,
-        index: usize,
+        index: Option<usize>,
     },
     // any text, or one of the options with left/right
     Text {
@@ -762,6 +774,8 @@ pub struct GitDialog {
     // the command as the fields make it, kept from one frame to the next: it can stash 100k paths;
     // made again once a field changes, see `change`
     task: RefCell<Option<Box<Command>>>,
+    // what was checked out as it opened, see `GitTask::head`
+    head: Option<Head>,
 }
 
 // Confirming waits for the conflicts to be checked, see `can_run`: the app keeps it meanwhile, and
@@ -795,10 +809,17 @@ impl GitDialog {
             conflicts: Conflicts::None,
             pushed: None,
             task: RefCell::default(),
+            head: None,
         };
         // a text field first is typed in right away
         dialog.editing = dialog.can_edit();
         dialog
+    }
+
+    // About `head`, checked out as it opens, see `GitTask::head`.
+    pub fn on_head(mut self, head: &Head) -> Self {
+        self.head = Some(head.clone());
+        self
     }
 
     // Warns that rewriting the commits, already on `remote_branch`, means force pushing them.
@@ -1051,6 +1072,23 @@ impl GitDialog {
         true
     }
 
+    // Whether its key pressed twice quickly runs it unseen: not a push to a branch of another name,
+    // like the main a branch was made from, which has to be confirmed with Enter.
+    pub fn runs_unseen(&self) -> bool {
+        match &self.kind {
+            DialogKind::Push { fields, .. } => {
+                self.pick_value(fields.local_branch) == self.text(fields.remote_branch)
+            }
+            _ => true,
+        }
+    }
+
+    // Leaves confirming it to Enter alone.
+    pub fn without_trigger(mut self) -> Self {
+        self.trigger = None;
+        self
+    }
+
     // The event its key confirms it with besides Enter, like the key that opened it.
     pub fn trigger(&self) -> Option<UserEvent> {
         self.trigger
@@ -1197,7 +1235,7 @@ impl GitDialog {
         self.task.take();
         let choose = |dialog: &mut Self, pick: Pick, value: &str| {
             if let Field::Choice { options, index } = &mut dialog.fields[pick.0].1 {
-                *index = options.iter().position(|o| o == value).unwrap_or(*index);
+                *index = options.iter().position(|o| o == value).or(*index);
             }
         };
         match (&self.kind, from) {
@@ -1228,6 +1266,9 @@ impl GitDialog {
     fn pull_command(&self, info: &RemoteInfo, fields: &PullFields) -> Result<GitTask, String> {
         let remote = self.pick_value(fields.remote);
         let branch = self.pick_value(fields.branch);
+        if branch.is_empty() {
+            return Err("Choose the branch to pull".into());
+        }
         // in full: a tag of the same name on the remote would be pulled instead
         let branch_ref = format!("refs/heads/{branch}");
         let args = [
@@ -1425,8 +1466,32 @@ impl GitDialog {
                     .args(["--ff-only".into(), format!("refs/remotes/{remote_branch}")]),
             );
         }
+        // `--force` overwrites the untracked files too
+        let forced_onto = match (local_changes, target) {
+            (LocalChanges::Discard, CheckoutTarget::Branch(name)) => {
+                vec![format!("refs/heads/{name}")]
+            }
+            (LocalChanges::Discard, CheckoutTarget::Track { remote_branch, .. }) => {
+                vec![format!("refs/remotes/{remote_branch}")]
+            }
+            (
+                LocalChanges::Discard,
+                CheckoutTarget::FastForward {
+                    local,
+                    remote_branch,
+                },
+            ) => vec![
+                format!("refs/heads/{local}"),
+                format!("refs/remotes/{remote_branch}"),
+            ],
+            (LocalChanges::Discard, CheckoutTarget::Detach { revision, .. }) => {
+                vec![revision.clone()]
+            }
+            (LocalChanges::Keep | LocalChanges::Stash, _) => vec![],
+        };
         Ok(GitTask {
             commands,
+            forced_onto,
             stash: local_changes == LocalChanges::Stash,
             running: format!("Checking out {}", target.label()),
             done: format!("Checked out {}", target.label()),
@@ -1637,11 +1702,16 @@ impl GitDialog {
     pub fn create_branch_at(commit: CommitHash) -> Self {
         let from = StartPoint::Commit(commit);
         let field = Field::Fixed(from.label());
-        Self::create_branch(vec![from], field)
+        Self::create_branch(vec![from], field, None)
     }
 
     // A branch from a ref of the sidebar, or one of the local `branches` chosen instead.
-    pub fn create_branch_from(from: NamedRef, branches: Vec<String>) -> Self {
+    // `remotes` are the names of the remotes.
+    pub fn create_branch_from(from: NamedRef, branches: Vec<String>, remotes: &[String]) -> Self {
+        let on_remote = match &from {
+            NamedRef::RemoteBranch(name) => RemoteBranch::parse(remotes, name).map(|r| r.branch),
+            _ => None,
+        };
         let others: Vec<NamedRef> = branches
             .into_iter()
             .map(NamedRef::Branch)
@@ -1652,17 +1722,23 @@ impl GitDialog {
             .map(StartPoint::Ref)
             .collect();
         let options = starts.iter().map(StartPoint::label).collect();
-        Self::create_branch(starts, Field::Choice { options, index: 0 })
+        let field = Field::Choice {
+            options,
+            index: Some(0),
+        };
+        Self::create_branch(starts, field, on_remote)
     }
 
-    // `from` is the field choosing among `starts`.
-    fn create_branch(starts: Vec<StartPoint>, from: Field) -> Self {
+    // `from` is the field choosing among `starts`, `on_remote` the name on its remote of the first
+    // one, a remote branch.
+    fn create_branch(starts: Vec<StartPoint>, from: Field, on_remote: Option<String>) -> Self {
         let mut form = Form::default();
         let name = form.text("Name", "", vec![], Need::Required);
         let from = Pick(form.push("From", from));
         let checkout = form.check("Check it out", true);
         let kind = DialogKind::CreateBranch {
             starts,
+            on_remote,
             name,
             from,
             checkout,
@@ -1673,6 +1749,7 @@ impl GitDialog {
     fn create_branch_command(
         &self,
         starts: &[StartPoint],
+        on_remote: &Option<String>,
         name: Text,
         from: Pick,
         checkout: Check,
@@ -1681,15 +1758,21 @@ impl GitDialog {
         let name = self.typed_name(name, "branch")?;
         let start = &starts[self.pick_index(from)];
         let from = start.revision();
-        // tracking `from` when it is a remote branch, either way
-        let (command, args): (_, &[&str]) = if self.checked(checkout) {
-            (GitCommand::Checkout, &["-b", &name, &from])
+        let (command, mut args) = if self.checked(checkout) {
+            (GitCommand::Checkout, vec!["-b", name.as_str(), &from])
         } else {
-            (GitCommand::Branch, &[&name, &from])
+            (GitCommand::Branch, vec![name.as_str(), &from])
         };
+        // git tracks a remote branch it starts from: one of another name, like main, would be
+        // pushed to
+        if matches!(start, StartPoint::Ref(NamedRef::RemoteBranch(_)))
+            && on_remote.as_ref() != Some(&name)
+        {
+            args.insert(0, "--no-track");
+        }
         Ok(GitTask::new(
             command,
-            args,
+            &args,
             format!("Creating {name}"),
             format!("Created {name} from {}", start.label()),
         ))
@@ -1702,7 +1785,7 @@ impl GitDialog {
     // of it, so one moved meanwhile isn't deleted.
     pub fn delete_branches(
         branches: Vec<(String, CommitHash)>,
-        unmerged: Vec<String>,
+        unmerged: Unmerged,
         upstreams: Vec<RemoteBranch>,
     ) -> Self {
         let names: Vec<String> = branches.iter().map(|(name, _)| name.clone()).collect();
@@ -1791,7 +1874,7 @@ impl GitDialog {
         let index = upstream
             .as_ref()
             .and_then(|u| upstreams.iter().position(|o| o == u))
-            .map_or(0, |i| i + 1);
+            .map_or(Some(0), |i| Some(i + 1));
         let mut form = Form::default();
         let new_name = form.text("Name", name, vec![], Need::Required);
         let new_upstream = Pick(form.push("Upstream", Field::Choice { options, index }));
@@ -1935,10 +2018,11 @@ impl GitDialog {
         let name = self.typed_name(name, "tag")?;
         let message = self.text(message);
         let (label, at) = (at.label(), at.revision());
-        let mut args = vec![];
-        if !message.is_empty() {
-            args.extend(["-a", "-m", &message]);
-        }
+        // without a message there is nothing to sign, which tag.gpgSign would ask for
+        let mut args = match message.as_str() {
+            "" => vec!["--no-sign"],
+            message => vec!["-a", "-m", message],
+        };
         args.extend([name.as_str(), &at]);
         Ok(GitTask::new(
             GitCommand::Tag,
@@ -2257,14 +2341,17 @@ impl GitDialog {
     // The option chosen, 0 for a value that can't change.
     fn pick_index(&self, pick: Pick) -> usize {
         match &self.fields[pick.0].1 {
-            Field::Choice { index, .. } => *index,
+            Field::Choice { index, .. } => index.unwrap_or(0),
             _ => 0,
         }
     }
 
     fn pick_value(&self, pick: Pick) -> String {
         match &self.fields[pick.0].1 {
-            Field::Choice { options, index } => options.get(*index).cloned().unwrap_or_default(),
+            Field::Choice { options, index } => index
+                .and_then(|index| options.get(index))
+                .cloned()
+                .unwrap_or_default(),
             Field::Fixed(value) => value.clone(),
             _ => unreachable!("a pick handle is made for a choice"),
         }
@@ -2275,7 +2362,7 @@ impl GitDialog {
     }
 
     // The branch to pull from the chosen remote: the one chosen before when the remote has it too,
-    // else the upstream of the current branch, else the current branch, else the first one.
+    // else the upstream of the current branch, else none: any other is only a guess to merge.
     fn update_pull_branch(&mut self, previous: Option<String>) {
         let DialogKind::Pull { info, fields, .. } = &self.kind else {
             return;
@@ -2286,19 +2373,16 @@ impl GitDialog {
             .get(&remote)
             .cloned()
             .unwrap_or_default();
-        let current = info.current_branch.clone();
-        let upstream = current
+        let upstream = info
+            .current_branch
             .as_ref()
             .and_then(|branch| info.upstreams.get(branch))
             .filter(|upstream| upstream.remote == remote)
             .map(|upstream| upstream.branch.clone());
-        let value = previous
-            .filter(|branch| options.contains(branch))
-            .or(upstream)
-            .or_else(|| current.filter(|branch| options.contains(branch)))
-            .or_else(|| options.first().cloned())
-            .unwrap_or_default();
-        let index = options.iter().position(|o| *o == value).unwrap_or(0);
+        let index_of = |branch: String| options.iter().position(|o| *o == branch);
+        let index = previous
+            .and_then(index_of)
+            .or_else(|| upstream.and_then(index_of));
         let branch = fields.branch;
         self.fields[branch.0].1 = Field::Choice { options, index };
     }
@@ -2330,7 +2414,7 @@ impl GitDialog {
             .cloned()
             .unwrap_or_default();
         if let Field::Choice { options, index } = &mut self.fields[fields.remote.0].1 {
-            *index = options.iter().position(|o| *o == remote).unwrap_or(0);
+            *index = options.iter().position(|o| *o == remote).or(Some(0));
         }
         self.update_push_remote_branch();
     }
@@ -2448,11 +2532,11 @@ impl GitDialog {
             }
             // nothing until its conflicts are checked, see `can_run`
             Some(UserEvent::Confirm) if self.is_checking_conflicts() => DialogOutcome::None,
-            // a required field still empty is typed into first
+            // a required field still empty is typed into, or chosen, first
             Some(UserEvent::Confirm) => match self.missing_field() {
                 Some(index) => {
                     self.selected = index;
-                    self.editing = true;
+                    self.editing = self.can_edit();
                     DialogOutcome::None
                 }
                 None => self.run(),
@@ -2520,7 +2604,7 @@ impl GitDialog {
         DialogOutcome::None
     }
 
-    // The next required text field still empty, after the selected one: a name, a URL, the branch
+    // The next required field still empty, after the selected one: a name, a URL, the branch
     // to pull or to push to.
     fn missing_field(&self) -> Option<usize> {
         let len = self.fields.len();
@@ -2532,6 +2616,7 @@ impl GitDialog {
                     need: Need::Required,
                     ..
                 } => input.value().trim().is_empty(),
+                Field::Choice { index, .. } => index.is_none(),
                 _ => false,
             })
     }
@@ -2624,7 +2709,7 @@ impl GitDialog {
         match self.fields.get(self.selected) {
             Some((_, Field::Check(_) | Field::Files(_))) => true,
             // a single option is fixed, like where a branch starts from a commit
-            Some((_, Field::Choice { options, .. })) => options.len() > 1,
+            Some((_, Field::Choice { options, index })) => options.len() > 1 || index.is_none(),
             Some((_, Field::Text { options, .. })) => !options.is_empty(),
             Some((_, Field::Fixed(_))) | None => false,
         }
@@ -2652,7 +2737,7 @@ impl GitDialog {
                 Err(err) => return DialogOutcome::Error(err),
             },
             _ => match self.command() {
-                Some(Ok(task)) => AppEvent::StartTask(task),
+                Some(Ok(task)) => AppEvent::StartTask(task.on_head(self.head.clone())),
                 Some(Err(err)) => return DialogOutcome::Error(err),
                 None => return DialogOutcome::None,
             },
@@ -2692,7 +2777,7 @@ impl GitDialog {
         };
         match field {
             Field::Choice { options, index } => {
-                *index = toward.around(Some(*index), options.len());
+                *index = Some(toward.around(*index, options.len()));
             }
             Field::Text { input, options, .. } => {
                 if options.is_empty() {
@@ -2777,10 +2862,11 @@ impl GitDialog {
             } => self.drop_command(commits, base.as_deref(), *auto_stash, *behind_head),
             K::CreateBranch {
                 starts,
+                on_remote,
                 name,
                 from,
                 checkout,
-            } => self.create_branch_command(starts, *name, *from, *checkout),
+            } => self.create_branch_command(starts, on_remote, *name, *from, *checkout),
             K::DeleteBranches {
                 branches,
                 upstreams,
@@ -2882,6 +2968,11 @@ impl GitDialog {
                 upstreams,
                 also_upstreams,
             } => {
+                let with_upstreams = also_upstreams.is_some_and(|c| self.checked(c));
+                let unmerged = match with_upstreams {
+                    true => &unmerged.with_upstreams,
+                    false => &unmerged.locally,
+                };
                 let unmerged = match (branches.len(), unmerged.as_slice()) {
                     (_, []) => None,
                     (1, _) => Some("Its commits on no other branch are lost.".into()),
@@ -2894,7 +2985,7 @@ impl GitDialog {
                     )),
                 };
                 // the upstream may be another branch, like main
-                let remote = also_upstreams.is_some_and(|c| self.checked(c)).then(|| {
+                let remote = with_upstreams.then(|| {
                     let names: Vec<String> = upstreams.iter().map(ToString::to_string).collect();
                     format!("Deletes {} for everyone.", names.join(", "))
                 });
@@ -3245,14 +3336,17 @@ impl Widget for GitDialogWidget<'_> {
             let line = match field {
                 Field::Choice { options, index } => {
                     // the options go around
-                    let cycles = selected && options.len() > 1;
+                    let cycles = selected && (options.len() > 1 || index.is_none());
                     let [left, right] = choice_arrows(cycles, cycles, theme);
-                    let more = if options.len() > 1 {
-                        format!("  {}/{}", index + 1, options.len())
-                    } else {
-                        String::new()
+                    let more = match index {
+                        Some(index) if options.len() > 1 => {
+                            format!("  {}/{}", index + 1, options.len())
+                        }
+                        Some(_) => String::new(),
+                        None => format!("  none chosen of {}", options.len()),
                     };
-                    let value = options.get(*index).cloned().unwrap_or_default();
+                    let value = index.and_then(|index| options.get(index));
+                    let value = value.cloned().unwrap_or_default();
                     value_line([left, right], value, Span::styled(more, dim))
                 }
                 Field::Text { input, options, .. } => {
@@ -3480,7 +3574,7 @@ mod tests {
         let hash = CommitHash::from("0123456789abcdef0123456789abcdef01234567");
         let dialogs = [
             GitDialog::stash(files(1)),
-            GitDialog::create_branch_from(NamedRef::Branch("main".into()), vec![]),
+            GitDialog::create_branch_from(NamedRef::Branch("main".into()), vec![], &[]),
             GitDialog::edit_branch("main", None, vec![]),
             GitDialog::edit_remote("origin", "url"),
             GitDialog::add_remote(),
@@ -3528,7 +3622,10 @@ mod tests {
                     ("a".into(), commit('a').hash),
                     ("b".into(), commit('b').hash),
                 ],
-                vec!["a".into()],
+                Unmerged {
+                    locally: vec!["a".into()],
+                    ..Default::default()
+                },
                 vec![],
             ),
             GitDialog::commit(preview, GitTask::default()),
@@ -4068,9 +4165,17 @@ mod tests {
         }
         // from a branch of the sidebar the start can be chosen, even when it's the only branch
         let main = || NamedRef::Branch("main".into());
-        let buf = draw(&GitDialog::create_branch_from(main(), vec!["dev".into()]));
+        let buf = draw(&GitDialog::create_branch_from(
+            main(),
+            vec!["dev".into()],
+            &[],
+        ));
         assert!(row_text(&buf, find_row(&buf, "From")).contains("‹ main ›"));
-        let buf = draw(&GitDialog::create_branch_from(main(), vec!["main".into()]));
+        let buf = draw(&GitDialog::create_branch_from(
+            main(),
+            vec!["main".into()],
+            &[],
+        ));
         assert!(row_text(&buf, find_row(&buf, "From")).contains("‹ main ›"));
     }
 
@@ -4085,7 +4190,7 @@ mod tests {
         // the message is optional, so typing is done
         dialog.handle_key(Some(UserEvent::Confirm), enter);
         assert_eq!((dialog.selected, dialog.editing), (0, false));
-        assert_eq!(args(&dialog), "tag v refs/heads/main");
+        assert_eq!(args(&dialog), "tag --no-sign v refs/heads/main");
 
         // enter on the popup goes to the empty URL instead of failing
         let mut dialog = GitDialog::add_remote();
@@ -4155,8 +4260,11 @@ mod tests {
             remote: "origin".into(),
             branch: "a".into(),
         }];
-        let mut dialog =
-            GitDialog::delete_branches(vec![("a".into(), commit('a').hash)], vec![], upstreams);
+        let mut dialog = GitDialog::delete_branches(
+            vec![("a".into(), commit('a').hash)],
+            Unmerged::default(),
+            upstreams,
+        );
         press(&mut dialog, UserEvent::Select);
         assert_eq!(
             commands(&dialog),
@@ -4176,7 +4284,8 @@ mod tests {
         };
 
         // a new branch: the name git takes, as it is typed
-        let mut dialog = GitDialog::create_branch_from(NamedRef::Branch("main".into()), vec![]);
+        let mut dialog =
+            GitDialog::create_branch_from(NamedRef::Branch("main".into()), vec![], &[]);
         typed(&mut dialog, "my new branch");
         assert_eq!(args(&dialog), "checkout -b my-new-branch refs/heads/main");
 
@@ -4219,7 +4328,8 @@ mod tests {
     #[test]
     fn test_bad_names_and_upstreams_are_refused() {
         // `git branch -D feature` would delete feature
-        let mut dialog = GitDialog::create_branch_from(NamedRef::Branch("feature".into()), vec![]);
+        let mut dialog =
+            GitDialog::create_branch_from(NamedRef::Branch("feature".into()), vec![], &[]);
         dialog.handle_key(None, key(KeyCode::Char('-')));
         dialog.handle_key(None, key(KeyCode::Char('D')));
         assert!(dialog.command().unwrap().is_err());
@@ -4264,7 +4374,7 @@ mod tests {
         assert!(dialog.command().unwrap().is_err());
         dialog.handle_key(None, key(KeyCode::Home));
         dialog.handle_key(None, key(KeyCode::Delete));
-        assert_eq!(args(&dialog), "tag d refs/tags/v1");
+        assert_eq!(args(&dialog), "tag --no-sign d refs/tags/v1");
     }
 
     // From the sidebar: the remote fetched, the branch pushed with its remote following.
@@ -4449,11 +4559,12 @@ mod tests {
         // a checkbox; else it types, like e
         let mut dialog = GitDialog::remote(RemoteAction::Pull, info()).unwrap();
         press(&mut dialog, UserEvent::Select);
+        press(&mut dialog, UserEvent::NavigateDown);
+        press(&mut dialog, UserEvent::Select);
         assert_eq!(
             args(&dialog),
             "pull --rebase --no-autostash fork refs/heads/topic"
         );
-        press(&mut dialog, UserEvent::NavigateDown);
         press(&mut dialog, UserEvent::NavigateDown);
         press(&mut dialog, UserEvent::Select);
         assert_eq!(
@@ -4500,12 +4611,22 @@ mod tests {
             "pull --rebase --no-autostash origin refs/heads/main"
         );
 
-        // the branch follows the remote
+        // the branch follows the remote: none is chosen on one the upstream isn't on
         press(&mut dialog, UserEvent::NavigateLeft);
+        assert_eq!(
+            dialog.command().unwrap().unwrap_err(),
+            "Choose the branch to pull"
+        );
+        assert!(!dialog.can_run());
+        // confirming goes to it instead of running, though it has a single one to choose
+        press(&mut dialog, UserEvent::Confirm);
+        assert_eq!((dialog.selected, dialog.editing), (1, false));
+        press(&mut dialog, UserEvent::NavigateRight);
         assert_eq!(
             args(&dialog),
             "pull --rebase --no-autostash fork refs/heads/topic"
         );
+        press(&mut dialog, UserEvent::NavigateUp);
         press(&mut dialog, UserEvent::NavigateRight);
         press(&mut dialog, UserEvent::NavigateDown);
         press(&mut dialog, UserEvent::NavigateRight);
@@ -4550,6 +4671,69 @@ mod tests {
         // said by the branch's name, as a short one typed is
         let outcome = press(&mut dialog, UserEvent::Confirm);
         assert_eq!(run(outcome).running, "Pushing main to origin/release");
+    }
+
+    // tag.gpgSign refused a tag without a message, and merge.ff=false a squash.
+    #[test]
+    fn test_tag_and_squash_whatever_the_config() {
+        use crate::{git::run_task, test_support::git::GitRepository};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let repo = GitRepository::new(path);
+        repo.init();
+        repo.commit("one", "2024-01-01");
+        repo.checkout_b("side");
+        std::fs::write(path.join("f"), "side\n").unwrap();
+        repo.add(&["f"]);
+        repo.commit("side", "2024-01-02");
+        repo.checkout("master");
+        git(path, &["config", "tag.gpgSign", "true"]);
+        git(path, &["config", "merge.ff", "false"]);
+
+        let mut dialog = GitDialog::create_tag(StartPoint::Ref(NamedRef::Branch("master".into())));
+        dialog.handle_key(None, key(KeyCode::Char('v')));
+        let run = |dialog: &GitDialog| run_task(path, &dialog.command().unwrap().unwrap());
+        assert_eq!(run(&dialog), Ok(()));
+
+        let mut dialog = GitDialog::merge("master", "side".into(), "side", None);
+        for _ in 0..3 {
+            press(&mut dialog, UserEvent::NavigateRight);
+        }
+        assert_eq!(args(&dialog), "merge --ff --squash side");
+        assert_eq!(run(&dialog), Ok(()));
+        assert_eq!(git(path, &["diff", "--cached", "--name-only"]), "f\n");
+    }
+
+    // A branch made from a remote one of another name doesn't track it: a push would go there.
+    #[test]
+    fn test_new_branch_tracks_only_its_own_name() {
+        let remotes = ["origin".to_string()];
+        let on = |name: &str, typed: &str| {
+            let from = NamedRef::RemoteBranch(name.into());
+            let mut dialog = GitDialog::create_branch_from(from, vec!["dev".into()], &remotes);
+            for c in typed.chars() {
+                dialog.handle_key(None, key(KeyCode::Char(c)));
+            }
+            dialog
+        };
+        assert_eq!(
+            args(&on("origin/main", "topic")),
+            "checkout --no-track -b topic refs/remotes/origin/main"
+        );
+        assert_eq!(
+            args(&on("origin/a/b", "a/b")),
+            "checkout -b a/b refs/remotes/origin/a/b"
+        );
+        assert_eq!(
+            args(&on("origin/a/b", "b")),
+            "checkout --no-track -b b refs/remotes/origin/a/b"
+        );
+        // from the local branch chosen instead
+        let mut dialog = on("origin/main", "topic");
+        dialog.editing = false;
+        press(&mut dialog, UserEvent::NavigateDown);
+        press(&mut dialog, UserEvent::NavigateRight);
+        assert_eq!(args(&dialog), "checkout -b topic refs/heads/dev");
     }
 
     // Pushing needs a local branch, and a branch to push to: the popup is refused without the
@@ -4735,8 +4919,11 @@ mod tests {
         let path = dir.path();
         git(path, &["branch", "feat"]);
         let tip = git(path, &["rev-parse", "feat"]);
-        let dialog =
-            GitDialog::delete_branches(vec![("feat".into(), tip.trim().into())], vec![], vec![]);
+        let dialog = GitDialog::delete_branches(
+            vec![("feat".into(), tip.trim().into())],
+            Unmerged::default(),
+            vec![],
+        );
         let new = git(
             path,
             &["commit-tree", "-m", "new", "HEAD^{tree}", "-p", "HEAD"],

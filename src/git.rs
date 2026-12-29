@@ -249,7 +249,7 @@ impl std::fmt::Display for RemoteBranch {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Head {
     // `target` is the commit checked out
     Branch { name: String, target: CommitHash },
@@ -473,10 +473,11 @@ impl Repository {
     }
 
     // The local branches of `names` whose last commit is neither in HEAD nor on another branch,
-    // local or remote, but those of `names`, which are deleted with them: their commits are lost.
+    // local or remote, but those of `names` and `upstreams`, which are deleted with them: their
+    // commits are lost.
     // Two git commands whatever the number of branches: their tips, then the commits only they
     // have; a tip among them is lost. All of them when git fails, to warn rather than not.
-    pub fn unmerged_branches(&self, names: &[String]) -> Vec<String> {
+    pub fn unmerged_branches(&self, names: &[String], upstreams: &[RemoteBranch]) -> Vec<String> {
         if names.is_empty() {
             return vec![];
         }
@@ -494,7 +495,13 @@ impl Repository {
         }
         // the other branches; a ref name can't hold a glob character, see git-check-ref-format
         args.extend(names.iter().map(|n| format!("--exclude={n}")));
-        args.extend(["--branches".into(), "--remotes".into(), "--".into()]);
+        args.push("--branches".into());
+        for upstream in upstreams {
+            args.push(format!("--exclude={upstream}"));
+            // it names a branch of the remote, maybe this one
+            args.push(format!("--exclude={}/HEAD", upstream.remote));
+        }
+        args.extend(["--remotes".into(), "--".into()]);
         let (Some(tips), Some(only)) = (tips, self.git_lines(&args)) else {
             return names.to_vec();
         };
@@ -561,7 +568,7 @@ impl Repository {
     // The remotes, local branches and their upstreams, to fetch, pull and push with.
     pub fn remote_info(&self) -> RemoteInfo {
         // the remotes and the settings of pulling, in one call, the booleans as git reads them
-        let pattern = r"^(remote\..*\.url|pull\.rebase|rebase\.autostash|merge\.autostash)$";
+        let pattern = r"^(remote\..*\.url|(pull|branch\..*)\.rebase|(rebase|merge)\.autostash)$";
         let args = [
             "config",
             "-z",
@@ -591,6 +598,12 @@ impl Repository {
         }
         remotes.sort();
         let setting = |key: &str| settings.get(key).map(String::as_str);
+
+        // the branch's own setting comes before the one for all
+        let current_branch = self.current_branch();
+        let branch_rebase = current_branch
+            .as_ref()
+            .and_then(|branch| setting(&format!("branch.{branch}.rebase")));
 
         // the branches of the remotes and the local ones with their upstreams, in one call
         let format = "--format=%(refname)%00%(upstream:remotename)%00%(upstream:remoteref)";
@@ -628,13 +641,15 @@ impl Repository {
         }
 
         RemoteInfo {
-            current_branch: self.current_branch(),
+            current_branch,
             remotes,
             remote_branches,
             branches,
             upstreams,
             // pull.rebase may also be "merges" or "interactive", which rebase too
-            pull_rebase: setting("pull.rebase").is_some_and(|v| parse_git_bool(v) != Some(false)),
+            pull_rebase: branch_rebase
+                .or(setting("pull.rebase"))
+                .is_some_and(|v| parse_git_bool(v) != Some(false)),
             // rebasing stashes unless told not to, like lazygit, which always does
             rebase_auto_stash: setting("rebase.autostash").and_then(parse_git_bool) != Some(false),
             merge_auto_stash: setting("merge.autostash").and_then(parse_git_bool) == Some(true),
@@ -780,7 +795,7 @@ mod tests {
         let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
 
         let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-        let unmerged = |n: &[&str]| repository.unmerged_branches(&names(n));
+        let unmerged = |n: &[&str]| repository.unmerged_branches(&names(n), &[]);
         assert_eq!(
             unmerged(&["behind", "ahead", "pushed"]),
             Vec::<String>::new()

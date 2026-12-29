@@ -13,7 +13,7 @@ use std::{
 
 use jiff::ZonedDateTime;
 
-use super::{CommitHash, GitFile, GitFiles, Operation, Repository};
+use super::{load::current_branch, CommitHash, GitFile, GitFiles, Head, Operation, Repository};
 use crate::background::Cancel;
 
 impl Repository {
@@ -187,6 +187,11 @@ impl GitCommand {
         }
     }
 
+    // Whether it changes the branch checked out, whichever that is, not one it names.
+    fn acts_on_head(self) -> bool {
+        self == GitCommand::Commit || (self.moves_head() && self != GitCommand::Checkout)
+    }
+
     // Whether it may make a commit or a tag, which git signs when configured to.
     pub fn may_sign(self) -> bool {
         use GitCommand::*;
@@ -330,6 +335,12 @@ pub struct GitTask {
     // revisions that must still name these commits, else nothing runs: like `stash@{1}`, which a
     // stash pushed meanwhile, from outside the app, makes another
     pub verify: Vec<(String, CommitHash)>,
+    // the HEAD its popup was about, for a command changing the branch checked out: another one
+    // checked out meanwhile, from outside the app, would be changed instead, so nothing runs
+    pub head: Option<Head>,
+    // revisions it checks out by force, which would overwrite the untracked files where they have
+    // one: nothing runs then
+    pub forced_onto: Vec<String>,
 }
 
 // What the app shows once a git command is done.
@@ -358,6 +369,14 @@ impl GitTask {
     // Whether it may make a commit or a tag, see `GitCommand::may_sign`.
     pub fn may_sign(&self) -> bool {
         self.commands.iter().any(|c| c.command.may_sign())
+    }
+
+    // Refused once `head` isn't checked out any more, see `GitTask::head`. The first command tells:
+    // one after a checkout acts on what that checked out.
+    pub fn on_head(mut self, head: Option<Head>) -> Self {
+        let first = self.commands.first();
+        self.head = head.filter(|_| first.is_some_and(|c| c.command.acts_on_head()));
+        self
     }
 
     // Whether it moves or rewrites HEAD, see `GitCommand::moves_head`.
@@ -474,6 +493,32 @@ pub fn run_task(path: &Path, task: &GitTask) -> std::result::Result<(), String> 
             ));
         }
     }
+    if let Some(head) = task
+        .head
+        .as_ref()
+        .filter(|head| !is_checked_out(path, head))
+    {
+        let name = match head {
+            Head::Branch { name, .. } | Head::Unborn { name } => name,
+            Head::Detached { target } => target.as_short_hash(),
+            Head::None => "HEAD",
+        };
+        return Err(format!(
+            "{name} isn't checked out any more, nothing was done; try again once it is reloaded"
+        ));
+    }
+    for revision in &task.forced_onto {
+        if let [file, more @ ..] = &untracked_overwritten(path, revision)?[..] {
+            let (files, are) = match more.len() {
+                0 => (file.clone(), "is"),
+                n => (format!("{file} and {n} more"), "are"),
+            };
+            return Err(format!(
+                "{files} {are} untracked and would be overwritten, nothing was done; move or \
+                 delete them first"
+            ));
+        }
+    }
     // stashed when the stash changed: git stashes nothing for some changes it lists, like those
     // in a submodule, and popping then would take an older stash
     let stash_top = || git_output(path, &["rev-parse", "--verify", "--quiet", "refs/stash"]).ok();
@@ -485,6 +530,7 @@ pub fn run_task(path: &Path, task: &GitTask) -> std::result::Result<(), String> 
         stash_top() != before
     };
     let pop = || run_task_step(path, &GitCommand::Stash.args(["pop"]), None, task);
+    let before = task.leads_operation().then(stash_top);
 
     let run = || {
         task.commands.iter().enumerate().try_for_each(|(i, args)| {
@@ -513,6 +559,13 @@ pub fn run_task(path: &Path, task: &GitTask) -> std::result::Result<(), String> 
         }
         Err(err) => return Err(err),
     }
+    // git succeeds all the same when what `--autostash` put aside conflicts coming back
+    if before.is_some_and(|before| stash_top() != before) {
+        return Err(format!(
+            "{}, but the local changes conflict with it (they are kept in the stash too)",
+            task.done
+        ));
+    }
     if stashed {
         pop().map_err(|err| {
             format!(
@@ -522,6 +575,60 @@ pub fn run_task(path: &Path, task: &GitTask) -> std::result::Result<(), String> 
         })?;
     }
     Ok(())
+}
+
+// Whether `head` is still checked out: its branch, wherever that is now, or its commit when
+// detached.
+fn is_checked_out(path: &Path, head: &Head) -> bool {
+    let branch = current_branch(path);
+    match head {
+        Head::Branch { name, .. } | Head::Unborn { name } => branch.as_ref() == Some(name),
+        Head::Detached { target } => {
+            branch.is_none()
+                && git_output(path, &["rev-parse", "HEAD"])
+                    .is_ok_and(|h| h.trim() == target.as_str())
+        }
+        Head::None => true,
+    }
+}
+
+// The untracked files checking out `revision` by force overwrites, but the ignored ones, which git
+// overwrites without force too: those where it has a file the index hasn't, or a folder holding
+// one.
+fn untracked_overwritten(path: &Path, revision: &str) -> std::result::Result<Vec<String>, String> {
+    let args = [
+        "diff-index",
+        "--cached",
+        "--no-renames",
+        "--diff-filter=D",
+        "--name-only",
+        "-z",
+        revision,
+        "--",
+    ];
+    let added = git_output(path, &args)?;
+    let found = |name: &str| std::fs::symlink_metadata(work_path(path, name)).ok();
+    let mut there = std::collections::BTreeSet::new();
+    let mut folders = std::collections::BTreeSet::new();
+    for file in added.split('\0').filter(|file| !file.is_empty()) {
+        folders.extend(file.match_indices('/').map(|(end, _)| &file[..end]));
+        if found(file).is_some() {
+            there.insert(file);
+        }
+    }
+    there.extend(
+        folders
+            .iter()
+            .filter(|name| found(name).is_some_and(|f| !f.is_dir())),
+    );
+    let mut untracked = vec![];
+    for part in pathspec_parts(&Vec::from_iter(there)) {
+        let mut args = vec!["ls-files", "--others", "--exclude-standard", "-z", "--"];
+        args.extend(part.iter().map(String::as_str));
+        let out = git_output(path, &args)?;
+        untracked.extend(out.split('\0').filter(|f| !f.is_empty()).map(String::from));
+    }
+    Ok(untracked)
 }
 
 // The objects `revs` name now, a line each in their order, from one `git cat-file --batch-check`:
@@ -736,7 +843,11 @@ pub fn stash_args(paths: &[String], message: &str) -> GitArgs {
 pub fn git_command() -> Command {
     let mut cmd = Command::new("git");
     cmd.args(["-c", "log.showSignature=false"])
-        .env("GIT_OPTIONAL_LOCKS", "0");
+        // a file's first commit left out of its history, and submodule diffs that aren't patches
+        .args(["-c", "log.showRoot=true", "-c", "diff.submodule=short"])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        // the errors shown are found by how they start, see `run_logged`
+        .env("LANGUAGE", "en");
     // the repository a git hook running the tests was given would be written in place of theirs
     #[cfg(test)]
     cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -1180,6 +1291,202 @@ mod tests {
         assert!(err.contains("missing from the todo list"), "{err}");
         assert_eq!(log(), "c3\nc2\nc1\n");
         assert!(!path.join(".git/rebase-merge").exists());
+    }
+
+    // f.txt changed on main and on other, checked out on main.
+    #[cfg(test)]
+    fn two_branches(path: &Path) -> impl Fn(&[&str]) -> String + '_ {
+        let git = move |args: &[&str]| crate::test_support::git::git(path, args);
+        git(&["init", "-q", "-b", "main"]);
+        for (key, value) in [
+            ("user.name", "T"),
+            ("user.email", "t@e"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&["config", key, value]);
+        }
+        let commit = |content: &str| {
+            std::fs::write(path.join("f.txt"), content).unwrap();
+            git(&["add", "f.txt"]);
+            git(&["commit", "-q", "-m", content]);
+        };
+        commit("base");
+        git(&["checkout", "-q", "-b", "other"]);
+        commit("other");
+        git(&["checkout", "-q", "main"]);
+        commit("main");
+        git
+    }
+
+    // A popup about main, confirmed once other is checked out from outside the app, changed other.
+    #[test]
+    fn test_nothing_runs_on_another_branch_checked_out_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let git = two_branches(path);
+        let head = |rev: &str| CommitHash::from(git(&["rev-parse", rev]).trim());
+        let main = Head::Branch {
+            name: "main".into(),
+            target: head("main"),
+        };
+        let on = |command: GitCommand, args: &[&str], head: &Head| {
+            GitTask::new(command, args, String::new(), String::new()).on_head(Some(head.clone()))
+        };
+        use GitCommand::*;
+        let other = head("other");
+        git(&["checkout", "-q", "other"]);
+        let base = head("main~1");
+        let refused = "main isn't checked out any more, nothing was done; try again once it is \
+                       reloaded";
+        for (command, args) in [
+            (Rebase, &["main"][..]),
+            (Merge, &["main"]),
+            (CherryPick, &["main"]),
+            (Revert, &["HEAD"]),
+            (Reset, &["--hard", base.as_str()]),
+            (Pull, &[".", "main"]),
+            (Commit, &["--allow-empty", "-m", "x"]),
+        ] {
+            let err = run_task(path, &on(command, args, &main)).unwrap_err();
+            assert_eq!(err, refused, "{command:?}");
+            assert_eq!(head("HEAD"), other, "{command:?}");
+        }
+        // a detached HEAD is the commit
+        let detached = Head::Detached {
+            target: other.clone(),
+        };
+        let commit = |head: &Head| run_task(path, &on(Commit, &["--allow-empty", "-m", "x"], head));
+        assert!(commit(&detached).is_err());
+        git(&["checkout", "-q", "--detach", "other"]);
+        assert!(commit(&main).is_err());
+        assert_eq!(commit(&detached), Ok(()));
+        assert!(commit(&detached).is_err());
+        // a commit made on the branch meanwhile doesn't make it another one
+        git(&["checkout", "-q", "main"]);
+        assert_eq!((commit(&main), commit(&main)), (Ok(()), Ok(())));
+        // naming its branch, a checkout goes there from any
+        git(&["checkout", "-q", "other"]);
+        assert_eq!(run_task(path, &on(Checkout, &["main"], &main)), Ok(()));
+    }
+
+    // Git overwrites the untracked files with `checkout --force`, which the popup says are kept.
+    #[test]
+    fn test_forced_checkout_keeps_the_untracked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let git = two_branches(path);
+        git(&["checkout", "-q", "other"]);
+        std::fs::create_dir(path.join("dir")).unwrap();
+        for file in ["notes.txt", "dir/a", "b", "log"] {
+            std::fs::write(path.join(file), "theirs").unwrap();
+        }
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "files"]);
+        git(&["checkout", "-q", "main"]);
+        std::fs::write(path.join("f.txt"), "changed").unwrap();
+        std::fs::write(path.join(".git/info/exclude"), "log\n").unwrap();
+        let task = GitTask {
+            forced_onto: vec!["refs/heads/other".into()],
+            ..GitTask::new(
+                GitCommand::Checkout,
+                &["--force", "other"],
+                String::new(),
+                String::new(),
+            )
+        };
+        let refused = |files: &str| {
+            assert_eq!(
+                run_task(path, &task),
+                Err(format!(
+                    "{files} untracked and would be overwritten, nothing was done; move or \
+                     delete them first"
+                ))
+            );
+            assert_eq!(git(&["branch", "--show-current"]), "main\n");
+            assert_eq!(
+                std::fs::read_to_string(path.join("f.txt")).unwrap(),
+                "changed"
+            );
+        };
+        std::fs::write(path.join("notes.txt"), "mine").unwrap();
+        refused("notes.txt is");
+        // a file where it has a folder, and a folder where it has a file
+        std::fs::write(path.join("dir"), "mine").unwrap();
+        std::fs::create_dir(path.join("b")).unwrap();
+        std::fs::write(path.join("b/mine"), "mine").unwrap();
+        refused("b/mine and 2 more are");
+        std::fs::remove_file(path.join("notes.txt")).unwrap();
+        std::fs::remove_file(path.join("dir")).unwrap();
+        std::fs::remove_dir_all(path.join("b")).unwrap();
+        // the untracked files it hasn't are kept, the ignored ones are git's to overwrite
+        std::fs::write(path.join("mine.txt"), "mine").unwrap();
+        std::fs::write(path.join("log"), "mine").unwrap();
+        run_task(path, &task).unwrap();
+        assert_eq!(git(&["branch", "--show-current"]), "other\n");
+        assert_eq!(
+            std::fs::read_to_string(path.join("mine.txt")).unwrap(),
+            "mine"
+        );
+    }
+
+    // The local changes conflicting as `--autostash` brings them back: git succeeds, so the app
+    // said it was done and nothing more.
+    #[test]
+    fn test_autostash_conflicting_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let git = two_branches(path);
+        git(&["reset", "-q", "--hard", "HEAD~1"]);
+        let task = GitTask::new(
+            GitCommand::Rebase,
+            &["--autostash", "other"],
+            String::new(),
+            "Rebased main onto other".into(),
+        );
+        std::fs::write(path.join("f.txt"), "mine").unwrap();
+        assert_eq!(
+            run_task(path, &task).unwrap_err(),
+            "Rebased main onto other, but the local changes conflict with it (they are kept in \
+             the stash too)"
+        );
+        assert_eq!(git(&["status", "--porcelain"]), "UU f.txt\n");
+        // coming back without a conflict, a stash of before says nothing
+        git(&["reset", "-q", "--hard", "main~1"]);
+        std::fs::write(path.join("new.txt"), "mine").unwrap();
+        git(&["add", "new.txt"]);
+        assert_eq!(run_task(path, &task), Ok(()));
+        assert_eq!(git(&["stash", "list"]).lines().count(), 1);
+    }
+
+    // The commands state what they need, which a setting of the user's can't change.
+    #[test]
+    fn test_commands_whatever_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let git = two_branches(path);
+        for (key, value) in [
+            ("apply.whitespace", "error"),
+            ("diff.submodule", "log"),
+            ("pull.rebase", "false"),
+            ("branch.main.rebase", "true"),
+        ] {
+            git(&["config", key, value]);
+        }
+        let load = || Repository::load(path, Default::default(), None, false).unwrap();
+        assert!(load().remote_info().pull_rebase);
+        // a hunk adding trailing spaces is staged with them
+        std::fs::write(path.join("f.txt"), "main  \n").unwrap();
+        let patch = git_output(path, &["diff"]).unwrap();
+        let tree = load().work_tree();
+        let forward = crate::git::PatchDirection::Forward;
+        assert_eq!(tree.apply_patch(&patch, forward), Ok(()));
+        assert_eq!(git(&["show", ":f.txt"]), "main  \n");
+        // a submodule's change is a patch, not a log
+        git(&["reset", "-q", "--hard"]);
+        let gitlink = format!("160000,{},sub", git(&["rev-parse", "HEAD"]).trim());
+        git(&["update-index", "--add", "--cacheinfo", &gitlink]);
+        let diff = git_output(path, &["diff", "--cached"]).unwrap();
+        assert!(diff.contains("+Subproject commit"), "{diff}");
     }
 
     #[test]

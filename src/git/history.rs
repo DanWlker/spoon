@@ -239,15 +239,38 @@ fn walk_file(
     Ok(history)
 }
 
-// See `Repository::last_revision_work`: walked as the history is, which leaves out merges.
+// See `Repository::last_revision_work`. Without `--follow`, which leaves out the merges: one where
+// both sides changed the file is its last change, with the lines of both.
 fn last_revision_at(
     repository: &Path,
     start: &CommitHash,
     path: &str,
     cancel: &Cancel,
 ) -> std::result::Result<FileRevision, String> {
-    let mut last = walk_file(repository, &["-1"], &[start.as_str()], path, cancel)?;
-    last.pop().ok_or_else(|| format!("{path} has no history"))
+    let format = "--format=%H%x00%aI%x00%s";
+    let name = &pathspecs(&[path])[0];
+    // log.follow would follow it
+    let args = [
+        "log",
+        "--no-follow",
+        "-1",
+        format,
+        start.as_str(),
+        "--",
+        name,
+    ];
+    let out = text_from_git(&git_output_bytes_until(repository, &args, cancel)?);
+    let mut fields = out.trim_end_matches('\n').splitn(3, '\0');
+    let (Some(commit), Some(date), Some(subject)) = (fields.next(), fields.next(), fields.next())
+    else {
+        return Err(format!("{path} has no history"));
+    };
+    Ok(FileRevision {
+        commit: CommitHash::from(commit),
+        date: parse_iso_date(date),
+        subject: subject.into(),
+        path: path.into(),
+    })
 }
 
 // See `Repository::file_history_work`: its two walks of the history run side by side.
@@ -294,12 +317,26 @@ fn file_history_at(
         (renamed, history, joined(last))
     });
     let last = last?;
-    let position = |history: &[FileRevision]| history.iter().position(|r| r.commit == last.commit);
+    // a merge isn't on the walk, see `last_revision_at`: it goes before the change it follows there
+    let index_in = |history: &mut Vec<FileRevision>| {
+        let position = |commit: &CommitHash| {
+            history
+                .iter()
+                .position(|revision| revision.commit == *commit)
+        };
+        if let Some(index) = position(&last.commit) {
+            return Some(index);
+        }
+        let followed = walk_file(repository, &["-1"], &[start.as_str()], path, cancel).ok()?;
+        let index = position(&followed.first()?.commit)?;
+        history.insert(index, last.clone());
+        Some(index)
+    };
     let mut history = history?;
-    let mut index = position(&history);
+    let mut index = index_in(&mut history);
     if index.is_none() && renamed.is_some() {
         history = walk(path)?;
-        index = position(&history);
+        index = index_in(&mut history);
     }
     let index = index.ok_or_else(|| format!("{path} has no history"))?;
     Ok((history, index))
@@ -340,10 +377,35 @@ mod tests {
         let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
         let head = repository.head_commit().unwrap();
         let (history, index) = repository.file_history(&head, "f").unwrap();
-        assert!(!history.is_empty());
-        assert!(index < history.len());
+        // the merge, though the walk leaves merges out, before the change it follows
+        assert_eq!((index, history[0].subject.as_str()), (0, "merge"));
+        assert_eq!(history.len(), 4);
+        let (revision, blame) = repository.file_blame_work(&head, "f")(&Cancel::default()).unwrap();
+        assert_eq!(revision.commit, head);
+        assert_eq!(blame.lines, [(head.clone(), "resolved".to_string())]);
         // stopped once the window opening is, see `Job::read`
         assert!(repository.file_history_work(&head, "f")(&Cancel::cancelled()).is_err());
+    }
+
+    // log.showRoot=false left the commit adding a file at the start out of its history, and
+    // log.follow=true the merge changing it.
+    #[test]
+    fn test_file_history_whatever_the_config_of_log() {
+        use crate::test_support::git::{git, GitRepository};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let repo = GitRepository::new(path);
+        repo.init();
+        git(path, &["config", "log.showRoot", "false"]);
+        git(path, &["config", "log.follow", "true"]);
+        std::fs::write(path.join("f"), "base\n").unwrap();
+        repo.add(&["f"]);
+        repo.commit("base", "2024-01-01");
+        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let head = repository.head_commit().unwrap();
+        let (history, index) = repository.file_history(&head, "f").unwrap();
+        assert_eq!((index, history.len()), (0, 1));
     }
 
     // A name with pattern characters used to be a pattern: the history of `[ab].txt` had the

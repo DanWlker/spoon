@@ -230,13 +230,6 @@ impl LoadOptions {
 // in a working tree or a bare repository, and where git keeps the files spoon reads, see
 // `GitFiles`: asked of git in the one command.
 fn locate_repository(path: &Path) -> Result<(Option<PathBuf>, GitFiles)> {
-    let not_a_repository = || {
-        format!(
-            "not a git repository (or any of the parent directories): {}",
-            path.display()
-        )
-        .into()
-    };
     let mut args = vec!["rev-parse", "--is-inside-work-tree", "--is-bare-repository"];
     for file in GitFile::ALL {
         args.extend(["--git-path", file.name()]);
@@ -247,7 +240,6 @@ fn locate_repository(path: &Path) -> Result<(Option<PathBuf>, GitFiles)> {
         .args(args)
         .current_dir(path)
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
         .output()
         // git itself missing, not the repository
         .map_err(|e| format!("failed to run git: {e}"))?;
@@ -257,8 +249,17 @@ fn locate_repository(path: &Path) -> Result<(Option<PathBuf>, GitFiles)> {
     let mut lines = output.stdout.split(|&b| b == b'\n');
     let mut flag = || lines.next() == Some(b"true".as_slice());
     let (inside_work_tree, bare) = (flag(), flag());
+    // git says why when it answered nothing: no repository, or one of another user
+    let not_a_repository = || {
+        let error = String::from_utf8_lossy(&output.stderr);
+        let error = match output.stdout.is_empty() {
+            true => error.trim().trim_start_matches("fatal: "),
+            false => "not in the working tree of a git repository",
+        };
+        format!("{}: {error}", path.display())
+    };
     if !(inside_work_tree || bare) {
-        return Err(not_a_repository());
+        return Err(not_a_repository().into());
     }
     // relative to the directory git ran in
     let files: Vec<PathBuf> = (lines.by_ref().take(GitFile::ALL.len()))
@@ -731,7 +732,7 @@ fn load_refs(path: &Path) -> (RefMap, Head) {
         };
 
         if refs == "HEAD" {
-            head = if let Some(branch) = get_current_branch(path) {
+            head = if let Some(branch) = current_branch(path) {
                 Head::Branch {
                     name: branch,
                     target: hash.into(),
@@ -756,7 +757,7 @@ fn load_refs(path: &Path) -> (RefMap, Head) {
 
     ref_map.values_mut().for_each(|refs| refs.sort());
 
-    if let (Head::None, Some(name)) = (&head, get_current_branch(path)) {
+    if let (Head::None, Some(name)) = (&head, current_branch(path)) {
         head = Head::Unborn { name };
     }
     (ref_map, head)
@@ -831,7 +832,7 @@ pub fn read_head_commit(path: &Path) -> Option<CommitHash> {
 }
 
 // None on a detached HEAD.
-fn get_current_branch(path: &Path) -> Option<String> {
+pub(super) fn current_branch(path: &Path) -> Option<String> {
     let out = git_output(path, &["branch", "--show-current"]).ok()?;
     Some(out.trim().to_string()).filter(|branch| !branch.is_empty())
 }

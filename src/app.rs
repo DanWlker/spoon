@@ -2361,10 +2361,14 @@ impl App<'_> {
         let info = self.repository.remote_info();
         let from = self.sidebar_remote_from(action, &info);
         let dialog = GitDialog::remote(action, info);
-        self.open_dialog(dialog.map(|dialog| match &from {
+        let dialog = dialog.map(|dialog| match &from {
             Some(from) => dialog.set_to(from),
             None => dialog,
-        }));
+        });
+        if dialog.as_ref().is_ok_and(|dialog| !dialog.runs_unseen()) {
+            return self.open_dialog(dialog.map(GitDialog::without_trigger));
+        }
+        self.open_dialog(dialog);
         // pressing the key again quickly runs the command without showing the popup
         if let Some(popup) = self.shell.dialog.as_mut() {
             popup.reveal = Some((self.ctx.now)() + QUICK_RUN_DELAY);
@@ -2378,7 +2382,8 @@ impl App<'_> {
                 if dialog.command().is_some_and(|task| {
                     task.is_ok_and(|task| self.blocked_by_operation(&task))
                 }) => {}
-            Ok(mut dialog) => {
+            Ok(dialog) => {
+                let mut dialog = dialog.on_head(self.repository.head());
                 dialog.check_conflicts(self.ec.sender());
                 self.shell.dialog = Some(Popup {
                     dialog,

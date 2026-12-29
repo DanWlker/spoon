@@ -180,9 +180,12 @@ impl WorkTree {
         patch: &str,
         direction: PatchDirection,
     ) -> std::result::Result<(), String> {
+        // as it is, whatever apply.whitespace says
         let args: &[&str] = match direction {
-            PatchDirection::Forward => &["apply", "--cached", "-"],
-            PatchDirection::Reverse => &["apply", "--cached", "--reverse", "-"],
+            PatchDirection::Forward => &["apply", "--whitespace=nowarn", "--cached", "-"],
+            PatchDirection::Reverse => {
+                &["apply", "--whitespace=nowarn", "--cached", "--reverse", "-"]
+            }
         };
         self.run(args, Some(patch))
     }

@@ -6141,6 +6141,64 @@ fn test_another_key_shows_the_popup_right_away() {
     assert!(!path.join(".git/FETCH_HEAD").exists());
 }
 
+// Pulling a branch without an upstream merged the first branch of the remote, unseen.
+#[test]
+fn test_pull_pressed_twice_without_an_upstream_asks_for_the_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = with_remote(dir.path());
+    git(&path, &["checkout", "-q", "--no-track", "-b", "topic"]);
+    let mut harness = Harness::new(&path, launch());
+    harness.run(vec![
+        keys("p p"),
+        check(|app| assert!(app.visible_dialog().is_some())),
+        screen(|screen| assert!(screen.contains("none chosen of 2"), "{screen}")),
+        // confirming stays there, until one is chosen
+        keys("enter"),
+        check(|app| assert!(app.visible_dialog().is_some())),
+        // the first one, feat, which conflicts
+        keys("l enter"),
+        check(|app| assert_notice(app, "git pull failed: CONFLICT")),
+    ]);
+}
+
+// A branch tracking one of another name, like the main it was made from, was pushed onto it,
+// unseen.
+#[test]
+fn test_push_pressed_twice_to_another_name_shows_the_popup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = with_remote(dir.path());
+    git(&path, &["checkout", "-q", "-b", "topic", "origin/master"]);
+    git(&path, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+    let on_remote = || git(&path, &["ls-remote", "origin", "refs/heads/master"]);
+    let before = on_remote();
+    let mut harness = Harness::new(&path, launch());
+    harness.run(vec![
+        keys("shift-p shift-p"),
+        check(|app| assert!(app.visible_dialog().is_some())),
+    ]);
+    assert_eq!(on_remote(), before);
+    harness.run(vec![keys("shift-p enter")]);
+    assert_ne!(on_remote(), before);
+}
+
+// Dropping a commit of master, confirmed once feat is checked out in a terminal, rewrote feat.
+#[test]
+fn test_popup_confirmed_on_another_branch_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path());
+    let at = path.clone();
+    let tips = || git(&path, &["for-each-ref", "refs/heads"]);
+    let before = tips();
+    let mut harness = Harness::new(&path, launch());
+    harness.run(vec![
+        keys("d"),
+        check(move |_| _ = git(&at, &["checkout", "-q", "feat"])),
+        keys("enter"),
+        check(|app| assert_notice(app, "master isn't checked out any more, nothing was done")),
+    ]);
+    assert_eq!(tips(), before);
+}
+
 // Commands run in the terminal, like the editor: here stand-ins for them, as the editor is
 // chosen by the environment, which the tests running at once share
 
