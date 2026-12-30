@@ -145,7 +145,7 @@ pub struct Hit {
     pub row: Option<usize>,
     // the cells from the left of what is hit, like into the text of a field
     pub column: usize,
-    // on the border or padding of the panel, which a click only focuses
+    // on the border or padding of the panel, which a click only focuses, but the commit message's
     pub border: bool,
 }
 
@@ -294,7 +294,7 @@ impl PanelLayout {
     }
 
     // The panel of `target` drawn in `area`, border included, before what it records inside: a
-    // click on its border or padding focuses it.
+    // click on its border or padding focuses it, or types in the commit message.
     pub fn frame(&mut self, target: Target, area: Rect) {
         self.record(target, area, RowMap::Frame);
     }

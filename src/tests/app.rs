@@ -15,8 +15,8 @@ use ratatui::{
 };
 
 use super::{
-    App, AppContext, AppEvent, GraphFilter, InitialSelection, Kept, Launch, PendingClear, Press,
-    Ret, StartPage, StatusLine,
+    App, AppContext, AppEvent, Before, GraphFilter, InitialSelection, Kept, Launch, PendingClear,
+    Press, Ret, StartPage, StatusLine,
 };
 use crate::{
     background::Loads,
@@ -248,10 +248,15 @@ impl Harness {
         let (loads, regraphs) = (&self.loads, &self.regraphs);
         let at_start = &mut self.at_start;
         let (repository, layout) = self.loader.load_work()().unwrap();
+        // loading beside it, as in `Loader::load_showing`
+        let whole = repository
+            .is_newest_only()
+            .then(|| self.loader.load_whole(ec))
+            .flatten();
         let mut repository = Arc::new(repository);
         loads.set(loads.get() + 1);
         let mut restart = Restart {
-            before: None,
+            before: Before::Start(whole),
             layout,
             images: None,
             cells: CellWidth::Fit,
@@ -294,7 +299,7 @@ impl Harness {
                 None => return,
                 Some((shell, context, layout, reloaded, images)) => {
                     restart = Restart {
-                        before: Some((shell, context)),
+                        before: Before::App(Box::new(shell), context),
                         layout: *layout,
                         images,
                         cells: CellWidth::after(&repository),
@@ -4470,16 +4475,10 @@ fn test_click_on_a_border_focuses_its_panel() {
         keys("1"),
         mouse_at("c1", (-3, 0), TestGesture::Click),
         check(|app| assert!(!app.shell.sidebar_focused())),
-        // the commit message's border focuses it, no typing
+        // the commit message's types in it, see `test_click_on_the_message_panel_types_in_it`
         keys("tab"),
         mouse_on("[3] Commit", TestGesture::Click),
-        check(|app| assert!(!app.is_typing())),
-        check(|app| assert_eq!(app.panel_keys().describe(UserEvent::Edit), Some("type"))),
-        // its bottom border, which doesn't drag, past the checkbox
-        mouse_on("[1] Unstaged", TestGesture::Click),
-        mouse_at("[ ] Amend", (12, 0), TestGesture::Click),
-        check(|app| assert!(!app.is_typing())),
-        check(|app| assert_eq!(app.panel_keys().describe(UserEvent::Edit), Some("type"))),
+        check(|app| assert!(app.is_typing())),
         mouse_on("[1] Unstaged", TestGesture::Click),
         check(|app| assert_ne!(app.panel_keys().describe(UserEvent::Edit), Some("type"))),
         local_scope(Scope::LocalChanges),
@@ -5108,8 +5107,98 @@ fn test_click_on_the_message_box_types_in_it() {
         double_click("title"),
         check(|app| assert!(app.is_typing())),
         typing("!"),
-        check(|app| assert_eq!(draft(app), "title!\n\nbody")),
+        check(|app| assert_eq!(draft(app), "!title\n\nbody")),
     ]);
+}
+
+// Dragging over the text of the commit message selects it, copies it once released, and keeps it
+// selected to delete or type over; from no text it selects none and copies nothing.
+#[test]
+fn test_drag_over_the_message_selects_and_copies_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, mut harness) = local_changes_harness(dir.path());
+    let copied = dir.path().join("copied");
+    let ctx = Rc::get_mut(&mut harness.ctx).unwrap();
+    let command = format!("cat > '{}'", copied.display());
+    ctx.core_config.external.clipboard = crate::config::ClipboardConfig::Custom {
+        commands: vec!["sh".into(), "-c".into(), command],
+    };
+    let copies = move |expected: Option<&'static str>| {
+        let copied = copied.clone();
+        outside(move |_| {
+            let text = std::fs::read_to_string(&copied).ok();
+            assert_eq!(text.as_deref(), expected);
+            let _ = std::fs::remove_file(&copied);
+        })
+    };
+    let drafted = |expected: &'static str| check(move |app| assert_eq!(draft(app), expected));
+    harness.run(vec![
+        keys("3"),
+        typing("a title"),
+        keys("enter"),
+        typing("some body"),
+        keys("esc 1"),
+        // from the files, which had the focus
+        mouse_at("a title", (2, 0), TestGesture::DragBy(2, 0)),
+        copies(Some("tit")),
+        check(|app| assert!(app.is_typing() && app.shell.press.is_none())),
+        keys("backspace"),
+        drafted("a le\n\nsome body"),
+        // while typing in the other box, released off the panel
+        mouse_at("some body", (5, 0), TestGesture::DragBy(-60, 0)),
+        copies(Some("some b")),
+        typing("X"),
+        drafted("a le\n\nXody"),
+        // the line between the boxes
+        mouse_at("a le", (1, 1), TestGesture::DragBy(2, 0)),
+        copies(None),
+        check(|app| assert!(app.is_typing())),
+        drafted("a le\n\nXody"),
+        // no longer selected once typing stopped
+        mouse_at("a le", (0, 0), TestGesture::DragBy(3, 0)),
+        copies(Some("a le")),
+        keys("esc e backspace"),
+        drafted("a l\n\nXody"),
+    ]);
+}
+
+// A click anywhere on the panel of the commit message types in it, not only on its boxes, the caret
+// moving to the text clicked; a click on no text leaves it where it was, at the end.
+#[test]
+fn test_click_on_the_message_panel_types_in_it() {
+    // the text drawn there and the cells from it, then the message once "!" is typed
+    for (text, offset, expected) in [
+        ("title", (2, 0), "ti!tle\n\nbody"),
+        ("title", (30, 0), "title!\n\nbody"),
+        ("body", (1, 0), "title\n\nb!ody"),
+        // under the last line, on the last line
+        ("body", (1, 1), "title\n\nb!ody"),
+        // the padding beside a line, at its start
+        ("body", (-1, 0), "title\n\n!body"),
+        // the title, on the border dragged too, the line between the boxes and the bottom border
+        ("[3] Commit", (0, 0), "title!\n\nbody"),
+        ("title", (1, 1), "title\n\nbody!"),
+        ("[ ] Amend", (12, 0), "title\n\nbody!"),
+    ] {
+        for typing_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_, mut harness) = local_changes_harness(dir.path());
+            harness.run(vec![
+                keys("3"),
+                typing("title"),
+                keys("enter"),
+                typing("body"),
+                match typing_first {
+                    true => vec![],
+                    false => keys("esc 1"),
+                },
+                mouse_at(text, offset, TestGesture::Click),
+                check(move |app| assert!(app.is_typing(), "{text} {offset:?}")),
+                typing("!"),
+                check(move |app| assert_eq!(draft(app), expected, "{text} {offset:?}")),
+            ]);
+        }
+    }
 }
 
 #[test]

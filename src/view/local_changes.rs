@@ -398,6 +398,21 @@ impl<'a> LocalChangesView<'a> {
         self.tx.send(AppEvent::RunExternal(command));
     }
 
+    // See `LocalChangesState::click_message`.
+    pub fn click_message(&mut self, x: u16, y: u16) {
+        self.local_changes_state.click_message(x, y);
+    }
+
+    // See `LocalChangesState::drag_message`.
+    pub fn drag_message(&mut self, x: u16, y: u16) {
+        self.local_changes_state.drag_message(x, y);
+    }
+
+    // See `LocalChangesState::selected_message`.
+    pub fn selected_message(&self) -> Option<String> {
+        self.local_changes_state.selected_message()
+    }
+
     pub fn is_typing_message(&self) -> bool {
         self.local_changes_state.is_editing()
     }

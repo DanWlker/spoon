@@ -109,6 +109,74 @@ const LAUNCH_FETCH_TIMEOUT: Duration = Duration::from_secs(300);
 // as a double press runs the command right away.
 const QUICK_RUN_DELAY: Duration = Duration::from_millis(200);
 
+// What the app is made from: at the start, with the older commits loading when it shows the newest
+// only, see `load_whole`; or again, from its shell and what its view showed.
+pub enum Before {
+    Start(Option<WholeLoad>),
+    App(Box<AppShell>, Box<RefreshViewContext>),
+}
+
+// The whole history loading since the start, while the app shows the newest commits.
+#[derive(Debug)]
+pub struct WholeLoad {
+    started: Instant,
+    cancel: Cancel,
+}
+
+impl WholeLoad {
+    // Loads all of the repository of `options` on another thread, for the app to land as it does a
+    // reload, see `App::land_reload`: sent as the first of them.
+    pub fn start(options: LoadOptions, tx: Sender) -> Self {
+        let cancel = Cancel::default();
+        let started = Instant::now();
+        spawn_load(
+            options,
+            None,
+            Default::default(),
+            None,
+            0,
+            cancel.clone(),
+            tx,
+        );
+        WholeLoad { started, cancel }
+    }
+
+    // No longer needed, there being no more commits than the app shows.
+    pub fn stop(self) {
+        self.cancel.cancel();
+    }
+}
+
+// Loads the repository and lays its graph out on another thread, see `load_laid_out`, sending the
+// result as the reload `generation`.
+fn spawn_load(
+    options: LoadOptions,
+    revisions: Option<Vec<String>>,
+    folded: FxHashSet<CommitHash>,
+    before: Option<Arc<Repository>>,
+    generation: u64,
+    cancel: Cancel,
+    tx: Sender,
+) {
+    std::thread::spawn(move || {
+        let spinning = spin(tx.clone());
+        let revisions = revisions.as_deref();
+        let result = load_laid_out(&options, revisions, &folded, before.as_deref(), &cancel)
+            .map(|(loaded, layout)| Box::new(Reloaded { loaded, layout }))
+            .map_err(|error| ReloadFailed {
+                error,
+                refs_snapshot: before
+                    .as_ref()
+                    .and_then(|before| refs_snapshot(before.path(), before.git_files()).ok()),
+            });
+        // maybe the last of it, freed here, off the thread drawing
+        drop(before);
+        drop(spinning);
+        // the app may have quit meanwhile
+        tx.try_send(AppEvent::Reloaded { generation, result });
+    });
+}
+
 pub enum Ret {
     Quit,
     // the repository reloaded in the background, to show the view of the context again on, see
@@ -212,6 +280,8 @@ enum Press {
     Thumb(ThumbDrag),
     // the rows of a panel, picked as the pointer moves over them, see `App::handle_gesture`
     Rows(Target),
+    // the text of the commit message, selected up to the pointer, see `App::drag_message`
+    Message,
 }
 
 // A scrollbar's thumb being dragged from the line `from`, its panel showing from `shown` since.
@@ -257,7 +327,7 @@ pub struct AppShell {
     // a check of the refs or the files came while reloading was paused, see `handle_event`
     missed_check: bool,
     reload: Option<PendingReload>,
-    // counts the reloads asked for, see `PendingReload`
+    // counts the reloads asked for after the load at the start, see `PendingReload`
     reload_generation: u64,
     // the blame or timeline opening, see `App::open_window`
     opening: Option<Opening>,
@@ -580,14 +650,13 @@ impl<'a> App<'a> {
         launch: Launch,
         ctx: Rc<AppContext>,
         ec: &'a EventController,
-        // the shell and view of the app before the repository was reloaded
-        refresh: Option<(AppShell, Box<RefreshViewContext>)>,
+        before: Before,
     ) -> Self {
         // what the app before the reload drew is not what this one shows
         ctx.layout.borrow_mut().clear_hits();
-        let (shell, refresh_view_context) = match refresh {
-            Some((shell, context)) => (Some(shell), Some(*context)),
-            None => (None, None),
+        let (shell, refresh_view_context, whole) = match before {
+            Before::App(shell, context) => (Some(*shell), Some(*context), None),
+            Before::Start(whole) => (None, None, whole),
         };
         let graph = graph_image_manager.graph();
         // kept past the move of the manager into the commit list below; with the newest commits only,
@@ -721,14 +790,18 @@ impl<'a> App<'a> {
                 if launch.fetch && !repository.remotes().is_empty() {
                     app.fetch_on_launch();
                 }
-                if repository.is_newest_only() {
+                let context = app.view.refresh_context();
+                if let Some((WholeLoad { started, cancel }, context)) = whole.zip(context) {
+                    app.shell.reload = Some(PendingReload {
+                        started,
+                        generation: app.shell.reload_generation,
+                        restore: Restore::Current(Box::new(context)),
+                        cancel,
+                    });
                     // checked out on an older commit, selected once it is loaded
                     if let InitialSelection::Head = launch.selection {
                         let head = repository.head_commit();
                         app.shell.reveal = head.filter(|head| repository.commit(head).is_none());
-                    }
-                    if let Some(context) = app.view.refresh_context() {
-                        app.start_reload(Restore::Current(Box::new(context)));
                     }
                 }
             }
@@ -3091,7 +3164,7 @@ impl App<'_> {
                 MouseEventKind::Down(_) => self.shell.press = Some(Press::Border(Cell { x, y })),
                 MouseEventKind::Up(_) => {
                     if let Some(Press::Border(at)) = self.shell.press.take() {
-                        if self.end_typing() {
+                        if !self.click_message(at) && self.end_typing() {
                             self.point(at, OnPicks::Keep);
                         }
                     }
@@ -3205,9 +3278,12 @@ impl App<'_> {
             self.menu_gesture(gesture);
             return;
         }
+        if self.drag_message(gesture) {
+            return;
+        }
         if self.is_typing() {
             let message = self.view.is_typing_message();
-            // in the commit message, a click on a box types there
+            // in the commit message, a click on it types there
             if let Gesture::Click(at) | Gesture::DoubleClick(at) = gesture {
                 if message && self.click_message(at) {
                     return;
@@ -3338,16 +3414,44 @@ impl App<'_> {
         }
     }
 
-    // Types in the box of the commit message at `at`, as space does there; returns whether one
-    // is there.
+    // Types in the box of the commit message at `at`, its border included, as space does there, the
+    // caret where clicked on its text; returns whether one is there.
     fn click_message(&mut self, at: Cell) -> bool {
         let hit = self.ctx.layout.borrow().hit(at.x, at.y);
-        let message = |hit: &Hit| matches!(hit.target, Target::Commit(_)) && !hit.border;
+        let message = |hit: &Hit| matches!(hit.target, Target::Commit(_));
         let Some(hit) = hit.filter(message) else {
             return false;
         };
         if self.point_hit(hit, OnPicks::Keep) {
+            if let View::LocalChanges(view) = &mut self.view {
+                view.click_message(at.x, at.y);
+            }
             self.run_event(UserEvent::Select);
+        }
+        true
+    }
+
+    // A drag from the commit message selects its text, which is copied once released and stays
+    // selected, to type over or delete; returns whether the gesture is part of one.
+    fn drag_message(&mut self, gesture: Gesture) -> bool {
+        let dragging = matches!(self.shell.press, Some(Press::Message));
+        let to = match gesture {
+            Gesture::DragStart { from, to } if self.click_message(from) => {
+                self.shell.press = Some(Press::Message);
+                to
+            }
+            Gesture::DragTo(to) | Gesture::DragEnd(to) if dragging => to,
+            _ => return false,
+        };
+        let View::LocalChanges(view) = &mut self.view else {
+            return true;
+        };
+        view.drag_message(to.x, to.y);
+        if let Gesture::DragEnd(_) = gesture {
+            self.shell.press = None;
+            if let Some(text) = view.selected_message() {
+                self.copy_to_clipboard("selected text".into(), text);
+            }
         }
         true
     }
@@ -3749,26 +3853,15 @@ impl App<'_> {
             restore,
             cancel: cancel.clone(),
         });
-        let options = self.load_options.clone();
-        let revisions = self.shell.graph_revisions();
-        let folded = self.shell.folded_merges.clone();
-        let before = Arc::clone(self.repository);
-        let tx = self.ec.sender();
-        std::thread::spawn(move || {
-            let spinning = spin(tx.clone());
-            let revisions = revisions.as_deref();
-            let result = load_laid_out(&options, revisions, &folded, Some(&before), &cancel)
-                .map(|(loaded, layout)| Box::new(Reloaded { loaded, layout }))
-                .map_err(|error| ReloadFailed {
-                    error,
-                    refs_snapshot: refs_snapshot(before.path(), before.git_files()).ok(),
-                });
-            // maybe the last of it, freed here, off the thread drawing
-            drop(before);
-            drop(spinning);
-            // the app may have quit meanwhile
-            tx.try_send(AppEvent::Reloaded { generation, result });
-        });
+        spawn_load(
+            self.load_options.clone(),
+            self.shell.graph_revisions(),
+            self.shell.folded_merges.clone(),
+            Some(Arc::clone(self.repository)),
+            generation,
+            cancel,
+            self.ec.sender(),
+        );
     }
 
     // The app to make again on the repository reloaded, see `start_reload`; None for the result of

@@ -191,6 +191,12 @@ impl LocalChangesState<'_> {
         let Focus::Typing(field) = self.focus() else {
             return;
         };
+        if matches!(key.code, KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab)
+            || (key.code, field) == (KeyCode::Enter, CommitField::Summary)
+        {
+            // leaving the box
+            self.draft.field_mut(field).deselect();
+        }
         match (key.code, field) {
             (KeyCode::Esc, _) => self.chosen = Focus::Commit(field),
             (KeyCode::Tab | KeyCode::BackTab, CommitField::Summary)
@@ -201,6 +207,30 @@ impl LocalChangesState<'_> {
                 self.chosen = Focus::Typing(CommitField::Summary);
             }
             (_, field) => self.draft.field_mut(field).handle_key(key),
+        }
+    }
+
+    // The mouse clicked the cell (`x`, `y`) of the message box selected, moving the caret there.
+    pub fn click_message(&mut self, x: u16, y: u16) {
+        self.draft.summary.deselect();
+        self.draft.description.deselect();
+        if let Some(field) = self.commit_field() {
+            self.draft.field_mut(field).click(x, y);
+        }
+    }
+
+    // The mouse dragged from the text clicked to the cell (`x`, `y`), selecting up to there.
+    pub fn drag_message(&mut self, x: u16, y: u16) {
+        if let Some(field) = self.commit_field() {
+            self.draft.field_mut(field).drag_to(x, y);
+        }
+    }
+
+    // The text selected in the message box typed in.
+    pub fn selected_message(&self) -> Option<String> {
+        match self.commit_field()? {
+            CommitField::Summary => self.draft.summary.selected(),
+            CommitField::Description => self.draft.description.selected(),
         }
     }
 
@@ -533,8 +563,18 @@ impl LocalChangesPanel<'_> {
         let warnings: Vec<&str> = amending.into_iter().chain(doing).collect();
         let title = warned_panel_title("[3] Commit", &warnings, [], focused, theme);
         let text_area = render_panel(buf, area, title, focused, theme);
-        let summary = Target::Commit(CommitField::Summary);
-        self.ctx.layout.borrow_mut().frame(summary, area);
+        // a click anywhere on the panel types in it: in the summary down to its row, else in the
+        // description, when it shows
+        let top = match text_area.height {
+            0..=2 => area.height,
+            _ => text_area.y + 1 - area.y,
+        };
+        let [summary, description] =
+            Layout::vertical([Constraint::Length(top), Constraint::Min(0)]).areas(area);
+        let mut layout = self.ctx.layout.borrow_mut();
+        layout.frame(Target::Commit(CommitField::Summary), summary);
+        layout.frame(Target::Commit(CommitField::Description), description);
+        drop(layout);
         self.render_message(state, text_area, buf);
         // for the mouse, as the commit key; dimmed with nothing to commit
         let style = if state.can_commit() {
@@ -619,7 +659,8 @@ impl LocalChangesPanel<'_> {
                     CommitField::Description => Lines::Wrapped,
                 };
                 let style = Style::default().fg(theme.fg);
-                text.render(box_area, buf, style, caret, lines);
+                let selected = Style::default().bg(theme.list_selected_bg);
+                text.render(box_area, buf, style, selected, caret, lines);
             }
             let focused = self.focused && state.is_commit_focused();
             if focused && selected == Some(field) && box_area.height > 0 && area.x > 0 {

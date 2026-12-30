@@ -127,6 +127,10 @@ const FILES_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 // than a screen or two shows, and as quick to load as fewer.
 const NEWEST_COMMITS: usize = 1000;
 
+// How long the newest commits load before the others start loading beside them: a small repository
+// is loaded by then, and never loads twice.
+const WHOLE_LOAD_AFTER: std::time::Duration = std::time::Duration::from_millis(100);
+
 // The error in words, like toml's naming the line of the config, not as Rust's `Debug` shows it.
 fn main() -> std::process::ExitCode {
     match run() {
@@ -230,7 +234,7 @@ fn run() -> Result<()> {
         ratatui::crossterm::event::EnableMouseCapture,
         ratatui::crossterm::event::EnableBracketedPaste
     );
-    let Some((repository, layout)) = loader.load_showing(&ctx, &ec, &mut terminal)? else {
+    let Some((repository, layout, whole)) = loader.load_showing(&ctx, &ec, &mut terminal)? else {
         return Ok(());
     };
     // loaded again in the background by the app, which hands it over, see `Ret::Reload`
@@ -243,7 +247,7 @@ fn run() -> Result<()> {
         FILES_INTERVAL,
     ));
     let mut restart = Restart {
-        before: None,
+        before: app::Before::Start(whole),
         layout,
         images: None,
         cells: CellWidth::Fit,
@@ -276,7 +280,7 @@ fn run() -> Result<()> {
             Ok(Ok(None)) => break Ok(()),
             Ok(Ok(Some((shell, context, layout, reloaded, images)))) => {
                 restart = Restart {
-                    before: Some((shell, context)),
+                    before: app::Before::App(Box::new(shell), context),
                     layout: *layout,
                     images,
                     cells: CellWidth::after(&repository),
@@ -295,10 +299,9 @@ fn run() -> Result<()> {
     ret.and(kept.map_err(Into::into))
 }
 
-// How the app is made again: as it was before, its shell and what its view showed (None when it
-// starts), with the graph laid out on the thread loading the repository or folding a merge.
+// How the app is made: at the start or as it was before, with the graph laid out on the thread loading the repository or folding a merge.
 struct Restart {
-    before: Option<(app::AppShell, Box<view::RefreshViewContext>)>,
+    before: app::Before,
     layout: graph::GraphLayout,
     // the graph images of the app before, see `Ret::Regraph`
     images: Option<graph::GraphImages>,
@@ -339,7 +342,7 @@ struct Loader {
 
 impl Loader {
     // Loads the repository the app starts with, its newest commits, and lays its graph out, as work
-    // to run on another thread; the app loads the others in the background after.
+    // to run on another thread; all of them load beside it, see `load_whole`.
     fn load_work(
         &self,
     ) -> impl FnOnce() -> std::result::Result<(git::Repository, graph::GraphLayout), String> + Send
@@ -357,24 +360,46 @@ impl Loader {
         }
     }
 
+    // Loads all the commits in the background, for the app to show once there; None when the newest
+    // are all there is to load.
+    fn load_whole(&self, ec: &event::EventController) -> Option<app::WholeLoad> {
+        let more = self.options.max_count.is_none_or(|max| max > self.newest);
+        more.then(|| app::WholeLoad::start(self.options.clone(), ec.sender()))
+    }
+
     // `load_work` on another thread, saying so on the screen once it takes long (see
-    // `shows_loading`), blank before; None when quit before.
+    // `shows_loading`), blank before, with the whole history still loading when that shows the
+    // newest commits only; None when quit before.
     fn load_showing(
         &self,
         ctx: &context::AppContext,
         ec: &event::EventController,
         terminal: &mut ratatui::DefaultTerminal,
-    ) -> Result<Option<(git::Repository, graph::GraphLayout)>> {
+    ) -> Result<Option<(git::Repository, graph::GraphLayout, Option<app::WholeLoad>)>> {
         // dropped only by quitting, which ends the work with the app
         let work = self.load_work();
         let job = background::Job::read(ec.sender(), move |_| work());
         let path = std::fs::canonicalize(&self.options.path).unwrap_or(self.options.path.clone());
         let message = format!("Loading {}…", path.display());
+        let whole_due = job.started() + WHOLE_LOAD_AFTER;
+        let mut whole = None;
+        // the whole history loaded first, for the app to land
+        let mut landed = None;
         loop {
             if let Some(loaded) = job.try_take() {
-                return Ok(Some(loaded?));
+                let (repository, layout) = loaded?;
+                if repository.is_newest_only() {
+                    whole = whole.or_else(|| self.load_whole(ec));
+                    landed.into_iter().for_each(|event| ec.send(event));
+                } else if let Some(whole) = whole.take() {
+                    whole.stop();
+                }
+                return Ok(Some((repository, layout, whole)));
             }
             let drawn = std::time::Instant::now();
+            if whole.is_none() && drawn >= whole_due {
+                whole = self.load_whole(ec);
+            }
             terminal.draw(|f| {
                 if !background::shows_loading(job.started()) {
                     return;
@@ -386,20 +411,25 @@ impl Loader {
                 f.render_widget(ratatui::widgets::Paragraph::new(line).centered(), row);
             })?;
             // woken up to say it is loading once it takes long
-            let event = match background::next_shown(drawn) {
+            let due = (whole.is_none() && drawn < whole_due).then_some(whole_due);
+            let event = match background::next_shown(drawn).into_iter().chain(due).min() {
                 Some(at) => {
                     ec.recv_timeout(at.saturating_duration_since(std::time::Instant::now()))
                 }
                 None => Some(ec.recv()),
             };
-            if let Some(event::AppEvent::Key(key)) = event {
-                let quits = matches!(
-                    ctx.keybind.event_in(keybind::Scope::Global, &key),
-                    Some(keybind::UserEvent::Quit | keybind::UserEvent::ForceQuit)
-                );
-                if quits {
-                    return Ok(None);
+            match event {
+                Some(event::AppEvent::Key(key)) => {
+                    let quits = matches!(
+                        ctx.keybind.event_in(keybind::Scope::Global, &key),
+                        Some(keybind::UserEvent::Quit | keybind::UserEvent::ForceQuit)
+                    );
+                    if quits {
+                        return Ok(None);
+                    }
                 }
+                Some(event @ event::AppEvent::Reloaded { .. }) => landed = Some(event),
+                _ => {}
             }
         }
     }
@@ -416,7 +446,7 @@ impl Loader {
         run: impl FnOnce(App) -> R,
     ) -> Result<R> {
         let Restart {
-            before: refresh,
+            before,
             layout,
             images,
             cells,
@@ -448,7 +478,7 @@ impl Loader {
             self.launch,
             ctx.clone(),
             ec,
-            refresh,
+            before,
         );
         Ok(run(app))
     }

@@ -13,7 +13,7 @@ For a list of supported terminal emulators and compatible environments, see [Com
 
 The newest 1000 commits show first, and the others load while you use them. Loading reads every commit of the branches, remote branches and tags. Some git settings make big repositories faster; spoon doesn't turn them on itself, as they write to the repository.
 
-- **A commit-graph file**, an index of the history. In a repository of 543,000 commits, spoon shows the newest in 0.8 s with one and 3.2 s without, and has them all in 3.5 s and 8.5 s; it takes 4 s and 32 MB to write:
+- **A commit-graph file**, an index of the history. In a repository of 543,000 commits, spoon shows the newest in 0.9 s with one and 3.2 s without, and has them all in 2.9 s and 5.3 s; it takes 4 s and 32 MB to write:
 
   ```sh
   $ git commit-graph write --reachable
