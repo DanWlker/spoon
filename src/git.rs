@@ -12,6 +12,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 mod conflict;
 mod diff;
+mod encoding;
 mod history;
 mod load;
 mod local_changes;
@@ -907,13 +908,28 @@ impl RemoteInfo {
     }
 
     // Where `branch` is pushed by the config, else its `default_remote`.
-    // shortcut: a URL there, in place of a remote's name, is left out, as the popup lists remotes
     pub fn push_remote(&self, branch: &str) -> Option<&String> {
-        self.push_remotes
-            .get(branch)
-            .or(self.push_default_remote.as_ref())
+        self.push_setting(branch)
+            .map(|(_, remote)| remote)
             .filter(|remote| self.remotes.contains(remote))
             .or_else(|| self.default_remote(Some(branch)))
+    }
+
+    // The setting saying where `branch` is pushed, when it isn't one of the remotes: a URL, or the
+    // name of one removed.
+    pub fn push_elsewhere(&self, branch: &str) -> Option<String> {
+        self.push_setting(branch)
+            .filter(|(_, remote)| !self.remotes.contains(remote))
+            .map(|(key, _)| key)
+    }
+
+    fn push_setting(&self, branch: &str) -> Option<(String, &String)> {
+        let own = self.push_remotes.get(branch);
+        own.map(|remote| (format!("branch.{branch}.pushRemote"), remote))
+            .or_else(|| {
+                let remote = self.push_default_remote.as_ref()?;
+                Some(("remote.pushDefault".into(), remote))
+            })
     }
 
     // Whether pulling stashes local changes by default, by the config of how it pulls.

@@ -14,8 +14,10 @@ use std::{
 use jiff::ZonedDateTime;
 
 use super::{
-    load::current_branch, local_changes::hides_untracked, CommitHash, GitFile, GitFiles, Head,
-    Operation, PushTo, Repository,
+    encoding::{decode_message, encode_message},
+    load::current_branch,
+    local_changes::hides_untracked,
+    CommitHash, GitFile, GitFiles, Head, Operation, PushTo, Repository,
 };
 use crate::background::Cancel;
 
@@ -65,7 +67,8 @@ impl WorkTree {
                 .args(args.iter().map(|a| git_arg(a)))
                 .current_dir(&self.path),
             args,
-            stdin,
+            // a patch from git with its bytes as they were, see `text_from_git`
+            stdin.map(git_bytes).as_deref(),
             None,
         )
     }
@@ -80,7 +83,7 @@ impl Repository {
     // The commit message git prepared for the operation in progress, without its comment lines.
     // With the files git lists as conflicted, which it comments out, under "Conflicts:".
     pub fn prepared_message(&self) -> Option<String> {
-        let content = self.files.read(GitFile::MergeMsg)?;
+        let content = decode_message(&self.path, &self.files.read(GitFile::MergeMsg)?);
         let starts = self.comment_starts(&content);
         let message = without_comments(&content, &starts)?;
         fn comment<'l>(line: &'l str, starts: &[String]) -> Option<&'l str> {
@@ -101,15 +104,17 @@ impl Repository {
     }
 
     // What git starts the comment lines of `content`, a message it prepared, with:
-    // core.commentString, else core.commentChar, else "#". With "auto" it takes the first of its
+    // core.commentString or core.commentChar, two names of one setting, the last one read winning,
+    // else "#". With "auto" it takes the first of its
     // candidates no line of the message starts with, the others starting lines of the message:
     // the one starting its "Conflicts:" line, the only comment it writes in these, else none.
     fn comment_starts(&self, content: &str) -> Vec<String> {
-        let get = |key| {
-            let value = git_output(&self.path, &["config", "--get", key]).ok()?;
-            Some(value.trim_end_matches('\n').to_string()).filter(|v| !v.is_empty())
-        };
-        match get("core.commentString").or_else(|| get("core.commentChar")) {
+        let pattern = r"^core\.comment(char|string)$";
+        let set = git_output(&self.path, &["config", "-z", "--get-regexp", pattern]);
+        let set = set.unwrap_or_default();
+        let last = set.split_terminator('\0').next_back();
+        let start = last.and_then(|entry| Some(entry.split_once('\n')?.1.to_string()));
+        match start.filter(|start| !start.is_empty()) {
             None => vec!["#".into()],
             Some(auto) if auto == "auto" => "#;@!$%^&|:"
                 .chars()
@@ -123,7 +128,7 @@ impl Repository {
 
     // The message `git merge --squash` prepared, until the squash is committed.
     pub fn squash_message(&self) -> Option<String> {
-        let content = self.files.read(GitFile::SquashMsg)?;
+        let content = decode_message(&self.path, &self.files.read(GitFile::SquashMsg)?);
         without_comments(&content, &self.comment_starts(&content))
     }
 
@@ -139,7 +144,7 @@ impl Repository {
         let file = get(&["--type=path", "--get", "commit.template"])?;
         // a path in it is from the top of the work tree
         let content = std::fs::read(work_path(&self.path, file.trim_end_matches('\n'))).ok()?;
-        let message = text_from_git(&content);
+        let message = decode_message(&self.path, &content);
         let cleanup = get(&["--get", "commit.cleanup"]).unwrap_or_default();
         let hints = match cleanup.trim() {
             // git keeps the comments with these
@@ -721,8 +726,16 @@ fn run_task_step(
     input: Option<&str>,
     task: &GitTask,
 ) -> std::result::Result<(), String> {
-    let args = args.argv();
+    let input = match (args.command, input) {
+        (GitCommand::Commit, Some(message)) => Some(encode_message(path, message)?),
+        (_, input) => input.map(|input| git_bytes(input).into_owned()),
+    };
     let mut cmd = git_command();
+    if args.command == GitCommand::Stash {
+        // `git stash list` shows the message as it was given, so it can't be in another encoding
+        cmd.args(["-c", "i18n.commitEncoding=UTF-8"]);
+    }
+    let args = args.argv();
     cmd.args(args.iter().map(|a| git_arg(a)))
         .current_dir(path)
         .env("GIT_EDITOR", "true")
@@ -731,7 +744,7 @@ fn run_task_step(
     if task.is_remote() {
         connect_without_prompts(&mut cmd, path);
     }
-    run_logged(&mut cmd, &args, input, task.timeout)
+    run_logged(&mut cmd, &args, input.as_deref(), task.timeout)
 }
 
 // Has `cmd`, talking to a remote, fail where git or ssh would ask for a password.
@@ -750,7 +763,7 @@ pub(super) fn connect_without_prompts(cmd: &mut Command, path: &Path) {
 pub(super) fn run_logged(
     cmd: &mut Command,
     args: &[impl AsRef<str>],
-    input: Option<&str>,
+    input: Option<&[u8]>,
     timeout: Option<Duration>,
 ) -> std::result::Result<(), String> {
     let name = args.first().map_or("", |a| a.as_ref());
@@ -773,8 +786,7 @@ pub(super) fn run_logged(
         use std::io::Write;
         // closed once written, so git can finish
         let mut stdin = child.stdin.take().expect("stdin is piped");
-        // a patch or a message from git with its bytes as they were, see `text_from_git`
-        match stdin.write_all(&git_bytes(input)) {
+        match stdin.write_all(input) {
             // git stopped before reading it, like on a failing hook: its output says why
             Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
             result => result.map_err(command_error)?,
@@ -900,6 +912,8 @@ pub fn git_command() -> Command {
     cmd.args(["-c", "log.showSignature=false"])
         // a file's first commit left out of its history, and submodule diffs that aren't patches
         .args(["-c", "log.showRoot=true", "-c", "diff.submodule=short"])
+        // the messages and names are read as UTF-8, whatever git would print them in
+        .args(["-c", "i18n.logOutputEncoding=UTF-8"])
         .env("GIT_OPTIONAL_LOCKS", "0")
         // the errors shown are found by how they start, see `run_logged`
         .env("LANGUAGE", "en");
@@ -1679,6 +1693,26 @@ mod tests {
             git(&["stash", "list", "--format=%s"]),
             "On main: spoon: Merging\n"
         );
+    }
+
+    // Set both, git takes the last one it reads.
+    #[test]
+    fn test_comment_start_is_the_last_one_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        crate::test_support::git::GitRepository::new(path).init();
+        let repository = Repository::load(path, Default::default(), None).unwrap();
+        let set = |key: &str, value: &str| {
+            git_output(path, &["config", key, value]).unwrap();
+        };
+        assert_eq!(repository.comment_starts(""), ["#"]);
+        set("core.commentString", "//");
+        assert_eq!(repository.comment_starts(""), ["//"]);
+        set("core.commentChar", ";");
+        assert_eq!(repository.comment_starts(""), [";"]);
+        git_output(path, &["config", "--unset", "core.commentString"]).unwrap();
+        set("core.commentString", "//");
+        assert_eq!(repository.comment_starts(""), ["//"]);
     }
 
     // The comments git writes in MERGE_MSG start with core.commentChar: with another than "#"

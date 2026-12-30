@@ -3379,14 +3379,22 @@ impl GitDialog {
             {
                 Some("Changes to tracked files are lost, untracked files are kept.")
             }
-            DialogKind::Push { fields, .. } => match self.push_lines() {
-                Some((_, warning)) => return warning,
-                // until they are read
-                None if self.checked(fields.force) => {
-                    Some("Commits only on the remote branch are lost.")
-                }
-                None => None,
-            },
+            DialogKind::Push { info, fields } => {
+                let elsewhere = info.push_elsewhere(&self.pick_value(fields.local_branch));
+                let elsewhere = elsewhere.map(|key| {
+                    format!("`git push` goes to {key}, which isn't one of these remotes.")
+                });
+                let lost = match self.push_lines() {
+                    Some((_, warning)) => warning,
+                    // until they are read
+                    None if self.checked(fields.force) => {
+                        Some("Commits only on the remote branch are lost.".into())
+                    }
+                    None => None,
+                };
+                let warnings: Vec<String> = elsewhere.into_iter().chain(lost).collect();
+                return (!warnings.is_empty()).then(|| warnings.join("\n"));
+            }
             DialogKind::ResetFile { changes, .. } => Some(if changes.len() == 1 {
                 "Its local changes are lost."
             } else {
@@ -5170,9 +5178,15 @@ mod tests {
         own.push_default_remote = Some("origin".into());
         own.push_remotes.insert("main".into(), "fork".into());
         assert_eq!(pushes(own), to_fork);
-        // gone, or a URL
+        // gone, or a URL: the popup says git would push there, for the branches it applies to
         let mut gone = info();
-        gone.push_default_remote = Some("gone".into());
+        gone.push_default_remote = Some("git@host:me/repo".into());
+        gone.push_remotes.insert("topic".into(), "fork".into());
+        let mut dialog = GitDialog::remote(RemoteAction::Push, gone.clone()).unwrap();
+        let warning = dialog.warning().unwrap();
+        assert!(warning.contains("goes to remote.pushDefault,"), "{warning}");
+        press(&mut dialog, UserEvent::NavigateRight);
+        assert_eq!(dialog.warning(), None);
         assert_eq!(pushes(gone), "push origin refs/heads/main:refs/heads/main");
 
         let mut other_name = info();

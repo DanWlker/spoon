@@ -361,9 +361,9 @@ impl GitFiles {
         self.path(file).exists()
     }
 
-    // Its text, None when there is none.
-    pub fn read(&self, file: GitFile) -> Option<String> {
-        std::fs::read_to_string(self.path(file)).ok()
+    // Its bytes, None when there is none.
+    pub fn read(&self, file: GitFile) -> Option<Vec<u8>> {
+        std::fs::read(self.path(file)).ok()
     }
 
     // The operation stopped now, see `Repository::operation_in_progress` for the one loaded.
@@ -1027,6 +1027,30 @@ mod tests {
                 hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
                 "{hash:?}"
             );
+        }
+    }
+
+    // Messages and names are read as UTF-8 where the config prints them in another encoding: `é`
+    // was shown as an unknown character. `i18n.commitEncoding` is the default of the other.
+    #[test]
+    fn test_load_with_another_output_encoding() {
+        use crate::test_support::git::{git, GitRepository};
+
+        for key in ["i18n.logOutputEncoding", "i18n.commitEncoding"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path();
+            let repo = GitRepository::new(path);
+            repo.init();
+            git(path, &["config", "user.name", "Zoé"]);
+            git(path, &["commit", "-q", "--allow-empty", "-m", "café"]);
+            git(path, &["config", key, "latin1"]);
+            let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
+            let head = repository
+                .commit(&repository.head_commit().unwrap())
+                .unwrap();
+            assert_eq!(head.subject, "café", "{key}");
+            assert_eq!(head.author_name, "Zoé", "{key}");
+            assert_eq!(repository.head_commit_message().unwrap(), "café", "{key}");
         }
     }
 
