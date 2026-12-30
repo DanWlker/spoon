@@ -11,6 +11,7 @@ mod external;
 mod git;
 mod graph;
 mod graph_commands;
+mod kept_message;
 mod keybind;
 mod keys;
 mod layout;
@@ -196,7 +197,8 @@ fn run() -> Result<()> {
         layout: Default::default(),
         wrap: Default::default(),
         diff_layout: Default::default(),
-        diff_context: std::cell::Cell::new(crate::git::DEFAULT_DIFF_CONTEXT),
+        diff_options: Default::default(),
+        state_dir: config::state_dir(),
         search_options,
         pasting: Default::default(),
         now: std::time::Instant::now,
@@ -243,11 +245,16 @@ fn run() -> Result<()> {
         images: None,
     };
 
+    // of the message typed, as the app quits, said once the terminal is given back
+    let mut kept = Ok(());
     let ret = loop {
         let size = ratatui::crossterm::terminal::size()?;
         let ran = loader.with_app(&repository, size, &ctx, &ec, restart, |mut app| {
             app.run(&mut terminal).map(|ret| match ret {
-                Ret::Quit => None,
+                Ret::Quit => {
+                    kept = app.keep_message();
+                    None
+                }
                 Ret::Reload {
                     context,
                     repository,
@@ -280,7 +287,7 @@ fn run() -> Result<()> {
     };
 
     drop(terminal_guard);
-    ret
+    ret.and(kept.map_err(Into::into))
 }
 
 // How the app is made again: as it was before, its shell and what its view showed (None when it

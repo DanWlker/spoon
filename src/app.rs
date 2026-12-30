@@ -31,13 +31,14 @@ use crate::{
     git::{
         read_head_commit, refs_snapshot, run_task, AfterTask, CommitHash, FileBlameResult,
         FileHistoryResult, FileRevision, FilesSnapshot, GitCommand, GitTask, Head, LoadOptions,
-        Loaded, NamedRef, RemoteBranch, RemoteInfo, Repository, Rev, RunningTask,
+        Loaded, NamedRef, PushRefusal, RemoteBranch, RemoteInfo, Repository, Rev, RunningTask,
     },
     graph::{merges_hiding, Fold, GraphImageManager, GraphImages, GraphLayout},
     graph_commands::{
         branches_at, commit_command_works, graph_command, moves_head, ref_graph_command, Compare,
         GraphCommand,
     },
+    kept_message,
     keybind::{keys_to_string, KeyHint, Scope, SequenceMatch, UserEvent},
     keys::{register_moving_keys, Availability, KeyList, Keys},
     layout::{fit_size, Closes, Direction, Edge, Hit, Panel, RowMap, Size, Target, Thumb},
@@ -404,6 +405,14 @@ impl Loads for FileWindow {
 }
 
 impl FileWindow {
+    // Loads what it shows again, once the diffs are shown otherwise.
+    fn reload(&mut self, repository: &Repository) {
+        match self {
+            FileWindow::Blame(blame) => blame.reload(),
+            FileWindow::Timeline(timeline) => timeline.reload_diff(repository),
+        }
+    }
+
     // While a search is typed, keys go to it as they are.
     fn is_typing(&self) -> bool {
         on_window!(self, w => w.is_typing())
@@ -634,7 +643,11 @@ impl<'a> App<'a> {
                     sidebar
                 },
                 sidebar_mode: SidebarMode::Shown,
-                parked_local_changes: None,
+                parked_local_changes: ctx
+                    .state_dir
+                    .as_ref()
+                    .and_then(|dir| kept_message::read(dir, repository.path()))
+                    .map(|message| LocalChangesSnapshot::with_message(&message)),
                 parked_details: None,
                 detail_tree_views: TreeViews {
                     changes: TreeView::Tree,
@@ -666,7 +679,7 @@ impl<'a> App<'a> {
             .retain(|h| repository.commit(h).is_some());
         shell
             .sidebar
-            .set_tracking(repository.branch_tracking().clone());
+            .set_branches(repository.local_branches().clone());
 
         let mut app = Self {
             repository,
@@ -732,6 +745,19 @@ impl<'a> App<'a> {
 }
 
 impl App<'_> {
+    // Keeps the message typed and not committed for the next start, as the app quits.
+    pub fn keep_message(&self) -> io::Result<()> {
+        let Some(state_dir) = &self.ctx.state_dir else {
+            return Ok(());
+        };
+        let snapshot = match &self.view {
+            View::LocalChanges(view) => Some(view.context()),
+            _ => self.shell.parked_local_changes.clone(),
+        };
+        let message = snapshot.and_then(|page| page.commit_draft.typed_message());
+        kept_message::keep(state_dir, self.repository.path(), message.as_deref())
+    }
+
     // What is kept of the app when the repository is reloaded.
     pub fn into_shell(self) -> AppShell {
         self.shell
@@ -856,8 +882,12 @@ impl App<'_> {
                 self.run_external(&command);
             }
             AppEvent::StartTask(task) => self.start_task(task),
-            AppEvent::TaskFinished { id, result } => {
-                if self.finish_task(id, result) {
+            AppEvent::TaskFinished {
+                id,
+                result,
+                refusal,
+            } => {
+                if self.finish_task(id, result, refusal) {
                     self.ec.send(AppEvent::Quit);
                 }
             }
@@ -890,7 +920,11 @@ impl App<'_> {
             // window opens once the blame, or the commit to show, is loaded on another thread, see
             // `open_window`
             AppEvent::OpenBlame { commit, path, line } => {
-                let work = self.repository.file_blame_work(&commit, &path);
+                let work = self.repository.file_blame_work(
+                    &commit,
+                    &path,
+                    self.ctx.diff_options.get().whitespace,
+                );
                 let job = Job::read(self.ec.sender(), work);
                 let work = self.repository.file_history_work(&commit, &path);
                 let history = Job::read(self.ec.sender(), work);
@@ -1040,6 +1074,10 @@ impl App<'_> {
         self.view.update_layout(view_area);
         self.view.prepare_graph_uploads();
         self.open_window();
+        if let Some(popup) = self.shell.dialog.as_mut() {
+            let path = self.repository.path();
+            popup.dialog.look_up(path, || self.ec.sender());
+        }
         // the keys pressed before the conflicts showed don't confirm past them
         let warned = self
             .shell
@@ -1118,7 +1156,7 @@ impl App<'_> {
         let checking = shell
             .dialog
             .as_ref()
-            .is_some_and(|p| p.dialog.is_checking_conflicts());
+            .is_some_and(|p| p.dialog.is_checking_conflicts() || p.dialog.is_looking_up());
         window
             || checking
             || shell.opening.is_some()
@@ -1705,6 +1743,12 @@ impl App<'_> {
             "Wrap the long lines of the diffs and file previews, or not",
         )
         .when(page_or_window);
+        k.add(
+            &[ToggleWhitespace],
+            "whitespace",
+            "Leave the changes of whitespace only out of the diffs and the blame, or show them; without them no hunk or line can be staged, discarded or applied",
+        )
+        .when(page_or_window);
         k.quiet(
             &[DismissNotifications],
             "Dismiss the errors and warnings at the top right",
@@ -1777,6 +1821,13 @@ impl App<'_> {
             }
             UserEvent::DismissNotifications => self.shell.notices.clear(),
             UserEvent::ToggleWrap => self.ctx.wrap.set(!self.ctx.wrap.get()),
+            UserEvent::ToggleWhitespace => {
+                self.ctx.toggle_whitespace();
+                self.view.reload_diff();
+                if let Some(Overlay::File(window)) = &mut self.shell.overlay {
+                    window.reload(self.repository);
+                }
+            }
             UserEvent::FocusPanel(1) => {
                 // again on the focused sidebar, it shrinks out of the way; on a shrunk one, it grows back
                 if self.shell.sidebar_mode == SidebarMode::Focused {
@@ -2579,22 +2630,37 @@ impl App<'_> {
                 run_task(&path, &task)
             });
             self.shell.app_status.pending_clear = PendingClear::Screen;
-            self.ec.send(AppEvent::TaskFinished { id, result });
+            self.ec.send(AppEvent::TaskFinished {
+                id,
+                result,
+                refusal: None,
+            });
             return;
         }
         let tx = self.ec.sender();
         std::thread::spawn(move || {
             let spinning = spin(tx.clone());
             let result = run_task(&path, &task);
+            let refused = task.push.as_ref().filter(|_| result.is_err());
+            let refusal = refused.and_then(|to| to.refusal(&path));
             drop(spinning);
             // the app may have quit meanwhile, not waiting for it
-            tx.try_send(AppEvent::TaskFinished { id, result });
+            tx.try_send(AppEvent::TaskFinished {
+                id,
+                result,
+                refusal,
+            });
         });
     }
 
     // Shows what the git command `id` did; returns whether quitting waited for it, the last one
     // running.
-    fn finish_task(&mut self, id: u64, mut result: Result<(), String>) -> bool {
+    fn finish_task(
+        &mut self,
+        id: u64,
+        mut result: Result<(), String>,
+        refusal: Option<PushRefusal>,
+    ) -> bool {
         // set by `start_task` before the command runs
         let mut running = self.ctx.running_tasks.borrow_mut();
         let Some(RunningTask {
@@ -2609,6 +2675,14 @@ impl App<'_> {
         drop(running);
         if let (Err(_), Some(failed)) = (&result, &task.failed) {
             result = Err(failed.clone());
+        }
+        // what to do about it, unless the keys pressed meanwhile would go to its popup
+        if let (Some(to), Some(refusal)) = (&task.push, refusal) {
+            result = Err(refusal.message(to));
+            let busy = self.shell.dialog.is_some() || self.shell.overlay.is_some();
+            if !busy && !self.is_typing() {
+                self.offer_after(refusal, &task);
+            }
         }
         // the message is committed, even when going on with a rebase stopped afterwards
         let committed = head_before_commit
@@ -2673,6 +2747,24 @@ impl App<'_> {
         }
         self.ec.send(AppEvent::outcome(result.map(|()| task.done)));
         quit
+    }
+
+    // Opens the popup for a push refused: pulling the commits the branch lacks, when it is the one
+    // checked out, or pushing over those it never had.
+    fn offer_after(&mut self, refusal: PushRefusal, task: &GitTask) {
+        let Some(to) = &task.push else { return };
+        match refusal {
+            PushRefusal::Behind => {
+                let info = self.repository.remote_info();
+                if info.current_branch.as_ref() == Some(&to.branch) {
+                    self.open_dialog(GitDialog::pull_refused(info, to));
+                }
+            }
+            PushRefusal::NeverHad(commits) => {
+                self.open_dialog(Ok(GitDialog::push_over(to, commits, task.clone())));
+            }
+            PushRefusal::Moved => {}
+        }
     }
 
     // The history of the branch at the selected commit, or all of it again while it shows; while a
@@ -3405,11 +3497,15 @@ impl App<'_> {
         if self.shell.menu.is_some() {
             return false;
         }
-        // the app's own keys act on no page, but moving the focus in it; they and the sidebar's
+        // the app's own keys act on no page, but moving the focus in it and
+        // loading its diff again; they and the sidebar's
         // wait for the files staged meanwhile, whose result leaving the page would drop
         let staging = self.view.is_files_loading();
-        let focus = matches!(event, FocusLeft | FocusRight | FocusUp | FocusDown);
-        if self.app_keys().takes(event) && !focus {
+        let acts_on_page = matches!(
+            event,
+            FocusLeft | FocusRight | FocusUp | FocusDown | ToggleWhitespace
+        );
+        if self.app_keys().takes(event) && !acts_on_page {
             return staging;
         }
         // the keys of the page wait for the blame or timeline opening over it, which takes them

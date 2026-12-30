@@ -3,6 +3,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    path::PathBuf,
     rc::Rc,
 };
 
@@ -12,7 +13,7 @@ use crate::{
     color::ColorTheme,
     color::GraphColorSet,
     config::{CoreConfig, GraphColorConfig, UiConfig},
-    git::RunningTasks,
+    git::{DiffOptions, RunningTasks},
     graph::{CellWidthType, Graph, GraphImageManager, GraphImageWidthMode, GraphStyle},
     keybind::{KeyBind, Scope, UserEvent},
     layout::PanelLayout,
@@ -41,8 +42,10 @@ pub struct AppContext {
     pub wrap: Cell<bool>,
     // the diffs shown in one column or side by side, see `ParsedDiff::split_rows`
     pub diff_layout: Cell<DiffLayout>,
-    // the lines shown around each change in a diff, see `AppContext::adjust_diff_context`
-    pub diff_context: Cell<usize>,
+    // the lines around each change and the whitespace the diffs show, see `UserEvent::ToggleWhitespace`
+    pub diff_options: Cell<DiffOptions>,
+    // where the message typed is kept over quitting, none in the tests, see `kept_message`
+    pub state_dir: Option<PathBuf>,
     // the options of every search, toggled while typing any of them, shared with the commit list
     pub search_options: Rc<Cell<SearchOptions>>,
     // typing the keys of a paste but its last, which a search applies once, see `App::paste`
@@ -89,13 +92,22 @@ impl AppContext {
     // Shows a line more or fewer around the changes of every diff, by `event`, at least one: git
     // applies no hunk staged without any. Returns whether it changed.
     pub fn adjust_diff_context(&self, event: UserEvent) -> bool {
-        let context = self.diff_context.get();
-        let adjusted = match event {
+        let mut options = self.diff_options.get();
+        let context = options.context;
+        options.context = match event {
             UserEvent::IncreaseDiffContext => context.saturating_add(1),
             _ => context.saturating_sub(1).max(1),
         };
-        self.diff_context.set(adjusted);
-        adjusted != context
+        self.diff_options.set(options);
+        options.context != context
+    }
+
+    // Leaves the changes of whitespace only out of every diff and blame, or shows them again: what
+    // is shown is to be loaded again, see `UserEvent::ToggleWhitespace` in `App`.
+    pub fn toggle_whitespace(&self) {
+        let mut options = self.diff_options.get();
+        options.whitespace = options.whitespace.toggled();
+        self.diff_options.set(options);
     }
 
     // The image manager of a graph built beside the main one, drawn with the same settings.

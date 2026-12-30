@@ -120,7 +120,9 @@ impl BlameView {
         tx: Sender,
     ) -> Result<Self, String> {
         let (revision, blame) =
-            repository.file_blame_work(commit, path)(&crate::background::Cancel::default())?;
+            repository.file_blame_work(commit, path, ctx.diff_options.get().whitespace)(
+                &crate::background::Cancel::default(),
+            )?;
         let walking = Job::read(tx.clone(), repository.file_history_work(commit, path));
         let mut view = Self::of(FileHistory::of(revision, walking), blame, line, ctx, tx);
         view.load_for(UserEvent::OlderCommit);
@@ -334,6 +336,15 @@ impl BlameView {
         if index == self.index {
             return;
         }
+        self.load(index);
+    }
+
+    // Loads the blame shown again, once whitespace counts or no longer does.
+    pub fn reload(&mut self) {
+        self.load(self.index);
+    }
+
+    fn load(&mut self, index: usize) {
         let shown = self
             .loading
             .take()
@@ -353,7 +364,11 @@ impl BlameView {
         }) = &mut self.loading
         {
             let revision = &self.history[self.index];
-            let work = repository.blame_work(&revision.commit, &revision.path);
+            let work = repository.blame_work(
+                &revision.commit,
+                &revision.path,
+                self.ctx.diff_options.get().whitespace,
+            );
             // stopped once stepped past, see `Job::read`
             *job = Some(Job::read(self.tx.clone(), work));
         }
@@ -655,6 +670,7 @@ impl BlameView {
         let notes = [revision.path.clone()]
             .into_iter()
             .chain(self.query.indicator(None))
+            .chain(ctx.diff_options.get().whitespace.note())
             .chain(loading_note(
                 self.loading
                     .as_ref()
@@ -830,7 +846,9 @@ mod tests {
         let ec = EventController::without_terminal();
         let open = |fails: bool| {
             let cancel = crate::background::Cancel::default();
-            let (revision, blame) = repository.file_blame_work(&start, "b")(&cancel).unwrap();
+            let (revision, blame) =
+                repository.file_blame_work(&start, "b", crate::git::Whitespace::Shown)(&cancel)
+                    .unwrap();
             let (walk, walked) = std::sync::mpsc::channel::<()>();
             let work = repository.file_history_work(&start, "b");
             let walking = Job::read(ec.sender(), move |cancel| {

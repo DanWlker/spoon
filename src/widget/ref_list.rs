@@ -14,7 +14,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::widget::tree_query::Toward;
 use crate::{
     context::AppContext,
-    git::{CommitHash, Head, NamedRef, Ref, RemoteBranch, Stash, TrackState, Tracking},
+    git::{CommitHash, Head, LocalBranches, NamedRef, Ref, RemoteBranch, Stash, TrackState},
     keybind::UserEvent,
     layout::{RowMap, Target},
     pointer::OnPicks,
@@ -210,8 +210,8 @@ pub struct RefListState {
     // the row of `selected` and the rows shown, see `sync_cursor`
     cursor: ListCursor,
     picked: RefPicks,
-    // the commits to push and to pull of the local branches with an upstream, by name
-    tracking: FxHashMap<String, Tracking>,
+    // what is shown beside the local branches, by name
+    branches: LocalBranches,
     // the row of the checked-out branch, or of the detached HEAD, marked
     head: Option<NodeId>,
     // the commits of the stashes by name, their names change as stashes come and go
@@ -232,7 +232,7 @@ impl RefListState {
             opened,
             cursor: ListCursor::default(),
             picked: RefPicks::default(),
-            tracking: FxHashMap::default(),
+            branches: LocalBranches::default(),
             head: None,
             stash_targets: refs
                 .iter()
@@ -245,9 +245,10 @@ impl RefListState {
         state
     }
 
-    // The commits ahead of and behind the upstream of each local branch, shown beside them.
-    pub fn set_tracking(&mut self, tracking: FxHashMap<String, Tracking>) {
-        self.tracking = tracking;
+    // The commits ahead of and behind the upstream of each local branch, and whether it is checked
+    // out in another worktree, shown beside them.
+    pub fn set_branches(&mut self, branches: LocalBranches) {
+        self.branches = branches;
     }
 
     // Marks the checked-out branch; a detached HEAD, or a branch git doesn't list as it has no
@@ -881,7 +882,7 @@ impl StatefulWidget for RefList {
                 .find(|status| branch == Some(status.branch.as_str()));
             let tracking = branch
                 .filter(|_| running.is_none())
-                .and_then(|branch| state.tracking.get(branch));
+                .and_then(|branch| state.branches.tracking.get(branch));
             // a stash's message can hold tabs
             let name = tabs_shown(&row.name);
             let mut counts = vec![];
@@ -897,6 +898,9 @@ impl StatefulWidget for RefList {
                 // like lazygit's "upstream gone"
                 Some(TrackState::Gone) => counts.push(("gone".into(), theme.status_error_fg)),
                 None => {}
+            }
+            if branch.is_some_and(|branch| state.branches.elsewhere.contains(branch)) {
+                counts.push(("worktree".into(), theme.muted_fg));
             }
             if let Some(status) = running {
                 // shortened to "↑ ∙●∙" when the name leaves no room for "Pushing ∙●∙"

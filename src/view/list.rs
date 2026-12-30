@@ -8,7 +8,7 @@ use crate::{
     context::AppContext,
     event::{AppEvent, Sender},
     git::{CommitHash, Head, Repository},
-    graph_commands::{branches_at, commit_command_works},
+    graph_commands::{branches_at, commit_command_works, dialog_commit},
     keybind::{Scope, UserEvent},
     keys::{register_moving_keys, Availability, KeyList, Keys},
     layout::Target,
@@ -24,6 +24,7 @@ use crate::{
     widget::{
         commit_list::{commit_list_inner_height, render_commit_list_panel, CommitListState},
         commit_tabs::DetailTab,
+        git_dialog::GitDialog,
     },
 };
 
@@ -117,6 +118,12 @@ impl<'a> ListView<'a> {
             UserEvent::OpenInBrowser | UserEvent::CopyLink => {
                 let commit = self.as_list_state().selected_commit_hash();
                 if let Some(event) = commit_event(event, commit) {
+                    self.tx.send(event);
+                }
+            }
+            UserEvent::GoToParent | UserEvent::GoToChild => {
+                let state = self.as_list_state();
+                if let Some(event) = go_to_relative(state, self.repository, event) {
                     self.tx.send(event);
                 }
             }
@@ -277,6 +284,40 @@ impl<'a> ListView<'a> {
     }
 }
 
+// The parents of the selected commit, or its children, for `event`.
+fn relatives<'r>(
+    state: &CommitListState,
+    repository: &'r Repository,
+    event: UserEvent,
+) -> &'r [CommitHash] {
+    if state.is_empty() {
+        return &[];
+    }
+    let commit = state.selected_commit_hash();
+    match event {
+        UserEvent::GoToParent => repository.parents_hash(commit),
+        _ => repository.children_hash(commit),
+    }
+}
+
+// Goes to the parent of the selected commit, or its child, for `event`; a popup asks which of
+// several, as at a merge.
+pub fn go_to_relative(
+    state: &CommitListState,
+    repository: &Repository,
+    event: UserEvent,
+) -> Option<AppEvent> {
+    match relatives(state, repository, event) {
+        [] => None,
+        [commit] => Some(AppEvent::ShowCommit(commit.clone())),
+        several => {
+            let commits = several.iter().map(|c| dialog_commit(repository, c));
+            let dialog = GitDialog::go_to(commits.collect(), event);
+            Some(AppEvent::OpenDialog(Box::new(dialog)))
+        }
+    }
+}
+
 // What the keys of a commit list depend on.
 pub struct ListFacts {
     pub picked: usize,
@@ -293,6 +334,8 @@ pub struct ListFacts {
     pub head_history_empty: bool,
     // the selected commit is a stash, which space applies, see `lone_stash`
     pub stash: bool,
+    pub has_parent: bool,
+    pub has_child: bool,
 }
 
 // Whether the command of the graph `event` works on the picked commits, else the selected one,
@@ -325,6 +368,8 @@ impl ListFacts {
                 && !state.is_filtered(),
             stash: !state.is_empty()
                 && lone_stash(repository, state.selected_commit_hash()).is_some(),
+            has_parent: !relatives(state, repository, UserEvent::GoToParent).is_empty(),
+            has_child: !relatives(state, repository, UserEvent::GoToChild).is_empty(),
         }
     }
 }
@@ -434,6 +479,10 @@ pub fn register_commit_list_keys<T: ?Sized>(
         .when(works(Search));
     k.quiet(&[GoToNext, GoToPrevious], "Go to the next/previous match")
         .when(move |v| works(GoToNext)(v) && facts(v).search_applied);
+    k.quiet(&[GoToParent], "Go to the parent commit")
+        .when(move |v| works(GoToParent)(v) && facts(v).has_parent);
+    k.quiet(&[GoToChild], "Go to the child commit")
+        .when(move |v| works(GoToChild)(v) && facts(v).has_child);
     let quiet = [
         (vec![SelectDown, SelectUp], "Select the older/newer commit"),
         (

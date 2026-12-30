@@ -198,6 +198,13 @@ struct SectionSnapshot {
 }
 
 impl LocalChangesSnapshot {
+    // The page as it is opened the first time, with the message kept as the app last quit.
+    pub fn with_message(message: &str) -> Self {
+        let mut snapshot = Self::default();
+        snapshot.commit_draft.set_message(message);
+        snapshot
+    }
+
     #[cfg(test)]
     pub fn commit_draft_message(&self) -> String {
         self.commit_draft.message()
@@ -442,6 +449,18 @@ impl<'a> LocalChangesState<'a> {
         }
         let _ = self.picked().single_path()?;
         self.picked_files().next().map(|file| file.path.as_ref())
+    }
+
+    // What the timeline is of: that file, or the selected folder, its path ending with a slash; not
+    // the root, whose commits are the graph's.
+    pub fn timeline_path(&self) -> Option<String> {
+        let folder = self
+            .selected_row()
+            .filter(|row| row.is_dir() && !row.is_root() && self.picked().is_empty());
+        match folder {
+            Some(row) => Some(format!("{}/", row.path)),
+            None => self.single_target_file().map(String::from),
+        }
     }
 
     // The picked files, in the order picked: looked up by their paths, as asked on each draw with
@@ -832,6 +851,7 @@ impl<'a> LocalChangesState<'a> {
         use UserEvent::*;
         let files = |v: &Self| v.focus() == Focus::Files;
         let diff = |v: &Self| v.is_diff_focused();
+        let applies = move |v: &Self| diff(v) && v.pane.applies();
         let commit = |v: &Self| matches!(v.focus(), Focus::Commit(_));
         let conflict = |v: &Self| v.is_conflict_focused();
         let unstaged = |v: &Self| v.section == LocalChangesSection::Unstaged;
@@ -872,7 +892,7 @@ impl<'a> LocalChangesState<'a> {
             false => stage(v).into(),
         });
         k.add(&[Select], "stage", "Stage/unstage the hunk or line")
-            .when(diff)
+            .when(applies)
             .short(|v| format!("{} {}", stage(v), what(v)));
         k.add(
             &[Confirm],
@@ -901,7 +921,7 @@ impl<'a> LocalChangesState<'a> {
         register_diff_keys(
             k,
             |v| v.is_diff_focused().then_some(&v.pane),
-            |v| v.ctx.diff_context.get(),
+            |v| v.ctx.diff_options.get().context,
         );
         k.add(
             &[Select],
@@ -929,7 +949,7 @@ impl<'a> LocalChangesState<'a> {
             "Discard the unstaged file, directory, hunk or line",
         )
         // `git restore` leaves a submodule's checkout as it is
-        .when(|v| (row(v) || diff(v)) && unstaged(v) && !v.shows_submodule());
+        .when(move |v| (row(v) || applies(v)) && unstaged(v) && !v.shows_submodule());
         // on the empty unstaged files enter commits too, see `enter`; with nothing to commit they
         // say so, unlisted
         let commits = move |v: &Self| commit(v) || (files(v) && empty(v) && unstaged(v));
@@ -1004,9 +1024,9 @@ impl<'a> LocalChangesState<'a> {
         k.add(
             &[Timeline],
             "timeline",
-            "Show the commits changing the selected file",
+            "Show the commits changing the selected file, or the files of the folder",
         )
-        .when(move |v| (files(v) || diff(v)) && v.single_target_file().is_some());
+        .when(move |v| (files(v) || diff(v)) && v.timeline_path().is_some());
         k.add(&[Search], "filter", "Filter the files")
             .when(|v| files(v) && !empty(v));
         k.add(&[Search], "search", "Search the diff").when(diff);
@@ -2076,19 +2096,25 @@ impl<'a> LocalChangesState<'a> {
                 let converted = self.repository.converted_paths();
                 self.pane.load_in_background(tx.clone(), converted, work)
             }
-            None => self
-                .pane
-                .show_loaded(&work(&Cancel::default()), self.repository),
+            None => self.pane.load(work, self.repository),
         }
     }
 
     // Shows more or fewer lines around the changes of the selected file, loading its diff again.
     pub fn adjust_diff_context(&mut self, event: UserEvent) {
-        if !self.ctx.adjust_diff_context(event) {
+        if self.ctx.adjust_diff_context(event) {
+            self.reload_diff();
+        }
+    }
+
+    // Loads the diff of the selected row again, once the diffs are shown otherwise; one about to
+    // load, or a submodule in its place, needs none.
+    pub fn reload_diff(&mut self) {
+        if self.diff_stale || self.diff_due.is_some() || self.shows_submodule() {
             return;
         }
         let selection = self.pane.selection();
-        self.load_diff();
+        self.load_pane();
         if self.conflict().is_none() {
             self.pane.restore(selection);
         }
@@ -2096,7 +2122,7 @@ impl<'a> LocalChangesState<'a> {
 
     // The diff of the selected row, as work to run.
     fn diff_work(&self) -> DiffWork {
-        let context = self.ctx.diff_context.get();
+        let options = self.ctx.diff_options.get();
         let tracked_of = match self.section {
             LocalChangesSection::Staged => DiffOf::Staged {
                 base: self.draft.amend_base(),
@@ -2119,9 +2145,9 @@ impl<'a> LocalChangesState<'a> {
                 } else {
                     tracked_of
                 };
-                self.repository.local_change_diff_work(&paths, of, context)
+                self.repository.local_change_diff_work(&paths, of, options)
             })
-            .unwrap_or_else(|| Box::new(|_| String::new()))
+            .unwrap_or_else(DiffWork::empty)
     }
 
     // Shows the conflict or the submodule of the selected row beside the files, else its diff:
@@ -2404,7 +2430,9 @@ impl LocalChangesPanel<'_> {
         };
         let diff_focused = self.focused && state.is_diff_focused();
         let notes = state.diff_query.indicator(None).into_iter();
-        let notes = notes.chain(loading_note(state.pane.loading_since()));
+        let notes = notes
+            .chain(self.ctx.diff_options.get().whitespace.note())
+            .chain(loading_note(state.pane.loading_since()));
         let replaced = state.replaced_note();
         let warnings: Vec<&str> = replaced.iter().map(String::as_str).collect();
         let theme = &self.ctx.color_theme;
@@ -3390,7 +3418,7 @@ mod tests {
         let staged_diff = repository.local_change_diff(
             &["a.txt"],
             DiffOf::Staged { base: None },
-            crate::git::DEFAULT_DIFF_CONTEXT,
+            crate::git::DiffOptions::default().context,
         );
         assert!(staged_diff.contains("+line two"));
         assert!(!staged_diff.contains("+line twenty-eight"));
@@ -3561,13 +3589,13 @@ mod tests {
         for _ in 0..5 {
             state.adjust_diff_context(UserEvent::DecreaseDiffContext);
         }
-        assert_eq!(state.ctx.diff_context.get(), 1);
+        assert_eq!(state.ctx.diff_options.get().context, 1);
         assert!(!state.keys().takes(UserEvent::DecreaseDiffContext));
         state.select()?;
         let staged = repository.local_change_diff(
             &["a.txt"],
             DiffOf::Staged { base: None },
-            crate::git::DEFAULT_DIFF_CONTEXT,
+            crate::git::DiffOptions::default().context,
         );
         assert!(staged.contains("+new"));
         Ok(())
@@ -3666,7 +3694,7 @@ mod tests {
         let staged = repository.local_change_diff(
             &["a.txt"],
             DiffOf::Staged { base: None },
-            crate::git::DEFAULT_DIFF_CONTEXT,
+            crate::git::DiffOptions::default().context,
         );
         assert!(staged.contains("+new A") && staged.contains("+new B"));
         assert!(!staged.contains("+new C"));
@@ -3700,14 +3728,14 @@ mod tests {
             repository.local_change_diff(
                 &[path],
                 DiffOf::Staged { base: None },
-                crate::git::DEFAULT_DIFF_CONTEXT,
+                crate::git::DiffOptions::default().context,
             )
         };
         let unstaged_diff = |path| {
             repository.local_change_diff(
                 &[path],
                 DiffOf::Unstaged,
-                crate::git::DEFAULT_DIFF_CONTEXT,
+                crate::git::DiffOptions::default().context,
             )
         };
 

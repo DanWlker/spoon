@@ -15,6 +15,8 @@ mod diff;
 mod history;
 mod load;
 mod local_changes;
+mod push;
+mod staged;
 mod submodule;
 mod task;
 
@@ -23,8 +25,8 @@ pub use conflict::{
     ConflictSide, ConflictWork, SideContent, MAX_CONFLICT_STEPS,
 };
 pub use diff::{
-    ChangedGitlinks, CommitChanges, ConvertedPaths, DiffOf, DiffWork, FileChange, PatchDirection,
-    DEFAULT_DIFF_CONTEXT,
+    ChangedGitlinks, CommitChanges, ConvertedPaths, DiffOf, DiffOptions, DiffWork, FileChange,
+    PatchDirection, Whitespace,
 };
 pub use history::{Blame, CommitTree, FileBlameResult, FileHistoryResult, FileRevision};
 use load::parse_iso_date;
@@ -34,6 +36,8 @@ use local_changes::{load_local_changes, parse_name_status};
 pub use local_changes::{
     Entry, FilesSnapshot, LocalChangeFile, LocalChangeStatus, LocalChanges, Seen,
 };
+pub use push::{PushCommits, PushRefusal, PushTo, FORCE, SHOWN_COMMITS};
+pub use staged::StagedRisks;
 use submodule::{load_submodules, SubmoduleRepositories};
 pub use submodule::{submodule_gitlink_at, submodule_info};
 use task::{
@@ -294,8 +298,8 @@ pub struct Repository {
     refs_snapshot: Option<String>,
     // the operation stopped and waiting when loaded, see `operation_in_progress`
     operation: Option<Operation>,
-    // the upstream of each local branch having one when loaded, see `branch_tracking`
-    tracking: FxHashMap<String, Tracking>,
+    // of the local branches when loaded, see `branch_tracking` and `branches_elsewhere`
+    branches: LocalBranches,
     // the paths of the submodules tracked in the index when loaded (mode 160000)
     submodules: FxHashSet<String>,
     // the submodules' own repositories, loaded for the pages that show their commits
@@ -554,10 +558,41 @@ impl Repository {
         self.operation
     }
 
+    pub fn local_branches(&self) -> &LocalBranches {
+        &self.branches
+    }
+
     // The commits each local branch with an upstream has that it lacks (ahead, to push) and the
     // other way round (behind, to pull), by branch name.
     pub fn branch_tracking(&self) -> &FxHashMap<String, Tracking> {
-        &self.tracking
+        &self.branches.tracking
+    }
+
+    // The local branches checked out in another worktree, which git neither checks out here nor
+    // moves.
+    pub fn branches_elsewhere(&self) -> &FxHashSet<String> {
+        &self.branches.elsewhere
+    }
+
+    // The local branches a rebase of the one checked out onto `onto` goes past, which it leaves at
+    // the commits it replaces unless it updates them too (`--update-refs`), like those of a stack.
+    pub fn branches_between(&self, onto: &str) -> Vec<String> {
+        let args = [
+            "for-each-ref",
+            "--format=%(refname)",
+            "--merged=HEAD",
+            &format!("--no-merged={onto}"),
+            "refs/heads",
+        ];
+        // none when git fails: the rebase is offered as without them
+        let refs = git_output(&self.path, &args).unwrap_or_default();
+        let current = self.current_branch();
+        refs.lines()
+            .filter_map(|name| name.strip_prefix("refs/heads/"))
+            .filter(|name| Some(*name) != current.as_deref())
+            .filter(|name| !self.branches_elsewhere().contains(*name))
+            .map(String::from)
+            .collect()
     }
 
     // The fingerprint of the refs as loaded, see `refs_snapshot`.
@@ -568,7 +603,10 @@ impl Repository {
     // The remotes, local branches and their upstreams, to fetch, pull and push with.
     pub fn remote_info(&self) -> RemoteInfo {
         // the remotes and the settings of pulling, in one call, the booleans as git reads them
-        let pattern = r"^(remote\..*\.url|(pull|branch\..*)\.rebase|(rebase|merge)\.autostash)$";
+        let pattern = concat!(
+            r"^(remote\..*\.(url|prune)|fetch\.prune|",
+            r"(pull|branch\..*)\.rebase|(rebase|merge)\.autostash)$"
+        );
         let args = [
             "config",
             "-z",
@@ -640,8 +678,16 @@ impl Repository {
             }
         }
 
+        // the remote's own setting comes before the one for all
+        let prunes = |remote: &&String| {
+            setting(&format!("remote.{remote}.prune"))
+                .or(setting("fetch.prune"))
+                .and_then(parse_git_bool)
+                == Some(true)
+        };
         RemoteInfo {
             current_branch,
+            pruned: remotes.iter().filter(prunes).cloned().collect(),
             remotes,
             remote_branches,
             branches,
@@ -721,6 +767,8 @@ impl Operation {
 pub struct RemoteInfo {
     pub current_branch: Option<String>,
     pub remotes: Vec<String>,
+    // those whose branches gone from them a fetch removes here, by the config
+    pub pruned: Vec<String>,
     // the branches of each remote, without the remote name
     pub remote_branches: FxHashMap<String, Vec<String>>,
     pub branches: Vec<String>,
@@ -753,6 +801,15 @@ impl RemoteInfo {
     }
 }
 
+// What the sidebar shows of the local branches beside their names.
+#[derive(Debug, Default, Clone)]
+pub struct LocalBranches {
+    // the upstream of each one having one
+    pub tracking: FxHashMap<String, Tracking>,
+    // those checked out in another worktree
+    pub elsewhere: FxHashSet<String>,
+}
+
 // A local branch's upstream, like "origin/main", and how many commits the branch is ahead of it
 // and behind it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -772,7 +829,7 @@ pub enum TrackState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::load::load_branch_tracking;
+    use crate::git::load::load_branches;
 
     #[test]
     fn test_unmerged_branches() {
@@ -888,7 +945,7 @@ mod tests {
 
         // in sync, then two commits to push and, once they are pushed and one undone, one to pull
         let tracking = || {
-            let tracking = &load_branch_tracking(&work)["master"];
+            let tracking = &load_branches(&work).tracking["master"];
             assert_eq!(tracking.upstream, "origin/main");
             match tracking.state {
                 TrackState::Counts { ahead, behind } => (ahead, behind),

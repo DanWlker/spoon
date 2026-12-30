@@ -474,6 +474,7 @@ pub enum UserEvent {
     EditRef,
     DismissNotifications,
     ToggleWrap,
+    ToggleWhitespace,
     OpenInBrowser,
     CopyLink,
     NextSection,
@@ -491,6 +492,8 @@ pub enum UserEvent {
     Timeline,
     OlderCommit,
     NewerCommit,
+    GoToParent,
+    GoToChild,
     // a key bound to no event, handed on with it for the part to type it, like a search
     #[serde(skip)]
     Unknown,
@@ -552,6 +555,7 @@ impl UserEvent {
             | UserEvent::PreviousSection => Scope::Sidebar,
             UserEvent::NextTab | UserEvent::PreviousTab | UserEvent::ResetFile => Scope::Details,
             UserEvent::OlderCommit | UserEvent::NewerCommit => Scope::FileHistory,
+            UserEvent::GoToParent | UserEvent::GoToChild => Scope::CommitList,
             UserEvent::Stash
             | UserEvent::Commit
             | UserEvent::NextFile

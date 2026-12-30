@@ -82,6 +82,11 @@ impl<'a> LocalChangesView<'a> {
             .load_stale_diff_in_background(&self.tx);
     }
 
+    // Loads the diff again, once the diffs are shown otherwise.
+    pub fn reload_diff(&mut self) {
+        self.local_changes_state.reload_diff();
+    }
+
     // Before drawing: the diff of the row the cursor moved to.
     pub fn update_layout(&mut self, area: Rect) {
         self.load_in_background();
@@ -181,8 +186,11 @@ impl<'a> LocalChangesView<'a> {
             UserEvent::Blame | UserEvent::Timeline => {
                 let state = &self.local_changes_state;
                 let head = state.repository().head_commit();
-                if let (Some(path), Some(commit)) = (state.single_target_file(), head) {
-                    let path = path.into();
+                let path = match event {
+                    UserEvent::Blame => state.single_target_file().map(String::from),
+                    _ => state.timeline_path(),
+                };
+                if let (Some(path), Some(commit)) = (path, head) {
                     self.tx.send(match event {
                         UserEvent::Blame => AppEvent::OpenBlame {
                             commit,

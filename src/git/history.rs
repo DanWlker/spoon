@@ -12,7 +12,7 @@ use crate::background::{joined, Cancel};
 
 use super::{
     git_output_bytes_until, parse_iso_date, pathspecs, text_from_git, tree_entries, CommitHash,
-    Repository, GITLINK,
+    Repository, Whitespace, GITLINK,
 };
 
 impl Repository {
@@ -51,9 +51,10 @@ impl Repository {
         &self,
         commit_hash: &CommitHash,
         path: &str,
+        whitespace: Whitespace,
     ) -> impl FnOnce(&Cancel) -> std::result::Result<Blame, String> + Send + 'static {
         let (repository, commit, path) = (self.path.clone(), commit_hash.clone(), path.to_string());
-        move |cancel| blame_at(&repository, &commit, &path, cancel)
+        move |cancel| blame_at(&repository, &commit, &path, whitespace, cancel)
     }
 
     #[cfg(test)]
@@ -61,8 +62,8 @@ impl Repository {
         self.file_history_work(start, path)(&Cancel::default())
     }
 
-    // The commits changing the file at `path` in the history of HEAD and of `start`, renames
-    // followed, the newest first; with the index of the last one changing it as of `start`. As
+    // The commits changing the file at `path`, or a file in the folder, its path ending with a
+    // slash, in the history of HEAD and of `start`, renames of a file followed, the newest first; with the index of the last one changing it as of `start`. As
     // work to run on another thread, stopping early once the job it runs for is dropped, see
     // `Job::read`.
     pub fn file_history_work(
@@ -74,7 +75,7 @@ impl Repository {
         move |cancel| file_history_at(&repository, &start, &path, cancel)
     }
 
-    // The last commit changing the file at `path` up to `start`, found long before its whole
+    // The last commit changing the file or folder at `path` up to `start`, found long before its whole
     // history is walked, see `file_history_work`; as work to run on another thread like it.
     pub fn last_revision_work(
         &self,
@@ -90,11 +91,18 @@ impl Repository {
         &self,
         start: &CommitHash,
         path: &str,
+        whitespace: Whitespace,
     ) -> impl FnOnce(&Cancel) -> FileBlameResult + Send + 'static {
         let (repository, start, path) = (self.path.clone(), start.clone(), path.to_string());
         move |cancel| {
             let revision = last_revision_at(&repository, &start, &path, cancel)?;
-            let blame = blame_at(&repository, &revision.commit, &revision.path, cancel)?;
+            let blame = blame_at(
+                &repository,
+                &revision.commit,
+                &revision.path,
+                whitespace,
+                cancel,
+            )?;
             Ok((revision, blame))
         }
     }
@@ -113,7 +121,7 @@ pub struct BlameCommit {
     pub date: ZonedDateTime,
 }
 
-// A commit changing a file, and the file's path in it.
+// A commit changing a file, and the file's path in it; or a folder, its path ending with a slash.
 #[derive(Debug, Clone)]
 pub struct FileRevision {
     pub commit: CommitHash,
@@ -194,9 +202,12 @@ fn blame_at(
     repository: &Path,
     commit_hash: &CommitHash,
     path: &str,
+    whitespace: Whitespace,
     cancel: &Cancel,
 ) -> std::result::Result<Blame, String> {
-    let args = ["blame", "--porcelain", commit_hash.as_str(), "--", path];
+    let mut args = vec!["blame", "--porcelain"];
+    args.extend(whitespace.arg());
+    args.extend([commit_hash.as_str(), "--", path]);
     git_output_bytes_until(repository, &args, cancel).map(|out| parse_blame(&text_from_git(&out)))
 }
 
@@ -239,38 +250,49 @@ fn walk_file(
     Ok(history)
 }
 
-// See `Repository::last_revision_work`. Without `--follow`, which leaves out the merges: one where
-// both sides changed the file is its last change, with the lines of both.
+// See `Repository::last_revision_work`.
 fn last_revision_at(
     repository: &Path,
     start: &CommitHash,
     path: &str,
     cancel: &Cancel,
 ) -> std::result::Result<FileRevision, String> {
+    walk_path(repository, &["-1"], &[start.as_str()], path, cancel)?
+        .pop()
+        .ok_or_else(|| format!("{path} has no history"))
+}
+
+// The commits changing the file or folder at `path` in the history of `starts`, the newest first,
+// by `git log` with `options` too. Without `--follow`, which leaves out the merges: one where both
+// sides changed the file is its last change, with the lines of both.
+fn walk_path(
+    repository: &Path,
+    options: &[&str],
+    starts: &[&str],
+    path: &str,
+    cancel: &Cancel,
+) -> std::result::Result<Vec<FileRevision>, String> {
     let format = "--format=%H%x00%aI%x00%s";
     let name = &pathspecs(&[path])[0];
     // log.follow would follow it
     let args = [
-        "log",
-        "--no-follow",
-        "-1",
-        format,
-        start.as_str(),
-        "--",
-        name,
-    ];
+        &["log", "--no-follow", "-z", format],
+        options,
+        starts,
+        &["--", name],
+    ]
+    .concat();
     let out = text_from_git(&git_output_bytes_until(repository, &args, cancel)?);
-    let mut fields = out.trim_end_matches('\n').splitn(3, '\0');
-    let (Some(commit), Some(date), Some(subject)) = (fields.next(), fields.next(), fields.next())
-    else {
-        return Err(format!("{path} has no history"));
-    };
-    Ok(FileRevision {
-        commit: CommitHash::from(commit),
-        date: parse_iso_date(date),
-        subject: subject.into(),
-        path: path.into(),
-    })
+    let fields: Vec<&str> = out.split('\0').collect();
+    let revisions = fields.as_chunks::<3>().0.iter();
+    Ok(revisions
+        .map(|[commit, date, subject]| FileRevision {
+            commit: CommitHash::from(*commit),
+            date: parse_iso_date(date),
+            subject: (*subject).into(),
+            path: path.into(),
+        })
+        .collect())
 }
 
 // See `Repository::file_history_work`: its two walks of the history run side by side.
@@ -283,6 +305,14 @@ fn file_history_at(
     path: &str,
     cancel: &Cancel,
 ) -> FileHistoryResult {
+    // a folder isn't followed through renames, as git follows one file
+    if path.ends_with('/') {
+        let last = last_revision_at(repository, start, path, cancel)?;
+        let history = walk_path(repository, &[], &["HEAD", start.as_str()], path, cancel)?;
+        let index = history.iter().position(|r| r.commit == last.commit);
+        let index = index.ok_or_else(|| format!("{path} has no history"))?;
+        return Ok((history, index));
+    }
     let output = |args: &[&str]| {
         git_output_bytes_until(repository, args, cancel).map(|out| text_from_git(&out))
     };
@@ -380,7 +410,8 @@ mod tests {
         // the merge, though the walk leaves merges out, before the change it follows
         assert_eq!((index, history[0].subject.as_str()), (0, "merge"));
         assert_eq!(history.len(), 4);
-        let (revision, blame) = repository.file_blame_work(&head, "f")(&Cancel::default()).unwrap();
+        let (revision, blame) =
+            repository.file_blame_work(&head, "f", Whitespace::Shown)(&Cancel::default()).unwrap();
         assert_eq!(revision.commit, head);
         assert_eq!(blame.lines, [(head.clone(), "resolved".to_string())]);
         // stopped once the window opening is, see `Job::read`
@@ -456,7 +487,8 @@ mod tests {
         let (history, _) = repository.file_history(&head, &name).unwrap();
         assert_eq!(history.len(), 2);
         assert!(history.iter().all(|r| r.path == name));
-        let blame = repository.blame_work(&head, &name)(&Cancel::default()).unwrap();
+        let blame =
+            repository.blame_work(&head, &name, Whitespace::Shown)(&Cancel::default()).unwrap();
         assert_eq!(blame.lines.len(), 2);
     }
 

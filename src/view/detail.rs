@@ -23,10 +23,11 @@ use crate::{
     search::{SearchKind, SearchOutcome},
     view::{
         apply_selection, commit_branches, commit_event, copy_hashes, copy_paths, copy_selection,
-        copy_tree_paths, edit_files, file_link, graph_availability, handle_search_event,
-        poll_commit_search, query_or_search_status, register_apply_key, register_commit_link_keys,
-        register_commit_list_keys, register_file_text_keys, searching_waits, type_commit_search,
-        CopyForm, ListFacts, ListRefreshViewContext, RefreshViewContext,
+        copy_tree_paths, edit_files, file_link, go_to_relative, graph_availability,
+        handle_search_event, poll_commit_search, query_or_search_status, register_apply_key,
+        register_commit_link_keys, register_commit_list_keys, register_file_text_keys,
+        searching_waits, type_commit_search, CopyForm, ListFacts, ListRefreshViewContext,
+        RefreshViewContext,
     },
     widget::diff_pane::register_diff_keys,
     widget::tree_query::{type_query, typing_keys},
@@ -400,7 +401,7 @@ impl<'a> DetailView<'a> {
             diff.then_some(&v.changes_state.pane)
         }
         register_apply_key(k, diff);
-        register_diff_keys(k, diff, |v| v.ctx.diff_context.get());
+        register_diff_keys(k, diff, |v| v.ctx.diff_options.get().context);
         k.quiet(&[Confirm], "Close the details").when(on(Info));
         k.add(
             &[ShortCopy],
@@ -520,9 +521,9 @@ impl<'a> DetailView<'a> {
         k.add(
             &[Timeline],
             "timeline",
-            "Show the commits changing the selected file",
+            "Show the commits changing the selected file, or the files of the folder",
         )
-        .when(|v| v.action_file().is_some());
+        .when(|v| v.timeline_path().is_some());
         k.add(
             &[Edit],
             "edit",
@@ -823,7 +824,9 @@ impl<'a> DetailView<'a> {
     // Whether `event` moves to another commit, leaving the details of the one selected to load.
     fn moves_commit(&self, event: UserEvent) -> bool {
         matches!(event, UserEvent::SelectDown | UserEvent::SelectUp)
-            || (self.list_focused && event.moves_selection())
+            || (self.list_focused
+                && (event.moves_selection()
+                    || matches!(event, UserEvent::GoToParent | UserEvent::GoToChild)))
     }
 
     // Whether `event` acts on the diff or preview beside the files: on it, moving through it too,
@@ -943,7 +946,11 @@ impl<'a> DetailView<'a> {
         // the file selected in the tree: its blame, on the line selected in its diff or preview, or
         // its timeline
         if let (UserEvent::Blame | UserEvent::Timeline, false) = (event, self.list_focused) {
-            let Some(path) = self.action_file().map(String::from) else {
+            let path = match event {
+                UserEvent::Blame => self.action_file().map(String::from),
+                _ => self.timeline_path(),
+            };
+            let Some(path) = path else {
                 return;
             };
             // the selected line belongs to the row under the cursor, not to another picked file
@@ -1154,8 +1161,11 @@ impl<'a> DetailView<'a> {
             .chain(tab)
             .min();
         let picked = on_tab!(self, picked_count(), 0);
+        let whitespace = self.ctx.diff_options.get().whitespace;
+        let changes = self.tab == DetailTab::Changes;
         let notes: Vec<String> = (picked_note(picked).into_iter())
             .chain(self.query().and_then(|q| q.indicator(self.tab_filter())))
+            .chain(whitespace.note().filter(|_| changes))
             .chain(loading_note(loading))
             .collect();
         // the selected row of a file and a folder of one path, on the changes tab
@@ -1306,6 +1316,20 @@ impl<'a> DetailView<'a> {
         on_tab!(self, single_picked_file(), self.selected_file())
     }
 
+    // What the timeline is of: that file, or the selected folder, its path ending with a slash; not
+    // the root, whose commits are the graph's.
+    fn timeline_path(&self) -> Option<String> {
+        if self.list_focused {
+            return None;
+        }
+        let picks = on_tab!(self, picked_count(), 0) > 0;
+        let row = on_tab!(self, selected_row(), None);
+        match row.filter(|row| row.is_dir() && !row.is_root() && !picks) {
+            Some(row) => Some(format!("{}/", row.path)),
+            None => self.action_file().map(String::from),
+        }
+    }
+
     // The picked files, or the selected one, to open in the editor; from the diff or preview, its
     // file. Like the local changes, a submodule isn't a file to edit.
     fn editable_files(&self) -> Vec<Cow<'_, str>> {
@@ -1449,8 +1473,13 @@ impl<'a> DetailView<'a> {
     // Shows more or less of the file around the changes, loading the diff again.
     fn adjust_diff_context(&mut self, event: UserEvent) {
         if self.ctx.adjust_diff_context(event) {
-            self.changes_state.reload_diff(&self.tx);
+            self.reload_diff();
         }
+    }
+
+    // Loads the diff again, once the diffs are shown otherwise.
+    pub fn reload_diff(&mut self) {
+        self.changes_state.reload_diff(&self.tx);
     }
 
     // Returns whether the event was handled by the files of the changes tab.
@@ -1521,6 +1550,12 @@ impl<'a> DetailView<'a> {
             | UserEvent::OpenInBrowser
             | UserEvent::CopyLink => {
                 if let Some(event) = commit_event(event, state.selected_commit_hash()) {
+                    tx.send(event);
+                }
+                return true;
+            }
+            UserEvent::GoToParent | UserEvent::GoToChild => {
+                if let Some(event) = go_to_relative(state, repository, event) {
                     tx.send(event);
                 }
                 return true;

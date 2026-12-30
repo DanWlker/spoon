@@ -129,6 +129,11 @@ active_branch_only = ["shift-l"]
 # the web host of its remote
 open_in_browser = ["o"]
 
+# in the commit list, go to the parent or the child of the selected commit; a popup asks which one of
+# several, as at a merge
+go_to_parent = ["["]
+go_to_child = ["]"]
+
 # the refs sidebar: create a remote (on a remote or the remotes header), delete the selected branch
 # or tag or drop the selected stash, rename a branch or change its upstream
 create_ref = ["a"]
@@ -165,6 +170,8 @@ ignore = ["i"]
 dismiss_notifications = [","]
 # wrap the long lines of the diffs and file previews, or not
 toggle_wrap = ["w"]
+# leave the changes of whitespace only out of the diffs and the blame, or show them
+toggle_whitespace = ["shift-w"]
 # show who last changed each line of the selected file, in a window over everything
 blame = ["shift-b"]
 # show the commits changing the selected file, with its changes in each, in a window over everything

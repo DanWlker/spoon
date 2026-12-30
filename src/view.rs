@@ -12,7 +12,7 @@ pub use common::*;
 pub use detail::{DetailFocus, DetailQueries, TreeViews};
 pub use help::HelpView;
 pub use list::{
-    commit_branches, graph_availability, handle_search_event, poll_commit_search,
+    commit_branches, go_to_relative, graph_availability, handle_search_event, poll_commit_search,
     register_commit_list_keys, searching_waits, type_commit_search, ListFacts,
 };
 pub use timeline::TimelineView;

@@ -78,6 +78,14 @@ impl CommitDraft {
         }
     }
 
+    // The message typed, to keep over quitting: not git's, which it prepares again, nor that of the
+    // commit amended.
+    pub fn typed_message(mut self) -> Option<String> {
+        self.stop_amend();
+        let message = self.message();
+        (!message.is_empty() && self.prepared_message.as_ref() != Some(&message)).then_some(message)
+    }
+
     // Splits `message` into its first line and the rest, without the blank lines between.
     pub(super) fn set_message(&mut self, message: &str) {
         let (summary, description) = message
@@ -198,6 +206,7 @@ impl LocalChangesState<'_> {
             subject,
             body,
             files,
+            base: self.draft.amend_base().map(String::from),
         };
         let dialog = GitDialog::commit(preview, self.commit_task()?).pushed(pushed);
         self.request = Some(Request::Dialog(dialog));

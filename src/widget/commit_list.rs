@@ -34,7 +34,8 @@ use crate::{
             render_close_button, render_panel_scrollbar, shown_width, ListCursor,
         },
         tree_query::{
-            find_around, highlighted_text, name_matches, SearchDirection, Toward, TreeQuery,
+            find_around, highlighted_text, match_range, name_matches, SearchDirection, Toward,
+            TreeQuery,
         },
     },
 };
@@ -1109,8 +1110,9 @@ impl CommitList<'_> {
 }
 
 // Whether the search matches the commit, in what it looks in: its subject, author, whole hash (a
-// pasted one finds it, as in the blame and the timeline) or refs (not stashes), read of the
-// repository last, only when the others don't match.
+// pasted one finds it, as in the blame and the timeline), the rest of its message or its refs (not
+// stashes), the longest to look in last, only when the others don't match. The body is text, never
+// fuzzy: scattered letters are in nearly every long one.
 fn commit_matches(
     repository: &Repository,
     commit: &Commit,
@@ -1121,6 +1123,8 @@ fn commit_matches(
     options.target.includes(SearchTarget::Subject) && matches(&commit.subject)
         || options.target.includes(SearchTarget::Author) && matches(&commit.author_name)
         || options.target.includes(SearchTarget::Hash) && matches(commit.commit_hash.as_str())
+        || options.target.includes(SearchTarget::Body)
+            && match_range(&commit.body, query, options).is_some()
         || options.target.includes(SearchTarget::Ref)
             && repository
                 .refs(&commit.commit_hash)
@@ -1530,7 +1534,8 @@ mod tests {
                     layout: Default::default(),
                     wrap: Default::default(),
                     diff_layout: Default::default(),
-                    diff_context: std::cell::Cell::new(crate::git::DEFAULT_DIFF_CONTEXT),
+                    diff_options: Default::default(),
+                    state_dir: None,
                     search_options: Default::default(),
                     pasting: Default::default(),
                     now: std::time::Instant::now,
@@ -1614,7 +1619,8 @@ mod tests {
             layout: Default::default(),
             wrap: Default::default(),
             diff_layout: Default::default(),
-            diff_context: std::cell::Cell::new(crate::git::DEFAULT_DIFF_CONTEXT),
+            diff_options: Default::default(),
+            state_dir: None,
             search_options: Default::default(),
             pasting: Default::default(),
             now: std::time::Instant::now,
@@ -1709,7 +1715,8 @@ mod tests {
                 layout: Default::default(),
                 wrap: Default::default(),
                 diff_layout: Default::default(),
-                diff_context: std::cell::Cell::new(crate::git::DEFAULT_DIFF_CONTEXT),
+                diff_options: Default::default(),
+                state_dir: None,
                 search_options: Default::default(),
                 pasting: Default::default(),
                 now: std::time::Instant::now,
@@ -2393,6 +2400,7 @@ mod tests {
         let commit = Commit {
             commit_hash: CommitHash::from("abcdef0123456789abcdef0123456789abcdef01"),
             subject: "subject-match".into(),
+            body: "first line\nBody-Match".into(),
             author_name: "author-match".into(),
             ..Commit::default()
         };
@@ -2422,6 +2430,10 @@ mod tests {
             (SearchTarget::All, "stash@", false),
             (SearchTarget::Subject, "subject-match", true),
             (SearchTarget::Subject, "author-match", false),
+            (SearchTarget::All, "body-match", true),
+            (SearchTarget::Body, "body-match", true),
+            (SearchTarget::Body, "subject-match", false),
+            (SearchTarget::Subject, "body-match", false),
             (SearchTarget::Author, "author-match", true),
             (SearchTarget::Author, "ref-match", false),
             (SearchTarget::Ref, "ref-match", true),
@@ -2520,7 +2532,7 @@ mod tests {
             // as a key acting on the matches waits for them
 
             state.finish_search();
-            assert_eq!(state.search_options().target, SearchTarget::Author);
+            assert_eq!(state.search_options().target, SearchTarget::Body);
             assert_eq!(
                 matched(state),
                 Some(("No matches found (query: \"fix\")".into(), false))

@@ -13,7 +13,7 @@ use tui_input::{backend::crossterm::EventHandler, Input};
 use crate::path_tree::FileTree;
 use crate::widget::tree_query::{type_query, typing_keys, QueryKind, Toward, TreeQuery};
 use crate::{
-    background::{Job, Loads},
+    background::{Cancel, Job, Loads},
     browse::{LinkAction, PageLink},
     color::ColorTheme,
     context::AppContext,
@@ -21,7 +21,8 @@ use crate::{
     git::{
         fits_a_command_line, parse_git_bool, stash_args, todo_action, AfterTask, BranchStatus,
         CommitHash, Conflict, ConflictWork, FileChange, GitArgs, GitCommand, GitTask, Head,
-        LocalChangeFile, NamedRef, Operation, RemoteBranch, RemoteInfo, Stash, MAX_CONFLICT_STEPS,
+        LocalChangeFile, NamedRef, Operation, PushCommits, PushTo, RemoteBranch, RemoteInfo,
+        StagedRisks, Stash, FORCE, MAX_CONFLICT_STEPS, SHOWN_COMMITS,
     },
     keybind::UserEvent,
     keys::{register_moving_keys, KeyList, Keys},
@@ -179,8 +180,11 @@ pub struct Unmerged {
 
 #[derive(Debug)]
 enum DialogKind {
+    // `pruned` are the remotes pruned by the config, see `RemoteInfo::pruned`
     Fetch {
+        pruned: Vec<String>,
         remote: Pick,
+        prune: Check,
     },
     Pull {
         info: Box<RemoteInfo>,
@@ -191,10 +195,18 @@ enum DialogKind {
         info: Box<RemoteInfo>,
         fields: PushFields,
     },
+    // `task` over the commits on the remote branch `label` the branch never had, once checked
+    PushOver {
+        task: Box<GitTask>,
+        label: String,
+        remove: Check,
+    },
     Rebase {
         onto: String,
         description: String,
         auto_stash: Check,
+        // moving the branches in between, only with some, and whether the config does
+        between: Option<(Check, bool)>,
     },
     Merge {
         source: String,
@@ -315,6 +327,11 @@ enum DialogKind {
         remote: Option<Pick>,
         page: Option<Pick>,
     },
+    // the parent or child to go to, one of several
+    GoTo {
+        commits: Vec<DialogCommit>,
+        to: Pick,
+    },
     // a command made beforehand, like discarding changes, and what it loses
     Prepared {
         task: Box<GitTask>,
@@ -324,6 +341,8 @@ enum DialogKind {
         preview: Box<CommitPreview>,
         task: Box<GitTask>,
         no_verify: Check,
+        // None until `GitDialog::look_up` starts reading them
+        risks: Option<LookedUp<StagedRisks>>,
     },
     // the changes of the checked files on the local changes page
     Stash {
@@ -382,14 +401,23 @@ enum AutoStashFollows {
     Chosen,
 }
 
+// The branches a rebase goes past, see `Repository::branches_between`.
+#[derive(Debug, Default)]
+pub struct Between {
+    pub branches: Vec<String>,
+    // whether the config moves them along (`rebase.updateRefs`)
+    pub by_config: bool,
+}
+
 // The commit to make, shown in the popup confirming it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitPreview {
     pub kind: CommitKind,
     pub subject: String,
     pub body: Vec<String>,
-    // the staged files
+    // the staged files, compared to `base`, HEAD when None
     pub files: Vec<LocalChangeFile>,
+    pub base: Option<String>,
 }
 
 // What committing does. `branch` is None on a detached HEAD.
@@ -412,6 +440,17 @@ pub enum CommitKind {
 impl CommitKind {
     pub fn amends(&self) -> bool {
         !matches!(self, CommitKind::New { .. })
+    }
+
+    // Whether nothing keeps the commit once another is checked out; a rebase puts it on its branch.
+    fn is_on_no_branch(&self) -> bool {
+        matches!(
+            self,
+            CommitKind::New {
+                branch: None,
+                finishing: None,
+            } | CommitKind::AmendLast { branch: None }
+        )
     }
 
     // What it does and to what, like ("Commit to", "main").
@@ -748,6 +787,32 @@ impl std::fmt::Debug for Conflicts {
     }
 }
 
+// The commits of the push its fields make, read on another thread.
+#[derive(Debug)]
+struct PushLookup {
+    to: PushTo,
+    // None when git couldn't
+    commits: LookedUp<Option<PushCommits>>,
+}
+
+// What a popup reads on another thread to show.
+#[derive(Debug)]
+enum LookedUp<T> {
+    Reading(Job<T>),
+    Read(T),
+}
+
+impl<T: Send + 'static> LookedUp<T> {
+    // Before drawing: what was read, once it is.
+    fn poll(&mut self) {
+        if let LookedUp::Reading(job) = self {
+            if let Some(read) = job.try_take() {
+                *self = LookedUp::Read(read);
+            }
+        }
+    }
+}
+
 // The git command a popup's fields make, see `GitDialog::command`.
 type Command = Option<Result<GitTask, String>>;
 
@@ -771,6 +836,8 @@ pub struct GitDialog {
     conflicts: Conflicts,
     // the remote branch already having the commits it rewrites, see `GitDialog::pushed`
     pushed: Option<String>,
+    // the commits a push brings, see `GitDialog::look_up`
+    push: Option<PushLookup>,
     // the command as the fields make it, kept from one frame to the next: it can stash 100k paths;
     // made again once a field changes, see `change`
     task: RefCell<Option<Box<Command>>>,
@@ -808,6 +875,7 @@ impl GitDialog {
             trigger: None,
             conflicts: Conflicts::None,
             pushed: None,
+            push: None,
             task: RefCell::default(),
             head: None,
         };
@@ -891,6 +959,7 @@ impl GitDialog {
             preview: Box::new(preview),
             task: Box::new(task),
             no_verify,
+            risks: None,
         };
         let mut dialog = Self::with(title, verb, vec![], kind, form);
         dialog.trigger = Some(UserEvent::Commit);
@@ -1163,7 +1232,13 @@ impl GitDialog {
         let (title, verb, trigger, kind) = match action {
             RemoteAction::Fetch => {
                 let remote = form.pick("Remote", info.remotes, &default_remote);
-                let kind = DialogKind::Fetch { remote };
+                let prune = info.pruned.contains(&default_remote);
+                let prune = form.check("Remove branches gone from the remote (--prune)", prune);
+                let kind = DialogKind::Fetch {
+                    pruned: info.pruned,
+                    remote,
+                    prune,
+                };
                 (" Fetch ", "fetch", UserEvent::Fetch, kind)
             }
             RemoteAction::Pull => {
@@ -1232,20 +1307,15 @@ impl GitDialog {
 
     // Sets a fetch to the remote `from`, a push to the branch, else leaves it as it is.
     pub fn set_to(mut self, from: &RemoteFrom) -> Self {
-        self.task.take();
-        let choose = |dialog: &mut Self, pick: Pick, value: &str| {
-            if let Field::Choice { options, index } = &mut dialog.fields[pick.0].1 {
-                *index = options.iter().position(|o| o == value).or(*index);
-            }
-        };
         match (&self.kind, from) {
-            (DialogKind::Fetch { remote }, RemoteFrom::Remote(name)) => {
+            (DialogKind::Fetch { remote, .. }, RemoteFrom::Remote(name)) => {
                 let remote = *remote;
-                choose(&mut self, remote, name);
+                self.choose(remote, name);
+                self.update_prune();
             }
             (DialogKind::Push { fields, .. }, RemoteFrom::Branch(name)) => {
                 let branch = fields.local_branch;
-                choose(&mut self, branch, name);
+                self.choose(branch, name);
                 self.update_push_remote();
             }
             _ => {}
@@ -1253,11 +1323,161 @@ impl GitDialog {
         self
     }
 
-    fn fetch_command(&self, remote: Pick) -> Result<GitTask, String> {
+    // The pull popup, for a push refused as `to` has commits the branch hasn't.
+    pub fn pull_refused(info: RemoteInfo, to: &PushTo) -> Result<Self, String> {
+        let mut dialog = Self::remote(RemoteAction::Pull, info)?;
+        let DialogKind::Pull { fields, .. } = &dialog.kind else {
+            unreachable!("made for a pull")
+        };
+        let (remote, branch) = (fields.remote, fields.branch);
+        dialog.choose(remote, &to.remote);
+        dialog.update_pull_branch(None);
+        dialog.choose(branch, to.target_name());
+        dialog.intro = vec![format!(
+            "{} has commits {} hasn't, pull them to push",
+            to.label(),
+            to.branch
+        )];
+        Ok(dialog)
+    }
+
+    // Pushes as `task` did over `commits`, those the branch never had: only while the remote branch
+    // is still at the one shown, so nothing pushed meanwhile goes unseen.
+    pub fn push_over(to: &PushTo, commits: PushCommits, mut task: GitTask) -> Self {
+        let label = to.label();
+        let tip = commits.remote_tip.as_ref().map_or("", CommitHash::as_str);
+        for push in &mut task.commands {
+            push.args.retain(|arg| !FORCE.contains(&arg.as_str()));
+            let lease = format!("{}={}:{tip}", FORCE[0], to.target);
+            push.args.insert(0, lease);
+        }
+        let intro = match commits.removed.len() {
+            0 => vec![format!(
+                "{label} has other versions of commits of {}, never in it",
+                to.branch
+            )],
+            n => {
+                let heading = format!("{label} has {} {} never had:", count_commits(n), to.branch);
+                let listed = capped(commits.removed, MAX_LISTED);
+                let lines = listed.iter().map(|line| format!("  {line}"));
+                std::iter::once(heading).chain(lines).collect()
+            }
+        };
+        let mut form = Form::default();
+        let remove = form.check(&format!("Remove them from {label}"), false);
+        let kind = DialogKind::PushOver {
+            task: Box::new(task),
+            label,
+            remove,
+        };
+        Self::with(" Force push ", "push", intro, kind, form)
+    }
+
+    // Reads on another thread, which `tx` wakes the app up from, what a commit has staged by
+    // mistake, or the commits of the push as its fields are now: again once they push another
+    // branch or to another one.
+    pub fn look_up(&mut self, path: &std::path::Path, tx: impl Fn() -> Sender) {
+        if let DialogKind::Commit { preview, risks, .. } = &mut self.kind {
+            let read = || {
+                let (path, base) = (path.to_path_buf(), preview.base.clone());
+                let read = move |cancel: &Cancel| StagedRisks::of(&path, base.as_deref(), cancel);
+                LookedUp::Reading(Job::read(tx(), read))
+            };
+            risks.get_or_insert_with(read).poll();
+            return;
+        }
+        let DialogKind::Push { fields, .. } = &self.kind else {
+            return;
+        };
+        let to = self.push_to(fields);
+        match &mut self.push {
+            Some(lookup) if lookup.to == to => lookup.commits.poll(),
+            push => {
+                let (path, looked_up) = (path.to_path_buf(), to.clone());
+                let job = Job::read(tx(), move |cancel| looked_up.commits(&path, cancel));
+                *push = Some(PushLookup {
+                    to,
+                    commits: LookedUp::Reading(job),
+                });
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_looking_up(&self) -> bool {
+        if let DialogKind::Commit { risks, .. } = &self.kind {
+            return !matches!(risks, Some(LookedUp::Read(_)));
+        }
+        matches!(
+            &self.push,
+            Some(PushLookup {
+                commits: LookedUp::Reading(_),
+                ..
+            })
+        )
+    }
+
+    // What the push brings, and what it removes or is refused for, as a warning; none of it until
+    // read, see `look_up`.
+    fn push_lines(&self) -> Option<(Vec<String>, Option<String>)> {
+        let PushLookup { to, commits } = self.push.as_ref()?;
+        let LookedUp::Read(Some(commits)) = commits else {
+            return None;
+        };
+        let label = to.label();
+        let mut lines = match (commits.ahead, commits.behind) {
+            (0, 0) if commits.remote_tip.is_some() => {
+                vec![format!("Nothing to push, {label} is up to date")]
+            }
+            (n, _) => vec![format!("{} to push", count_commits(n))],
+        };
+        lines.extend(commits.first.iter().map(|commit| format!("  {commit}")));
+        if commits.ahead > SHOWN_COMMITS {
+            lines.push(format!("  … and {} more", commits.ahead - SHOWN_COMMITS));
+        }
+        let warning = match (to.force, commits.behind, commits.removed.len()) {
+            (_, 0, _) | (true, _, 0) => None,
+            (true, _, n) => {
+                let removed = capped(commits.removed.clone(), SHOWN_COMMITS);
+                let lines = removed.iter().map(|commit| format!("  {commit}"));
+                let heading = format!("Removes {} from {label}:", count_commits(n));
+                let warning: Vec<String> = std::iter::once(heading).chain(lines).collect();
+                Some(warning.join("\n"))
+            }
+            (false, n, _) => Some(format!(
+                "{label} has {} {} hasn't, pull first.",
+                count_commits(n),
+                to.branch
+            )),
+        };
+        Some((lines, warning))
+    }
+
+    // Chooses `value`, when it is an option.
+    fn choose(&mut self, pick: Pick, value: &str) {
+        self.task.take();
+        if let Field::Choice { options, index } = &mut self.fields[pick.0].1 {
+            *index = options.iter().position(|o| o == value).or(*index);
+        }
+    }
+
+    fn fetch_command(
+        &self,
+        pruned: &[String],
+        remote: Pick,
+        prune: Check,
+    ) -> Result<GitTask, String> {
         let remote = self.pick_value(remote);
+        // said where the checkbox isn't what the config does anyway
+        let mut args = match (self.checked(prune), pruned.contains(&remote)) {
+            (true, false) => vec!["--prune"],
+            (false, true) => vec!["--no-prune"],
+            _ => vec![],
+        };
+        args.push(&remote);
         Ok(GitTask::new(
             GitCommand::Fetch,
-            &[&remote],
+            &args,
             format!("Fetching {remote}"),
             format!("Fetched {remote}"),
         ))
@@ -1303,17 +1523,31 @@ impl GitDialog {
         })
     }
 
+    fn push_to(&self, fields: &PushFields) -> PushTo {
+        // a full name typed is taken as it is, as git takes it; a short one is a branch, in full,
+        // where git would push onto a tag of that name on the remote
+        let typed = self.text(fields.remote_branch);
+        let target = match typed.starts_with("refs/") {
+            true => typed,
+            false => format!("refs/heads/{typed}"),
+        };
+        PushTo {
+            branch: self.pick_value(fields.local_branch),
+            remote: self.pick_value(fields.remote),
+            target,
+            force: self.checked(fields.force),
+        }
+    }
+
     fn push_command(&self, info: &RemoteInfo, fields: &PushFields) -> Result<GitTask, String> {
-        let branch = self.pick_value(fields.local_branch);
-        let remote = self.pick_value(fields.remote);
-        let remote_branch = self.text(fields.remote_branch);
-        if remote_branch.is_empty() {
+        if self.text(fields.remote_branch).is_empty() {
             return Err("Choose a branch to push to".into());
         }
-        let force = self.checked(fields.force);
-        let mut args = vec![];
-        if force {
-            args.push("--force-with-lease".to_string());
+        let to = self.push_to(fields);
+        let (branch, label) = (&to.branch, to.label());
+        let mut args: Vec<String> = vec![];
+        if to.force {
+            args.extend(FORCE.map(String::from));
         }
         if self.checked(fields.tags) {
             args.push("--tags".into());
@@ -1322,43 +1556,51 @@ impl GitDialog {
             args.push("--no-verify".into());
         }
         // a branch without an upstream tracks the branch it is pushed to
-        if !info.upstreams.contains_key(&branch) {
+        if !info.upstreams.contains_key(branch) {
             args.push("--set-upstream".into());
         }
-        // a full name typed is taken as it is, as git takes it; a short one is a branch, in full,
-        // where git would push onto a tag of that name on the remote
-        let target = match remote_branch.starts_with("refs/") {
-            true => remote_branch.clone(),
-            false => format!("refs/heads/{remote_branch}"),
-        };
-        args.extend([remote.clone(), format!("refs/heads/{branch}:{target}")]);
-        // the messages name a branch by its short name, typed in full or not
-        let remote_branch = target.strip_prefix("refs/heads/").unwrap_or(&target);
-        let pushing = if force { "Force pushing" } else { "Pushing" };
+        args.extend([to.remote.clone(), to.refspec()]);
+        let pushing = if to.force { "Force pushing" } else { "Pushing" };
         Ok(GitTask {
             commands: vec![GitCommand::Push.args(args)],
-            running: format!("{pushing} {branch} to {remote}/{remote_branch}"),
-            done: format!("Pushed {branch} to {remote}/{remote_branch}"),
+            running: format!("{pushing} {branch} to {label}"),
+            done: format!("Pushed {branch} to {label}"),
             branch_status: Some(BranchStatus {
-                branch,
+                branch: branch.clone(),
                 label: pushing.into(),
                 short: "↑",
             }),
+            push: Some(to),
             ..Default::default()
         })
     }
 
     // `onto` is what git is given, `onto_label` how it is shown.
     // `auto_stash` is the default of the checkbox, from rebase.autoStash.
-    pub fn rebase(branch: &str, onto: String, onto_label: &str, auto_stash: bool) -> Self {
+    pub fn rebase(
+        branch: &str,
+        onto: String,
+        onto_label: &str,
+        auto_stash: bool,
+        between: Between,
+    ) -> Self {
         let description = format!("Rebased {branch} onto {onto_label}");
         let intro = vec![format!("Rebase {branch} onto {onto_label}")];
         let mut form = Form::default();
         let auto_stash = form.check("Stash and reapply local changes", auto_stash);
+        let between = between.branches.first().map(|first| {
+            let more = match between.branches.len() {
+                1 => String::new(),
+                n => format!(" and {} more", n - 1),
+            };
+            let label = format!("Also move {first}{more} (--update-refs)");
+            (form.check(&label, between.by_config), between.by_config)
+        });
         let kind = DialogKind::Rebase {
             onto,
             description,
             auto_stash,
+            between,
         };
         Self::with(" Rebase ", "rebase", intro, kind, form)
     }
@@ -1368,15 +1610,28 @@ impl GitDialog {
         onto: &str,
         description: &str,
         auto_stash: Check,
+        between: Option<(Check, bool)>,
     ) -> Result<GitTask, String> {
         let stash = if self.checked(auto_stash) {
             "--autostash"
         } else {
             "--no-autostash"
         };
+        // said only where it differs from the config, as older git doesn't know it
+        let update =
+            between.and_then(
+                |(update, by_config)| match (self.checked(update), by_config) {
+                    (true, false) => Some("--update-refs"),
+                    (false, true) => Some("--no-update-refs"),
+                    _ => None,
+                },
+            );
+        let mut args = vec![stash];
+        args.extend(update);
+        args.push(onto);
         Ok(GitTask::new(
             GitCommand::Rebase,
-            &[stash, onto],
+            &args,
             // the first word only: a branch can be named so too
             description.replacen("Rebased", "Rebasing", 1),
             description.to_string(),
@@ -2190,6 +2445,22 @@ impl GitDialog {
         dialog
     }
 
+    // Chooses among the parents of a merge, or the children of a commit, to go to; `trigger` is
+    // the key asking for them.
+    pub fn go_to(commits: Vec<DialogCommit>, trigger: UserEvent) -> Self {
+        let (title, label) = match trigger {
+            UserEvent::GoToParent => (" Go to parent ", "Parent"),
+            _ => (" Go to child ", "Child"),
+        };
+        let hashes = commits.iter().map(|c| c.hash.as_short_hash().to_string());
+        let mut form = Form::default();
+        let to = form.pick(label, hashes.collect(), "");
+        let kind = DialogKind::GoTo { commits, to };
+        let mut dialog = Self::with(title, "go", vec![], kind, form);
+        dialog.trigger = Some(trigger);
+        dialog
+    }
+
     pub fn reset(branch: &str, commit: DialogCommit, head: Option<CommitHash>) -> Self {
         let intro = vec![format!("Reset {branch} to"), format!("  {}", commit.line)];
         let mut form = Form::default();
@@ -2385,6 +2656,20 @@ impl GitDialog {
             .or_else(|| upstream.and_then(index_of));
         let branch = fields.branch;
         self.fields[branch.0].1 = Field::Choice { options, index };
+    }
+
+    // Pruning follows the config of the remote chosen.
+    fn update_prune(&mut self) {
+        let DialogKind::Fetch {
+            pruned,
+            remote,
+            prune,
+        } = &self.kind
+        else {
+            return;
+        };
+        let (prune, checked) = (*prune, pruned.contains(&self.pick_value(*remote)));
+        self.fields[prune.0].1 = Field::Check(checked);
     }
 
     // Stashing follows rebase.autoStash when rebasing and merge.autoStash when merging,
@@ -2736,6 +3021,9 @@ impl GitDialog {
                 },
                 Err(err) => return DialogOutcome::Error(err),
             },
+            DialogKind::GoTo { commits, to } => {
+                AppEvent::ShowCommit(commits[self.pick_index(*to)].hash.clone())
+            }
             _ => match self.command() {
                 Some(Ok(task)) => AppEvent::StartTask(task.on_head(self.head.clone())),
                 Some(Err(err)) => return DialogOutcome::Error(err),
@@ -2793,6 +3081,7 @@ impl GitDialog {
         }
         // the fields that follow the one changed
         match &mut self.kind {
+            DialogKind::Fetch { remote, .. } if selected == remote.0 => self.update_prune(),
             DialogKind::Pull { fields, .. } if selected == fields.remote.0 => {
                 self.update_pull_branch(previous_branch);
             }
@@ -2815,19 +3104,32 @@ impl GitDialog {
     }
 
     // The git commands of the popup, built by the command of each kind next to its constructor;
-    // None for a link, which is opened instead, see `run`.
+    // None for a link or a commit, which is opened instead, see `run`.
     pub fn command(&self) -> Option<Result<GitTask, String>> {
         use DialogKind as K;
         Some(match &self.kind {
-            K::OpenLink { .. } => return None,
-            K::Fetch { remote, .. } => self.fetch_command(*remote),
+            K::OpenLink { .. } | K::GoTo { .. } => return None,
+            K::Fetch {
+                pruned,
+                remote,
+                prune,
+            } => self.fetch_command(pruned, *remote, *prune),
             K::Pull { info, fields, .. } => self.pull_command(info, fields),
             K::Push { info, fields } => self.push_command(info, fields),
+            K::PushOver {
+                task,
+                label,
+                remove,
+            } => match self.checked(*remove) {
+                true => Ok(*task.clone()),
+                false => Err(format!("Check the box to remove them from {label}")),
+            },
             K::Rebase {
                 onto,
                 description,
                 auto_stash,
-            } => self.rebase_command(onto, description, *auto_stash),
+                between,
+            } => self.rebase_command(onto, description, *auto_stash, *between),
             K::Merge {
                 source,
                 description,
@@ -2944,9 +3246,14 @@ impl GitDialog {
             {
                 Some("Changes to tracked files are lost, untracked files are kept.")
             }
-            DialogKind::Push { fields, .. } if self.checked(fields.force) => {
-                Some("Commits only on the remote branch are lost.")
-            }
+            DialogKind::Push { fields, .. } => match self.push_lines() {
+                Some((_, warning)) => return warning,
+                // until they are read
+                None if self.checked(fields.force) => {
+                    Some("Commits only on the remote branch are lost.")
+                }
+                None => None,
+            },
             DialogKind::ResetFile { changes, .. } => Some(if changes.len() == 1 {
                 "Its local changes are lost."
             } else {
@@ -3002,8 +3309,19 @@ impl GitDialog {
                 _ => None,
             },
             DialogKind::Prepared { warning, .. } => Some(*warning),
-            DialogKind::Commit { preview, .. } if preview.kind.amends() => {
-                Some("The last commit is rewritten.")
+            DialogKind::Commit { preview, risks, .. } => {
+                let rewrites = preview.kind.amends();
+                let rewrites = rewrites.then(|| "The last commit is rewritten.".to_string());
+                let detached = preview.kind.is_on_no_branch().then(|| {
+                    "No branch is checked out: the commit is lost once one is, unless a branch is made at it.".to_string()
+                });
+                let risks = match risks {
+                    Some(LookedUp::Read(risks)) => risks.warnings(),
+                    _ => vec![],
+                };
+                let warnings: Vec<String> =
+                    rewrites.into_iter().chain(detached).chain(risks).collect();
+                return (!warnings.is_empty()).then(|| warnings.join("\n"));
             }
             _ => None,
         };
@@ -3023,6 +3341,9 @@ impl GitDialog {
                 Ok(link) => link.url.clone(),
                 Err(err) => err,
             };
+        }
+        if let DialogKind::GoTo { commits, to } = &self.kind {
+            return tabs_shown(&commits[self.pick_index(*to)].line).into_owned();
         }
         self.with_command(|task| {
             let task = match task {
@@ -3389,6 +3710,13 @@ impl Widget for GitDialogWidget<'_> {
         if !dialog.fields.is_empty() {
             lines.push(Line::raw(""));
         }
+        if let Some((commits, _)) = dialog.push_lines() {
+            lines.extend(commits.iter().map(|line| {
+                let line = Line::raw(tabs_shown(line).into_owned());
+                line.fg(theme.fg)
+            }));
+            lines.push(Line::raw(""));
+        }
         // a line for each, after the conflicts or that they are being looked for
         if dialog.is_checking_conflicts() {
             lines.push(Line::raw("Checking for conflicts…").fg(theme.muted_fg));
@@ -3560,7 +3888,13 @@ mod tests {
     fn test_running_rebase_and_merge_keep_the_names() {
         let running = |dialog: GitDialog| dialog.command().unwrap().unwrap().running;
         assert_eq!(
-            running(GitDialog::rebase("Rebased", "x".into(), "Rebased-2", false)),
+            running(GitDialog::rebase(
+                "Rebased",
+                "x".into(),
+                "Rebased-2",
+                false,
+                Between::default()
+            )),
             "Rebasing Rebased onto Rebased-2"
         );
         assert_eq!(
@@ -3601,6 +3935,7 @@ mod tests {
         mark_selected_bar(&mut list_bar, 0, 0, true, &theme);
 
         let preview = CommitPreview {
+            base: None,
             kind: CommitKind::New {
                 branch: Some("main".into()),
                 finishing: None,
@@ -3680,6 +4015,7 @@ mod tests {
         upstreams.insert("main".into(), origin_main);
         RemoteInfo {
             current_branch: Some("main".into()),
+            pruned: vec![],
             remotes: vec!["fork".into(), "origin".into()],
             remote_branches,
             branches: vec!["main".into(), "topic".into()],
@@ -4463,7 +4799,13 @@ mod tests {
         assert_eq!(args(&dialog), "merge --no-ff --no-edit feature");
         let dialog = GitDialog::merge("main", "feature".into(), "feature", Some("only"));
         assert_eq!(args(&dialog), "merge --ff-only feature");
-        let dialog = GitDialog::rebase("main", "feature".into(), "feature", false);
+        let dialog = GitDialog::rebase(
+            "main",
+            "feature".into(),
+            "feature",
+            false,
+            Between::default(),
+        );
         assert_eq!(args(&dialog), "rebase --no-autostash feature");
     }
 
@@ -4786,16 +5128,23 @@ mod tests {
         press(&mut dialog, UserEvent::Select);
         assert_eq!(
             args(&dialog),
-            "push --force-with-lease --tags --set-upstream origin refs/heads/topic:refs/heads/topic2"
+            "push --force-with-lease --force-if-includes --tags --set-upstream origin refs/heads/topic:refs/heads/topic2"
         );
         press(&mut dialog, UserEvent::NavigateDown);
         press(&mut dialog, UserEvent::Select);
-        assert!(args(&dialog).starts_with("push --force-with-lease --tags --no-verify "));
+        assert!(args(&dialog)
+            .starts_with("push --force-with-lease --force-if-includes --tags --no-verify "));
     }
 
     #[test]
     fn test_graph_commands() {
-        let mut dialog = GitDialog::rebase("main", "feature".into(), "feature", true);
+        let mut dialog = GitDialog::rebase(
+            "main",
+            "feature".into(),
+            "feature",
+            true,
+            Between::default(),
+        );
         assert_eq!(args(&dialog), "rebase --autostash feature");
         press(&mut dialog, UserEvent::Select);
         assert_eq!(args(&dialog), "rebase --no-autostash feature");

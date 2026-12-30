@@ -95,6 +95,7 @@
               "enum": [
                 "all",
                 "subject",
+                "body",
                 "author",
                 "ref",
                 "hash"
@@ -923,6 +924,15 @@
         "newer_commit": {
           "$ref": "#/definitions/keybindArray"
         },
+        "go_to_parent": {
+          "$ref": "#/definitions/keybindArray"
+        },
+        "go_to_child": {
+          "$ref": "#/definitions/keybindArray"
+        },
+        "toggle_whitespace": {
+          "$ref": "#/definitions/keybindArray"
+        },
         "global": {
           "$ref": "#/definitions/keybindScope"
         },
@@ -1253,6 +1263,15 @@
           "$ref": "#/definitions/keybindArray"
         },
         "newer_commit": {
+          "$ref": "#/definitions/keybindArray"
+        },
+        "go_to_parent": {
+          "$ref": "#/definitions/keybindArray"
+        },
+        "go_to_child": {
+          "$ref": "#/definitions/keybindArray"
+        },
+        "toggle_whitespace": {
           "$ref": "#/definitions/keybindArray"
         }
       },

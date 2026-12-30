@@ -41,7 +41,8 @@ pub fn test_ctx_of(color_theme: ColorTheme, ui_config: UiConfig) -> Rc<AppContex
         layout: Default::default(),
         wrap: Default::default(),
         diff_layout: Default::default(),
-        diff_context: std::cell::Cell::new(crate::git::DEFAULT_DIFF_CONTEXT),
+        diff_options: Default::default(),
+        state_dir: None,
         pasting: Default::default(),
         now: crate::test_support::clock::now,
     })

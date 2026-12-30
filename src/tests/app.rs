@@ -256,6 +256,7 @@ impl Harness {
                     if let Some(ret) = settle(&mut app, ec, ctx, loads, regraphs) {
                         return match ret {
                             Ret::Quit => {
+                                app.keep_message().unwrap();
                                 *quit = true;
                                 None
                             }
@@ -5784,9 +5785,236 @@ fn test_push_rejected() {
     let path = diverged(dir.path());
     let mut harness = Harness::new(&path, launch());
     harness.run(vec![
-        keys("shift-p enter"),
-        check(|app| assert_notice(app, "git push failed: ! [rejected]")),
+        // shown at once by another key
+        keys("shift-p j"),
+        screen(|screen| {
+            assert!(screen.contains("1 commit to push"), "{screen}");
+            assert!(screen.contains(" ours"), "{screen}");
+            let warning = "origin/master has 1 commit master hasn't, pull first.";
+            assert!(screen.contains(warning), "{screen}");
+        }),
+        keys("enter"),
+        // the pull popup, set to the branch refused
+        check(|app| {
+            assert_notice(app, "origin/master has commits master hasn't");
+            let task = app.visible_dialog().unwrap().command().unwrap().unwrap();
+            assert_eq!(task.running, "Pulling origin/master");
+        }),
+        keys("enter"),
     ]);
+    // it merged theirs
+    git(
+        &path,
+        &["merge-base", "--is-ancestor", "origin/master", "master"],
+    );
+}
+
+// [ goes to the parent of the selected commit and ] to its child, asking which one of several.
+#[test]
+fn test_go_to_the_parent_and_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path());
+    git(&path, &["merge", "-q", "-s", "ours", "-m", "merge", "feat"]);
+    let mut harness = Harness::new(&path, launch());
+    let on = |subject: &'static str| {
+        check(move |app| {
+            let state = app.view.as_list_state().unwrap();
+            let commit = app.repository.commit(state.selected_commit_hash());
+            assert_eq!(commit.unwrap().subject, subject);
+        })
+    };
+    harness.run(vec![
+        on("merge"),
+        // the second parent
+        keys("[ l enter"),
+        on("feat1"),
+        keys("["),
+        on("c1"),
+        // no parent
+        keys("["),
+        on("c1"),
+        // two children, the first with the key again
+        keys("] ]"),
+        check(|app| assert!(app.shell.dialog.is_none())),
+        keys("]"),
+        on("merge"),
+        // over the details too, with the list focused
+        keys("enter 2 [ ["),
+        on("c2"),
+        check(|app| assert!(matches!(app.view, View::Detail(_)))),
+    ]);
+}
+
+#[test]
+fn test_fetch_removes_the_branches_gone_when_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = with_remote(dir.path());
+    let remote = dir.path().join("remote.git");
+    git(&remote, &["branch", "-q", "-D", "feat"]);
+    let mut harness = Harness::new(&path, launch());
+    let tracked = || git(&path, &["for-each-ref", "refs/remotes/origin/feat"]);
+    harness.run(vec![keys("f enter")]);
+    assert_ne!(tracked(), "");
+    harness.run(vec![keys("f j space enter")]);
+    assert_eq!(tracked(), "");
+}
+
+// The checkbox starts as the config of the remote says, and wins over it.
+#[test]
+fn test_fetch_prunes_by_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = with_remote(dir.path());
+    git(&path, &["config", "fetch.prune", "true"]);
+    let mut harness = Harness::new(&path, launch());
+    let shows =
+        |command: &'static str| screen(move |screen| assert!(screen.contains(command), "{screen}"));
+    harness.run(vec![
+        keys("f j"),
+        shows("[•] Remove branches gone from the remote"),
+        shows("git fetch origin"),
+        keys("space"),
+        shows("git fetch --no-prune origin"),
+    ]);
+    git(&path, &["config", "remote.origin.prune", "false"]);
+    harness.run(vec![
+        keys("f j"),
+        shows("[ ] Remove branches gone from the remote"),
+        keys("space"),
+        shows("git fetch --prune origin"),
+    ]);
+    // each remote by its own
+    let url = dir.path().join("remote.git");
+    git(&path, &["remote", "add", "second", url.to_str().unwrap()]);
+    let mut harness = Harness::new(&path, launch());
+    harness.run(vec![
+        keys("f j"),
+        shows("[ ] Remove branches gone from the remote"),
+        keys("k l"),
+        shows("[•] Remove branches gone from the remote"),
+        shows("git fetch second"),
+    ]);
+}
+
+// A push refused by a hook of the remote offers nothing: pulling wouldn't help.
+#[test]
+fn test_push_refused_by_a_hook() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = with_remote(dir.path());
+    git(&path, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+    let hook = dir.path().join("remote.git/hooks/pre-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut harness = Harness::new(&path, launch());
+    harness.run(vec![
+        keys("shift-p enter"),
+        check(|app| {
+            assert_notice(app, "git push failed: ! [remote rejected]");
+            assert!(app.shell.dialog.is_none());
+        }),
+    ]);
+}
+
+// The keys forcing a push: down to the checkbox, the fifth field.
+fn force_push() -> Vec<Step> {
+    keys("shift-p j j j j space enter")
+}
+
+fn remote_subjects(path: &Path) -> String {
+    git(path, &["fetch", "-q"]);
+    git(path, &["log", "--format=%s", "origin/master"])
+}
+
+// A commit fetched but never in the branch was erased by a force push, unseen: spoon fetches in
+// the background.
+#[test]
+fn test_force_push_over_commits_never_had_asks_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = diverged(dir.path());
+    let mut harness = Harness::new(&path, launch());
+    let at = path.clone();
+    let theirs = move |_: &App| assert!(remote_subjects(&at).starts_with("theirs.txt\n"));
+    harness.run(vec![
+        keys("shift-p j j j j space"),
+        screen(|screen| {
+            assert!(
+                screen.contains("Removes 1 commit from origin/master"),
+                "{screen}"
+            );
+            assert!(screen.contains(" o: theirs.txt"), "{screen}");
+        }),
+        keys("enter"),
+        screen(|screen| {
+            assert!(
+                screen.contains("origin/master has 1 commit master never had:"),
+                "{screen}"
+            );
+            assert!(screen.contains(" o: theirs.txt"), "{screen}");
+        }),
+        // a stray enter doesn't push
+        keys("enter"),
+        check(|app| assert!(app.visible_dialog().is_some())),
+        check(theirs),
+        keys("space enter"),
+        check(|app| assert!(app.shell.dialog.is_none())),
+    ]);
+    assert!(remote_subjects(&path).starts_with("ours\n"));
+}
+
+// Confirming the second popup pushes over the commits it shows only.
+#[test]
+fn test_force_push_over_refused_once_more_is_pushed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = diverged(dir.path());
+    let mut harness = Harness::new(&path, launch());
+    let elsewhere = dir.path().to_path_buf();
+    let at = path.clone();
+    harness.run(vec![
+        force_push(),
+        // and fetched meanwhile, as spoon does on launch
+        check(move |_| {
+            pushed_elsewhere(&elsewhere, "master", "more.txt");
+            git(&at, &["fetch", "-q"]);
+        }),
+        keys("space enter"),
+        // refused again, with both
+        screen(|screen| {
+            assert!(
+                screen.contains("origin/master has 2 commits master never had:"),
+                "{screen}"
+            );
+        }),
+    ]);
+    assert!(remote_subjects(&path).starts_with("more.txt\n"));
+}
+
+#[test]
+fn test_force_push_after_an_unseen_push_says_to_fetch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = with_remote(dir.path());
+    pushed_elsewhere(dir.path(), "master", "theirs.txt");
+    git(&path, &["commit", "-q", "--amend", "-m", "mine"]);
+    let mut harness = Harness::new(&path, launch());
+    harness.run(vec![
+        force_push(),
+        check(|app| {
+            assert_notice(app, "origin/master isn't where the last fetch left it");
+            assert!(app.shell.dialog.is_none());
+        }),
+    ]);
+    assert!(remote_subjects(&path).starts_with("theirs.txt\n"));
+}
+
+// Rewriting your own pushed commit needs no second popup.
+#[test]
+fn test_force_push_of_an_amended_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = with_remote(dir.path());
+    git(&path, &["commit", "-q", "--amend", "-m", "mine"]);
+    let mut harness = Harness::new(&path, launch());
+    harness.run(vec![force_push()]);
+    assert!(remote_subjects(&path).starts_with("mine\n"));
 }
 
 #[test]
@@ -7459,4 +7687,223 @@ fn test_full_path_in_a_diff_is_its_file_even_with_files_picked() {
         let expected = path.join(shown).canonicalize().unwrap();
         assert_eq!(std::path::Path::new(&copied), expected, "{to:?}");
     }
+}
+
+// Whitespace left out of the diffs: a change of it only shows none, and no hunk can be staged or
+// discarded, which would make a patch the file doesn't have; shown again, it can.
+#[test]
+fn test_whitespace_left_out_of_the_diffs_and_blame() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path());
+    std::fs::write(path.join("w"), "one\ntwo\n").unwrap();
+    git(&path, &["add", "w"]);
+    git(&path, &["commit", "-q", "-m", "words"]);
+    std::fs::write(path.join("w"), "    one\nthree\n").unwrap();
+    git(&path, &["commit", "-q", "-a", "-m", "indented"]);
+    std::fs::write(path.join("w"), "one\nfour\n").unwrap();
+    let first = git(&path, &["rev-parse", "--short=7", "HEAD~1"]);
+    let first: &'static str = first.trim().to_string().leak();
+    let mut harness = Harness::new(&path, launch());
+    let unstaged = |path: &Path| git(path, &["diff", "--name-only"]);
+    harness.run(vec![
+        keys("tab j enter"),
+        screen(|screen| assert!(screen.contains("1         one"), "{screen}")),
+        keys("shift-w"),
+        screen(|screen| {
+            assert!(screen.contains("1   1 one"), "{screen}");
+            assert!(screen.contains("three"), "{screen}");
+            assert!(screen.contains("whitespace ignored"), "{screen}");
+        }),
+        keys("space d"),
+        check(|app| assert!(app.shell.dialog.is_none())),
+        outside(move |path| assert_eq!(unstaged(path), "w\n")),
+        // the window over the page too
+        keys("shift-b"),
+        screen(move |screen| assert!(screen.contains(first), "{screen}")),
+        keys("shift-w"),
+        screen(move |screen| {
+            assert!(screen.contains("[2] Blame"), "{screen}");
+            assert!(!screen.contains(first), "{screen}");
+        }),
+        keys("esc esc"),
+        screen(|screen| assert!(screen.contains("1         one"), "{screen}")),
+        keys("space"),
+        outside(move |path| assert_eq!(unstaged(path), "")),
+    ]);
+}
+
+// T on a folder: the commits changing a file under it, with their changes there only.
+#[test]
+fn test_timeline_of_a_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path());
+    std::fs::create_dir(path.join("sub")).unwrap();
+    for (file, message) in [
+        ("sub/a", "adds a"),
+        ("other", "adds other"),
+        ("sub/b", "adds b"),
+    ] {
+        std::fs::write(path.join(file), message).unwrap();
+        git(&path, &["add", file]);
+        git(&path, &["commit", "-q", "-m", message]);
+    }
+    // files beside it, as named with its name first
+    std::fs::write(path.join("sub2"), "").unwrap();
+    git(&path, &["add", "sub2"]);
+    git(&path, &["commit", "-q", "-m", "beside"]);
+    std::fs::write(path.join("sub/a"), "changed").unwrap();
+    let mut harness = Harness::new(&path, launch());
+    harness.run(vec![
+        keys("tab j shift-t"),
+        screen(|screen| {
+            assert!(screen.contains("sub/"), "{screen}");
+            assert!(screen.contains("adds b"), "{screen}");
+            assert!(screen.contains("adds a"), "{screen}");
+            assert!(!screen.contains("adds other"), "{screen}");
+            assert!(!screen.contains("beside"), "{screen}");
+        }),
+        check(|app| {
+            let keys = app.focused_keys();
+            // no one file to open
+            assert!(!keys.takes(UserEvent::Edit));
+        }),
+        // from its diff, the file of the hunk
+        keys("[ l"),
+        check(|app| assert!(app.focused_keys().takes(UserEvent::Edit))),
+        keys("esc esc"),
+        check(|app| assert!(app.shell.overlay.is_none())),
+        // the root is the whole graph
+        keys("k"),
+        check(|app| assert!(!app.focused_keys().takes(UserEvent::Timeline))),
+    ]);
+}
+
+// The popup of a commit warns of what is likely a mistake in it: conflict markers staged, and no
+// branch checked out to keep it.
+#[test]
+fn test_commit_popup_warns_of_likely_mistakes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path());
+    std::fs::write(path.join("marked"), "<<<<<<< HEAD\na\n").unwrap();
+    git(&path, &["add", "marked"]);
+    let mut harness = Harness::new(&path, launch());
+    let popup = |markers: bool, detached: bool| {
+        screen(move |screen| {
+            assert!(screen.contains("Skip the commit hooks"), "{screen}");
+            let shown = |text: &str| screen.contains(text);
+            assert_eq!(shown("Conflict markers are left in marked"), markers);
+            assert_eq!(shown("No branch is checked out"), detached, "{screen}");
+        })
+    };
+    harness.run(vec![
+        keys("tab c"),
+        typing("subject"),
+        keys("esc c j"),
+        popup(true, false),
+        keys("esc"),
+        outside_git(&["reset", "-q"]),
+        outside_git(&["checkout", "-q", "--detach"]),
+        outside_git(&["add", "f.txt"]),
+        outside(|path| {
+            std::fs::write(path.join("f.txt"), "z\n").unwrap();
+            git(path, &["add", "f.txt"]);
+        }),
+        keys("ctrl-r c j"),
+        popup(false, true),
+    ]);
+}
+
+// A message typed and not committed is there again at the next start; once committed, or cleared,
+// it isn't.
+#[test]
+fn test_typed_message_kept_over_quitting() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path());
+    let start = || {
+        let mut harness = Harness::new(&path, launch());
+        Rc::get_mut(&mut harness.ctx).unwrap().state_dir = Some(dir.path().join("state"));
+        harness
+    };
+    std::fs::write(path.join("f.txt"), "z\n").unwrap();
+    git(&path, &["add", "f.txt"]);
+    let has = |message: &'static str| check(move |app| assert_eq!(draft(app), message));
+    let mut harness = start();
+    harness.run(vec![
+        keys("tab c"),
+        typing("half"),
+        keys("enter"),
+        typing("typed"),
+        keys("esc q"),
+    ]);
+    assert!(harness.quit);
+    // the page never opened, it is still kept
+    start().run(vec![keys("q")]);
+    // amending, the message typed before it
+    start().run(vec![
+        keys("tab"),
+        has("half\n\ntyped"),
+        keys("shift-a"),
+        has("c2"),
+        keys("q"),
+    ]);
+    start().run(vec![
+        keys("tab"),
+        has("half\n\ntyped"),
+        keys("c c"),
+        has(""),
+        keys("q"),
+    ]);
+    assert_eq!(git(&path, &["log", "-1", "--format=%s"]), "half\n");
+    start().run(vec![keys("tab"), has("")]);
+}
+
+// Rebasing a branch on top of others: they are left behind, unless its popup is asked to move them
+// along; one checked out in another worktree isn't moved, and is marked in the sidebar.
+#[test]
+fn test_rebase_moves_the_branches_in_between_when_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path());
+    // feat1, feat2 and feat3 on each other, off c1
+    git(&path, &["checkout", "-q", "feat"]);
+    git(&path, &["reset", "-q", "--hard", "feat~"]);
+    for (branch, file) in [("low", "1"), ("elsewhere", "2"), ("top", "3")] {
+        git(&path, &["checkout", "-q", "-b", branch]);
+        std::fs::write(path.join(file), "").unwrap();
+        git(&path, &["add", file]);
+        git(&path, &["commit", "-q", "-m", branch]);
+    }
+    let other = dir.path().join("other");
+    let other = other.to_str().unwrap();
+    git(&path, &["worktree", "add", "-q", other, "elsewhere"]);
+    let subject = |path: &Path, revision: &str| git(path, &["log", "-1", "--format=%s", revision]);
+    let mut harness = Harness::new(&path, launch());
+    harness.run(vec![
+        screen(|screen| {
+            let row = |name: &str| screen.lines().find(|line| line.contains(name)).unwrap();
+            assert!(row("elsewhere worktree").contains("elsewhere"), "{screen}");
+            assert!(!screen.contains("top worktree"), "{screen}");
+        }),
+        keys("1 g l"),
+        keys("/"),
+        typing("master"),
+        keys("enter r j"),
+        screen(|screen| {
+            assert!(
+                screen.contains("[ ] Also move low (--update-refs)"),
+                "{screen}"
+            );
+            assert!(screen.contains("git rebase --autostash master"), "{screen}");
+        }),
+        keys("space"),
+        screen(|screen| {
+            let command = "git rebase --autostash --update-refs master";
+            assert!(screen.contains(command), "{screen}");
+        }),
+        keys("enter"),
+        outside(move |path| {
+            assert_eq!(subject(path, "low~"), "c2\n");
+            assert_eq!(subject(path, "top~3"), "c2\n");
+            assert_eq!(subject(path, "elsewhere~2"), "c1\n");
+        }),
+    ]);
 }

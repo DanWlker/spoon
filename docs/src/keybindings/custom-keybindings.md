@@ -86,6 +86,7 @@ An event written in `[keybind]` is bound in its own scope:
 the commands of the commit graph (`diff`, `rebase`, `merge`, `checkout`, `cherry_pick`, `squash`, `revert`, `reset`, `amend_commit`, `drop_commit`, `create_tag`, `create_branch`, `active_branch_only`, `this_branch_only`) in `graph`;
 those of the refs (`create_ref`, `delete_ref`, `edit_ref`, `next_section`, `previous_section`) in `sidebar`;
 `older_commit` and `newer_commit` in `file_history`;
+`go_to_parent` and `go_to_child` in `commit_list`;
 those of the local changes page (`stash`, `commit`, `next_file`, `previous_file`, `next_folder`, `previous_folder`, `continue`, `abort`, `skip`, `toggle_amend`, `discard`) in `local_changes`;
 `next_tab`, `previous_tab` and `reset_file` in `details`;
 `dialog_edit` in `dialog`;

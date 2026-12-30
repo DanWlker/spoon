@@ -15,7 +15,7 @@ use crate::{
     background::{Cancel, Job},
     color::ColorTheme,
     event::Sender,
-    git::{git_bytes, text_from_git, ConvertedPaths, PatchDirection},
+    git::{git_bytes, text_from_git, ConvertedPaths, PatchDirection, Whitespace},
     keybind::UserEvent,
     pointer::OnPicks,
     search::SearchOptions,
@@ -46,6 +46,8 @@ pub struct ParsedDiff {
     pub hunks: Vec<DiffHunk>,
     // hunks were left out, of files diffed as text converted from them
     pub converted: bool,
+    // the changes of whitespace only left out: its hunks don't apply to the files as they are
+    pub whitespace: Whitespace,
     // how many files the diff spans
     files: usize,
     // the width of the line numbers, of the biggest one
@@ -1669,6 +1671,7 @@ pub fn parse_diff_until(diff: &str, cancel: &Cancel) -> ParsedDiff {
         pairs,
         hunks,
         converted: false,
+        whitespace: Whitespace::Shown,
         files: multiple_files_count,
         number_width: max_line.to_string().len().max(3),
     }

@@ -229,8 +229,9 @@ The field to search when the application starts. The target can be toggled while
 - type: `string` (enum)
 - default: `all`
 - possible values:
-  - `all`: Search refs, commit subjects, author names, and commit hashes (any part of the full hash)
+  - `all`: Search refs, commit subjects and bodies, author names, and commit hashes (any part of the full hash)
   - `subject`: Search commit subjects
+  - `body`: Search the rest of the commit messages, as they are written, never fuzzily
   - `author`: Search author names
   - `ref`: Search branch, remote branch, and tag names
   - `hash`: Search commit hashes, any part of the full hash, though the list shows 7 characters

@@ -22,7 +22,9 @@ use crate::{
 };
 
 const XDG_CONFIG_HOME_ENV_NAME: &str = "XDG_CONFIG_HOME";
+const XDG_STATE_HOME_ENV_NAME: &str = "XDG_STATE_HOME";
 const DEFAULT_CONFIG_DIR: &str = ".config";
+const DEFAULT_STATE_DIR: &str = ".local/state";
 const APP_DIR_NAME: &str = "spoon";
 const CONFIG_FILE_NAME: &str = "config.toml";
 const CONFIG_FILE_ENV_NAME: &str = "SPOON_CONFIG_FILE";
@@ -76,13 +78,28 @@ fn config_file_path_from_env(var: Option<std::ffi::OsString>) -> Option<PathBuf>
     var.map(PathBuf::from)
 }
 
-// The file in the config directory: `$XDG_CONFIG_HOME` as `xdg` is set, unless empty or relative,
-// which the XDG spec says to ignore, else ~/.config.
+// The file in the config directory, `$XDG_CONFIG_HOME` or ~/.config, see `app_dir`.
 fn config_file_path(xdg: Option<std::ffi::OsString>, home: Option<PathBuf>) -> Option<PathBuf> {
+    app_dir(xdg, home, DEFAULT_CONFIG_DIR).map(|dir| dir.join(CONFIG_FILE_NAME))
+}
+
+// Where the app keeps what it remembers: in `$XDG_STATE_HOME` or ~/.local/state, see `app_dir`.
+pub fn state_dir() -> Option<PathBuf> {
+    let xdg = env::var_os(XDG_STATE_HOME_ENV_NAME);
+    app_dir(xdg, env::home_dir(), DEFAULT_STATE_DIR)
+}
+
+// The app's directory in the one an XDG variable names, `xdg` as it is set, unless empty or
+// relative, which the XDG spec says to ignore, else in `default` in the home directory.
+fn app_dir(
+    xdg: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+    default: &str,
+) -> Option<PathBuf> {
     xdg.map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
-        .or_else(|| home.map(|home| home.join(DEFAULT_CONFIG_DIR)))
-        .map(|config_dir| config_dir.join(APP_DIR_NAME).join(CONFIG_FILE_NAME))
+        .or_else(|| home.map(|home| home.join(default)))
+        .map(|dir| dir.join(APP_DIR_NAME))
 }
 
 fn read_config_from_path(path: &Path) -> Result<Config> {

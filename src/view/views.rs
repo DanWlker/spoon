@@ -112,6 +112,15 @@ impl<'a> View<'a> {
         }
     }
 
+    // Loads the diff shown again, once the diffs are shown otherwise.
+    pub fn reload_diff(&mut self) {
+        match self {
+            View::Detail(view) => view.reload_diff(),
+            View::LocalChanges(view) => view.reload_diff(),
+            View::Default | View::List(_) => {}
+        }
+    }
+
     // Starts the search of the commits without waiting for typing to settle, for a key acting
     // on its matches.
     pub fn search_now(&mut self) {

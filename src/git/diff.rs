@@ -98,18 +98,31 @@ impl Repository {
 
     #[cfg(test)]
     pub fn local_change_diff(&self, paths: &[&str], of: DiffOf, context: usize) -> String {
-        self.local_change_diff_work(paths, of, context)(&Cancel::default())
+        let options = DiffOptions {
+            context,
+            ..Default::default()
+        };
+        self.local_change_diff_work(paths, of, options)
+            .run(&Cancel::default())
     }
 
     // `local_change_diff` as work to run on another thread.
-    pub fn local_change_diff_work(&self, paths: &[&str], of: DiffOf, context: usize) -> DiffWork {
+    pub fn local_change_diff_work(
+        &self,
+        paths: &[&str],
+        of: DiffOf,
+        options: DiffOptions,
+    ) -> DiffWork {
         if paths.is_empty() {
-            return Box::new(|_| String::new());
+            return DiffWork::empty();
         }
         if !fits_a_command_line(paths) {
-            return Box::new(|_| TOO_MANY_FILES.into());
+            return DiffWork::new(options.whitespace, |_| TOO_MANY_FILES.into());
         }
-        Box::new(local_change_diff_work(&self.path, paths, of, context))
+        DiffWork::new(
+            options.whitespace,
+            local_change_diff_work(&self.path, paths, of, options),
+        )
     }
 
     // The tree to compare the index to while amending: `HEAD^`, or the empty tree for a root
@@ -126,16 +139,16 @@ impl Repository {
     }
 
     // The diff of `paths` (all files when empty) made by a commit, against its first parent,
-    // showing `context` lines around each change, as work to run on another thread.
+    // shown by `options`, as work to run on another thread.
     pub fn commit_diff_work(
         &self,
         commit_hash: &CommitHash,
         paths: &[&str],
-        context: usize,
+        options: DiffOptions,
     ) -> DiffWork {
         match self.commit_base(commit_hash) {
-            Some(base) => self.diff_between_work(&base, commit_hash.as_str(), paths, context),
-            None => Box::new(|_| String::new()),
+            Some(base) => self.diff_between_work(&base, commit_hash.as_str(), paths, options),
+            None => DiffWork::empty(),
         }
     }
 
@@ -143,7 +156,12 @@ impl Repository {
     // lines around each change.
     #[cfg(test)]
     pub fn diff_between(&self, base: &str, target: &str, paths: &[&str], context: usize) -> String {
-        self.diff_between_work(base, target, paths, context)(&Cancel::default())
+        let options = DiffOptions {
+            context,
+            ..Default::default()
+        };
+        self.diff_between_work(base, target, paths, options)
+            .run(&Cancel::default())
     }
 
     // `diff_between` as work to run on another thread.
@@ -152,18 +170,18 @@ impl Repository {
         base: &str,
         target: &str,
         paths: &[&str],
-        context: usize,
+        options: DiffOptions,
     ) -> DiffWork {
         if !fits_a_command_line(paths) {
-            return Box::new(|_| TOO_MANY_FILES.into());
+            return DiffWork::new(options.whitespace, |_| TOO_MANY_FILES.into());
         }
         let mut args: Vec<String> = PATCH_DIFF_ARGS.iter().map(|a| a.to_string()).collect();
         args.extend(["-M", base, target].map(String::from));
-        args.push(format!("--unified={context}"));
+        args.extend(options.args());
         args.push("--".into());
         args.extend(pathspecs(paths));
         let path = self.path.clone();
-        Box::new(move |cancel| {
+        DiffWork::new(options.whitespace, move |cancel| {
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             git_output_bytes_until(&path, &args, cancel)
                 .map(|out| text_from_git(&out))
@@ -310,19 +328,95 @@ pub enum DiffOf<'a> {
     Staged { base: Option<&'a str> },
 }
 
+// Whether the diffs and the blame show the changes of whitespace only.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Whitespace {
+    #[default]
+    Shown,
+    Ignored,
+}
+
+impl Whitespace {
+    pub fn toggled(self) -> Self {
+        match self {
+            Whitespace::Shown => Whitespace::Ignored,
+            Whitespace::Ignored => Whitespace::Shown,
+        }
+    }
+
+    // Git's option for it, of `diff` and `blame` alike.
+    pub(super) fn arg(self) -> Option<&'static str> {
+        (self == Whitespace::Ignored).then_some("-w")
+    }
+
+    // In the title of what is shown so.
+    pub fn note(self) -> Option<String> {
+        (self == Whitespace::Ignored).then(|| "whitespace ignored".into())
+    }
+}
+
+// How the diffs are shown, the same on every page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiffOptions {
+    // the lines shown around each change, see `AppContext::adjust_diff_context`
+    pub context: usize,
+    pub whitespace: Whitespace,
+}
+
+impl Default for DiffOptions {
+    fn default() -> Self {
+        Self {
+            context: DEFAULT_DIFF_CONTEXT,
+            whitespace: Whitespace::Shown,
+        }
+    }
+}
+
+impl DiffOptions {
+    fn args(self) -> impl Iterator<Item = String> {
+        let whitespace = self.whitespace.arg().map(String::from);
+        [format!("--unified={}", self.context)]
+            .into_iter()
+            .chain(whitespace)
+    }
+}
+
 // The work making a diff, stopping early once the job it runs for is dropped, see
 // `Job::read`.
-pub type DiffWork = Box<dyn FnOnce(&Cancel) -> String + Send>;
+pub struct DiffWork {
+    // what the diff made leaves out, see `ParsedDiff::whitespace`
+    pub whitespace: Whitespace,
+    make: Box<dyn FnOnce(&Cancel) -> String + Send>,
+}
+
+impl DiffWork {
+    pub fn new(
+        whitespace: Whitespace,
+        make: impl FnOnce(&Cancel) -> String + Send + 'static,
+    ) -> Self {
+        let make = Box::new(make);
+        Self { whitespace, make }
+    }
+
+    // A diff of nothing.
+    pub fn empty() -> Self {
+        Self::new(Whitespace::Shown, |_| String::new())
+    }
+
+    pub fn run(self, cancel: &Cancel) -> String {
+        (self.make)(cancel)
+    }
+}
 
 // The diff of the local changes of `targets`, see `Repository::local_change_diff_work`.
 fn local_change_diff_work(
     path: &Path,
     targets: &[&str],
     of: DiffOf,
-    context: usize,
+    options: DiffOptions,
 ) -> impl FnOnce(&Cancel) -> String + Send + 'static {
     let mut args: Vec<String> = PATCH_DIFF_ARGS.iter().map(|a| a.to_string()).collect();
-    args.push(format!("--unified={context}"));
+    args.extend(options.args());
     match of {
         DiffOf::Staged { base } => {
             args.push("--cached".into());

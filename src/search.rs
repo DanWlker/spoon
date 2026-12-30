@@ -71,6 +71,7 @@ pub enum SearchTarget {
     #[default]
     All,
     Subject,
+    Body,
     Author,
     Ref,
     Hash,
@@ -85,7 +86,8 @@ impl SearchTarget {
     pub fn next(self) -> Self {
         match self {
             Self::All => Self::Subject,
-            Self::Subject => Self::Author,
+            Self::Subject => Self::Body,
+            Self::Body => Self::Author,
             Self::Author => Self::Ref,
             Self::Ref => Self::Hash,
             Self::Hash => Self::All,
@@ -96,6 +98,7 @@ impl SearchTarget {
         match self {
             Self::All => "all",
             Self::Subject => "subject",
+            Self::Body => "body",
             Self::Author => "author",
             Self::Ref => "ref",
             Self::Hash => "hash",
@@ -208,6 +211,7 @@ mod tests {
         let mut target = SearchTarget::All;
         let expected = [
             SearchTarget::Subject,
+            SearchTarget::Body,
             SearchTarget::Author,
             SearchTarget::Ref,
             SearchTarget::Hash,

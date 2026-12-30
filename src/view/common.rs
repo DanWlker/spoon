@@ -264,7 +264,7 @@ pub fn register_apply_key<T: ?Sized>(k: &mut Keys<T>, pane: fn(&T) -> Option<&Di
         "apply to working tree",
         "Apply the selected hunk or line to the working tree",
     )
-    .when(move |v| pane(v).is_some());
+    .when(move |v| pane(v).is_some_and(DiffPane::applies));
 }
 
 // The keys of `commit_event`, where `applies`.

@@ -18,8 +18,8 @@ use crate::{
 };
 
 use super::{
-    git_command, git_output, load_submodules, ChildrenMap, Commit, CommitHash, Head, Operation,
-    Ref, RefMap, Repository, SortCommit, TrackState, Tracking, WorkTree,
+    git_command, git_output, load_submodules, ChildrenMap, Commit, CommitHash, Head, LocalBranches,
+    Operation, Ref, RefMap, Repository, SortCommit, TrackState, Tracking, WorkTree,
 };
 use crate::git::{diff::empty_tree, text_from_git, FilesSnapshot, LoadedFiles, Seen};
 
@@ -71,7 +71,7 @@ impl Repository {
             let remotes = scope.spawn(|| load_remotes(path));
             let textconv_drivers = scope.spawn(|| load_textconv_drivers(path));
             let operation = scope.spawn(|| files.operation());
-            let tracking = scope.spawn(|| load_branch_tracking(path));
+            let branches = scope.spawn(|| load_branches(path));
             let submodules = scope.spawn(|| load_submodules(path));
             let empty_tree = scope.spawn(|| empty_tree(path).ok());
             let (commits, ref_map, head) =
@@ -95,7 +95,7 @@ impl Repository {
             repository.local_changes_started = Mutex::new(local_changes_started);
             repository.refs_snapshot = refs_snapshot;
             repository.operation = joined(operation);
-            repository.tracking = joined(tracking);
+            repository.branches = joined(branches);
             repository.submodules = joined(submodules);
             repository.empty_tree = joined(empty_tree);
             // walked here, off the thread drawing, which needs it for the first frame's keys
@@ -159,7 +159,7 @@ impl Repository {
             local_changes_started: Mutex::new(Instant::now()),
             refs_snapshot: None,
             operation: None,
-            tracking: Default::default(),
+            branches: Default::default(),
             submodules: Default::default(),
             submodule_repositories: Default::default(),
             commits,
@@ -838,37 +838,50 @@ pub(super) fn current_branch(path: &Path) -> Option<String> {
 }
 
 // How far each local branch with an upstream is ahead and behind it; one in sync at (0, 0).
-pub(super) fn load_branch_tracking(path: &Path) -> FxHashMap<String, Tracking> {
+pub(super) fn load_branches(path: &Path) -> LocalBranches {
     // the full name: the short one is "heads/v2" when a tag is named v2 too
-    let format = "--format=%(refname)%00%(upstream:short)%00%(upstream:track,nobracket)";
+    // the one checked out here isn't in another worktree
+    let format = "--format=%(refname)%00%(upstream:short)%00%(upstream:track,nobracket)%00\
+                  %(if)%(HEAD)%(then)%(else)%(if)%(worktreepath)%(then)worktree%(end)%(end)";
+    let mut branches = LocalBranches::default();
     let refs = git_output(path, &["for-each-ref", format, "refs/heads"]).unwrap_or_default();
-    refs.lines()
-        .filter_map(|line| {
-            let mut parts = line.split('\0');
-            let name = parts.next()?.strip_prefix("refs/heads/")?;
-            let upstream = parts.next().filter(|u| !u.is_empty())?;
-            let track = parts.next().unwrap_or_default();
-            // like "ahead 2, behind 1", empty when in sync or without an upstream
-            let count = |what: &str| {
-                track
-                    .split(", ")
-                    .find_map(|part| part.strip_prefix(what)?.trim().parse().ok())
-                    .unwrap_or(0)
-            };
-            let state = match track {
-                "gone" => TrackState::Gone,
-                _ => TrackState::Counts {
-                    ahead: count("ahead "),
-                    behind: count("behind "),
-                },
-            };
-            let tracking = Tracking {
-                upstream: upstream.to_string(),
-                state,
-            };
-            Some((name.to_string(), tracking))
-        })
-        .collect()
+    for line in refs.lines() {
+        let mut parts = line.split('\0');
+        let name = parts
+            .next()
+            .and_then(|name| name.strip_prefix("refs/heads/"));
+        let (Some(name), Some(upstream), Some(track), Some(worktree)) =
+            (name, parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if !worktree.is_empty() {
+            branches.elsewhere.insert(name.to_string());
+        }
+        if upstream.is_empty() {
+            continue;
+        }
+        // like "ahead 2, behind 1", empty when in sync or without an upstream
+        let count = |what: &str| {
+            track
+                .split(", ")
+                .find_map(|part| part.strip_prefix(what)?.trim().parse().ok())
+                .unwrap_or(0)
+        };
+        let state = match track {
+            "gone" => TrackState::Gone,
+            _ => TrackState::Counts {
+                ahead: count("ahead "),
+                behind: count("behind "),
+            },
+        };
+        let tracking = Tracking {
+            upstream: upstream.to_string(),
+            state,
+        };
+        branches.tracking.insert(name.to_string(), tracking);
+    }
+    branches
 }
 
 // A fingerprint of the branches, remote branches, tags, HEAD, the stashes and the operation in

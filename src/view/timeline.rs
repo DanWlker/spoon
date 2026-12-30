@@ -150,8 +150,7 @@ impl TimelineView {
                 paths.push(&older.path);
             }
         }
-        let context = self.ctx.diff_context.get();
-        repository.commit_diff_work(&revision.commit, &paths, context)
+        repository.commit_diff_work(&revision.commit, &paths, self.ctx.diff_options.get())
     }
 
     // The diff of the commit selected now, loading on another thread, the screen keeping up with
@@ -195,6 +194,21 @@ impl TimelineView {
     // The path of the file in the selected commit, for the page bar.
     pub fn path(&self) -> &str {
         &self.history[self.cursor.selected()].path
+    }
+
+    // The file of the hunk selected, while the diff has the focus: one of several of a folder's.
+    fn hunk_file(&self) -> String {
+        let file = self.pane.cursor_file();
+        file.map_or_else(|| self.path().into(), String::from)
+    }
+
+    // What the editor opens: the file under its newest name; of a folder, that of the hunk.
+    fn edited_path(&self) -> Option<String> {
+        let newest = &self.history[0].path;
+        match newest.ends_with('/') {
+            true => self.pane.cursor_file().map(String::from),
+            false => Some(newest.clone()),
+        }
     }
 
     // While typing a search, every key goes to it as is.
@@ -256,8 +270,9 @@ impl TimelineView {
             // first line of the picked lines or the hunk
             UserEvent::Edit => {
                 let line = self.pane.selected_lines().map(|lines| *lines.start());
-                let path = [self.history[0].path.as_str()];
-                self.tx.send(edit_files(repository, &path, line));
+                if let Some(path) = self.edited_path() {
+                    self.tx.send(edit_files(repository, &[path.as_str()], line));
+                }
             }
             _ if in_diff => self.handle_diff_event(event, repository),
             _ => self.handle_commits_event(event),
@@ -312,15 +327,15 @@ impl TimelineView {
             }
             // the file as named at the commit, like the details
             UserEvent::FullCopy => {
-                let revision = &self.history[self.cursor.selected()];
-                let paths = [revision.path.as_str()];
+                let path = self.hunk_file();
+                let paths = [path.as_str()];
                 self.tx.send(copy_paths(repository, paths, CopyForm::Full));
             }
             // the file at the commit, at the selected lines
             UserEvent::OpenInBrowser | UserEvent::CopyLink => {
                 let revision = &self.history[self.cursor.selected()];
                 let lines = self.pane.selected_lines();
-                let link = file_link(event, &revision.commit, &revision.path, lines);
+                let link = file_link(event, &revision.commit, &self.hunk_file(), lines);
                 self.tx.send(link);
             }
             _ => {
@@ -331,9 +346,13 @@ impl TimelineView {
 
     // Shows more or less of the file around the changes in the selected commit.
     fn adjust_diff_context(&mut self, event: UserEvent, repository: &Repository) {
-        if !self.ctx.adjust_diff_context(event) {
-            return;
+        if self.ctx.adjust_diff_context(event) {
+            self.reload_diff(repository);
         }
+    }
+
+    // Loads the diff of the selected commit again, once the diffs are shown otherwise.
+    pub fn reload_diff(&mut self, repository: &Repository) {
         // loading on another thread, selected again once loaded
         let selection = self.pane.selection();
         let work = self.diff_work(repository);
@@ -431,7 +450,7 @@ impl TimelineView {
             "older/newer commit",
             "Select the older/newer commit, from the diff too",
         );
-        register_diff_keys(k, pane, |v| v.ctx.diff_context.get());
+        register_diff_keys(k, pane, |v| v.ctx.diff_options.get().context);
         register_file_text_keys(k, diff, diff);
         k.add(&[NavigateLeft], "back", "Into the diff/back out of it")
             .when(move |v| diff(v) && !v.pane.can_switch_side(NavigateLeft));
@@ -462,7 +481,8 @@ impl TimelineView {
             &[Edit],
             "edit",
             "Open the file, under its newest name, as it is in the working tree in $VISUAL or $EDITOR; from the diff, at the selected lines",
-        );
+        )
+        .when(|v| v.edited_path().is_some());
         k.quiet(&[FocusPanel(1)], "Focus the commits").when(diff);
         k.quiet(&[FocusPanel(2)], "Focus the diff").when(enterable);
         k.add(
@@ -569,7 +589,9 @@ impl TimelineView {
         // the file's changes in it
         let path = self.history[self.cursor.selected()].path.clone();
         let notes = [path].into_iter().chain(indicator(!focused));
-        let notes = notes.chain(loading_note(self.pane.loading_since()));
+        let notes = notes
+            .chain(ctx.diff_options.get().whitespace.note())
+            .chain(loading_note(self.pane.loading_since()));
         let title = panel_title("[2] Diff", notes, !focused, theme);
         let search = self.query.search().filter(|_| !focused);
         self.pane.render_panel(

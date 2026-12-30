@@ -356,8 +356,7 @@ impl<'a> CommitChangesState<'a> {
             return;
         }
         if let Some(work) = self.diff_work(None) {
-            self.pane
-                .show_loaded(&work(&Cancel::default()), self.repository);
+            self.pane.load(work, self.repository);
         }
     }
 
@@ -411,20 +410,20 @@ impl<'a> CommitChangesState<'a> {
                     _ => vec![row.path.as_ref()],
                 };
                 paths.extend(files.iter().filter_map(|f| f.from.as_deref()));
-                let context = self.ctx.diff_context.get();
+                let options = self.ctx.diff_options.get();
                 match &self.base {
                     Some(base) => self.repository.diff_between_work(
                         base.as_str(),
                         self.commit_hash.as_str(),
                         &paths,
-                        context,
+                        options,
                     ),
                     None => self
                         .repository
-                        .commit_diff_work(&self.commit_hash, &paths, context),
+                        .commit_diff_work(&self.commit_hash, &paths, options),
                 }
             }
-            None => Box::new(|_: &Cancel| String::new()),
+            None => DiffWork::empty(),
         };
         Some(work)
     }

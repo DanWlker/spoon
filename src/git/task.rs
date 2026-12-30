@@ -13,7 +13,9 @@ use std::{
 
 use jiff::ZonedDateTime;
 
-use super::{load::current_branch, CommitHash, GitFile, GitFiles, Head, Operation, Repository};
+use super::{
+    load::current_branch, CommitHash, GitFile, GitFiles, Head, Operation, PushTo, Repository,
+};
 use crate::background::Cancel;
 
 impl Repository {
@@ -326,6 +328,8 @@ pub struct GitTask {
     pub after: AfterTask,
     // the local branch it pushes or pulls, shown beside it in the sidebar while it runs, like lazygit
     pub branch_status: Option<BranchStatus>,
+    // the branch it pushes, to say why the remote refuses it, see `PushTo::refusal`
+    pub push: Option<PushTo>,
     // what the first command reads, like the message of a commit
     pub input: Option<String>,
     // said when it fails instead of git's error, which may tell little
@@ -485,7 +489,7 @@ pub fn run_task(path: &Path, task: &GitTask) -> std::result::Result<(), String> 
     let _remote = task.is_remote().then(|| lock(&REMOTE));
     // all looked up by one git, as many branches can be deleted at once
     let revs: Vec<&str> = task.verify.iter().map(|(rev, _)| rev.as_str()).collect();
-    let now = objects_named(path, &revs);
+    let now = objects_named(path, &revs, "%(objectname)");
     for (i, (rev, commit)) in task.verify.iter().enumerate() {
         if now.get(i).map(String::as_str) != Some(commit.as_str()) {
             return Err(format!(
@@ -631,10 +635,11 @@ fn untracked_overwritten(path: &Path, revision: &str) -> std::result::Result<Vec
     Ok(untracked)
 }
 
-// The objects `revs` name now, a line each in their order, from one `git cat-file --batch-check`:
+// The objects `revs` name now, a line each in their order as `format` says, from one
+// `git cat-file --batch-check`:
 // "<rev> missing" for one naming nothing, and none from one git stops at, like a stash entry
 // that isn't there; none at all without `revs`.
-fn objects_named(path: &Path, revs: &[&str]) -> Vec<String> {
+pub(super) fn objects_named(path: &Path, revs: &[&str], format: &str) -> Vec<String> {
     use std::io::Write;
     if revs.is_empty() {
         return vec![];
@@ -644,7 +649,7 @@ fn objects_named(path: &Path, revs: &[&str]) -> Vec<String> {
         .flat_map(|rev| git_bytes(rev).into_owned().into_iter().chain(*b"\n"))
         .collect();
     let child = git_command()
-        .args(["cat-file", "--batch-check=%(objectname)"])
+        .args(["cat-file", &format!("--batch-check={format}")])
         .current_dir(path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -683,14 +688,20 @@ fn run_task_step(
         .env("GIT_TERMINAL_PROMPT", "0")
         .envs(task.env.iter().map(|(k, v)| (k, v)));
     if task.is_remote() {
-        let has_ssh_command = std::env::var_os("GIT_SSH_COMMAND").is_some()
-            || std::env::var_os("GIT_SSH").is_some()
-            || git_output(path, &["config", "--get", "core.sshCommand"]).is_ok();
-        if !has_ssh_command {
-            cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
-        }
+        connect_without_prompts(&mut cmd, path);
     }
     run_logged(&mut cmd, &args, input, task.timeout)
+}
+
+// Has `cmd`, talking to a remote, fail where git or ssh would ask for a password.
+pub(super) fn connect_without_prompts(cmd: &mut Command, path: &Path) {
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    let has_ssh_command = std::env::var_os("GIT_SSH_COMMAND").is_some()
+        || std::env::var_os("GIT_SSH").is_some()
+        || git_output(path, &["config", "--get", "core.sshCommand"]).is_ok();
+    if !has_ssh_command {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
 }
 
 // Runs `cmd`, git with `args`, writing `input` to it, and logs it in the command log; the error

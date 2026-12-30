@@ -7,7 +7,7 @@ use crate::{
     color::ColorTheme,
     context::AppContext,
     event::Sender,
-    git::{ConvertedPaths, PatchDirection, Repository},
+    git::{ConvertedPaths, DiffWork, PatchDirection, Repository, Whitespace},
     keybind::UserEvent,
     keys::Keys,
     layout::{RowMap, Target},
@@ -111,12 +111,7 @@ impl DiffPane {
     // beside it, parsed there too, which pairing the lines of a big change can take a while for;
     // the one before is only drawn meanwhile, where it was scrolled, so no key acts on it. See
     // `poll_loading`.
-    pub fn load_in_background(
-        &mut self,
-        tx: Sender,
-        converted: ConvertedPaths,
-        work: impl FnOnce(&Cancel) -> String + Send + 'static,
-    ) {
+    pub fn load_in_background(&mut self, tx: Sender, converted: ConvertedPaths, work: DiffWork) {
         self.outdate();
         let previous = match std::mem::take(&mut self.state) {
             DiffState::Outdated(diff) => Some(diff),
@@ -126,7 +121,9 @@ impl DiffPane {
         self.state = DiffState::Loading {
             // stopped once replaced by another, see `Job::read`
             job: Job::read(tx, move |cancel| {
-                let mut diff = parse_diff_until(&work(cancel), cancel);
+                let whitespace = work.whitespace;
+                let mut diff = parse_diff_until(&work.run(cancel), cancel);
+                diff.whitespace = whitespace;
                 if !cancel.is_cancelled() {
                     diff.drop_converted(&converted);
                 }
@@ -159,9 +156,11 @@ impl DiffPane {
         }
     }
 
-    // Shows the diff `raw`, the output of the git command giving it, in place of the one loading.
-    pub fn show_loaded(&mut self, raw: &str, repository: &Repository) {
-        let mut diff = parse_diff(raw);
+    // Shows the diff `work` gives, waiting for it, in place of the one loading.
+    pub fn load(&mut self, work: DiffWork, repository: &Repository) {
+        let whitespace = work.whitespace;
+        let mut diff = parse_diff(&work.run(&Cancel::default()));
+        diff.whitespace = whitespace;
         diff.drop_converted(&repository.converted_paths());
         self.show(diff, self.pending());
     }
@@ -465,9 +464,15 @@ impl DiffPane {
         }
     }
 
-    // The patch of the selected hunk or line, to apply in `direction`.
+    // Whether the selected hunk or line can be staged, discarded or applied, see
+    // `ParsedDiff::whitespace`. Of the diff drawn while another loads too, like `is_single_file`.
+    pub fn applies(&self) -> bool {
+        drawn(&self.state).is_none_or(|diff| diff.whitespace == Whitespace::Shown)
+    }
+
+    // The patch of the selected hunk or line, to apply in `direction`, None when it can't be.
     pub fn selected_patch(&self, direction: PatchDirection) -> Option<String> {
-        let diff = self.diff()?;
+        let diff = self.diff().filter(|_| self.applies())?;
         match self.focus {
             None => None,
             Some(DiffPart::Hunk) => self.cursor.selected_hunk(diff).map(DiffHunk::patch),
@@ -790,7 +795,11 @@ mod tests {
     fn test_diff_set_while_loading_drops_what_was_to_be_selected() {
         let ec = crate::event::EventController::without_terminal();
         let mut pane = DiffPane::default();
-        pane.load_in_background(ec.sender(), Default::default(), |_| String::new());
+        pane.load_in_background(
+            ec.sender(),
+            Default::default(),
+            DiffWork::new(Whitespace::Shown, |_| String::new()),
+        );
         assert!(pane.enter());
         assert!(pane.is_focused());
         pane.set_diff(None);
@@ -816,7 +825,11 @@ mod tests {
     fn test_back_out_of_a_diff_entered_while_it_loads() {
         let ec = crate::event::EventController::without_terminal();
         let mut pane = DiffPane::default();
-        pane.load_in_background(ec.sender(), Default::default(), |_| String::new());
+        pane.load_in_background(
+            ec.sender(),
+            Default::default(),
+            DiffWork::new(Whitespace::Shown, |_| String::new()),
+        );
         assert!(pane.enter());
         assert!(pane.back());
         assert!(!pane.is_focused());
@@ -1105,7 +1118,11 @@ mod tests {
         let wrapped = text(&draw(&mut whole, &ctx, area));
         let ec = crate::event::EventController::without_terminal();
         let mut pane = DiffPane::default();
-        pane.load_in_background(ec.sender(), Default::default(), move |_| raw);
+        pane.load_in_background(
+            ec.sender(),
+            Default::default(),
+            DiffWork::new(Whitespace::Shown, move |_| raw),
+        );
         pane.wait_loading();
 
         let first = draw(&mut pane, &ctx, area);
@@ -1184,7 +1201,11 @@ mod tests {
         assert!(pane.is_focused());
 
         let next = "diff --git a/g b/g\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-gone\n+new\n";
-        pane.load_in_background(ec.sender(), Default::default(), move |_| next.to_string());
+        pane.load_in_background(
+            ec.sender(),
+            Default::default(),
+            DiffWork::new(Whitespace::Shown, move |_| next.to_string()),
+        );
         let shown = dump(&draw(&mut pane, &ctx, area));
         assert!(shown.contains("old"), "{shown}");
         assert!(!pane.is_focused());
@@ -1205,7 +1226,11 @@ mod tests {
 
         // the hunk selected before a reload, while the reloaded diff still loads
         let mut pane = DiffPane::default();
-        pane.load_in_background(ec.sender(), Default::default(), move |_| raw.to_string());
+        pane.load_in_background(
+            ec.sender(),
+            Default::default(),
+            DiffWork::new(Whitespace::Shown, move |_| raw.to_string()),
+        );
         let selection = DiffSelection {
             focus: Some(DiffPart::Hunk),
             hunk: 1,
@@ -1217,7 +1242,11 @@ mod tests {
         assert_eq!(pane.cursor.hunk, 1);
 
         // entering, its first hunk
-        pane.load_in_background(ec.sender(), Default::default(), move |_| raw.to_string());
+        pane.load_in_background(
+            ec.sender(),
+            Default::default(),
+            DiffWork::new(Whitespace::Shown, move |_| raw.to_string()),
+        );
         assert!(pane.enter());
         // its keys taken meanwhile, see `focused_part`
         assert!(pane.is_focused());
@@ -1226,9 +1255,17 @@ mod tests {
         assert_eq!(pane.cursor.hunk, 0);
 
         // another diff loading instead drops what was to be selected
-        pane.load_in_background(ec.sender(), Default::default(), move |_| raw.to_string());
+        pane.load_in_background(
+            ec.sender(),
+            Default::default(),
+            DiffWork::new(Whitespace::Shown, move |_| raw.to_string()),
+        );
         pane.restore(selection);
-        pane.load_in_background(ec.sender(), Default::default(), move |_| raw.to_string());
+        pane.load_in_background(
+            ec.sender(),
+            Default::default(),
+            DiffWork::new(Whitespace::Shown, move |_| raw.to_string()),
+        );
         pane.wait_loading();
         assert!(!pane.is_focused());
     }

@@ -11,7 +11,7 @@ use ratatui::crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKin
 
 use crate::{
     browse::{LinkAction, LinkTarget},
-    git::{CommitHash, FilesSnapshot, GitTask},
+    git::{CommitHash, FilesSnapshot, GitTask, PushRefusal},
     graph::Fold,
     keybind::UserEvent,
     refresher::{Unhandled, Wake},
@@ -65,6 +65,8 @@ pub enum AppEvent {
     TaskFinished {
         id: u64,
         result: Result<(), String>,
+        // why the remote refused a push
+        refusal: Option<PushRefusal>,
     },
     OpenHelp,
     // runs the action chosen in the keys list, closing it, as if its key were pressed

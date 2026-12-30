@@ -3,9 +3,9 @@
 Compared spoon (da081a0) with `~/projects/rebased`, JetBrains' git client cut out of IntelliJ
 (`git4idea`, `vcs-log`, `vcs-impl`, `diff-impl`), in December 2026.
 
-**Status:** 1-4 are done, the docs part of 5, and 6-10, 12, 15 and 16. Decided: 14, 17, 18 and `--signoff`
-won't be done; 20-22 are in TODO.md; 19, 23-27 and the rest of 28 (kept message, prune checkbox, stacked
-branches, worktree marks) are next; 11, 13 and the tags of 28 are still discussed.
+**Status:** 1-10, 12, 13, 15, 16, 19, 23-27 and of 28 the kept message, the prune checkbox, the stacked
+branches and the worktree marks are done. Decided: 14, 17, 18, `--signoff` and the tags containing a commit
+won't be done; 20-22 are in TODO.md; 11 is shown and waits for a go-ahead.
 
 - 6 is (a), and a double press shows the popup when the names differ.
 - 9 is the warning only, not the branch checked out in another worktree.
@@ -13,6 +13,9 @@ branches, worktree marks) are next; 11, 13 and the tags of 28 are still discusse
 - 15 checks the branch, for every command changing the one checked out: rebase, merge, squash, drop, edit,
   cherry-pick, revert, reset, pull and commit. The warning about pushed commits still looks at the upstream only.
 - 16 without the change of mode applied with a hunk.
+- 13 is `--force-if-includes` by default; refused by it, a second popup lists the commits, and pushes over
+  exactly those once its box is checked.
+- 25 leaves out staging, discarding and applying a hunk or line while on. 26 doesn't follow a folder's renames.
 
 - 2 was done more simply than planned: git still lists the whole history in order, and only the
   commits not loaded yet are read. No joining, so the order is always git's, and it works after an

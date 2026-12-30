@@ -6,11 +6,11 @@ use rustc_hash::FxHashMap;
 
 use crate::{
     git::{
-        CommitHash, ConflictWork, GitCommand, NamedRef, Ref, RemoteBranch, Repository, Rev,
-        TrackState,
+        parse_git_bool, CommitHash, ConflictWork, GitCommand, NamedRef, Ref, RemoteBranch,
+        Repository, Rev, TrackState,
     },
     keybind::UserEvent,
-    widget::git_dialog::{CheckoutTarget, DialogCommit, GitDialog, StartPoint},
+    widget::git_dialog::{Between, CheckoutTarget, DialogCommit, GitDialog, StartPoint},
 };
 
 pub enum GraphCommand {
@@ -112,14 +112,7 @@ pub fn graph_command(
             .and_then(|branch| {
                 not_head(repository, &selected, "rebase onto")?;
                 let Onto { arg, label } = onto_target(repository, Rev::Commit(selected.clone()));
-                let conflict = rebase_conflict(repository, &arg);
-                Ok(GitDialog::rebase(
-                    &branch,
-                    arg,
-                    &label,
-                    repository.remote_info().rebase_auto_stash,
-                )
-                .conflicting(conflict))
+                Ok(rebase(repository, &branch, arg, &label))
             }),
         UserEvent::Merge => not_head(repository, &selected, "merge").map(|_| {
             let merge_ff = repository.config("merge.ff");
@@ -262,14 +255,7 @@ pub fn ref_graph_command(
     let dialog = match event {
         UserEvent::Rebase => checked_out().and_then(|_| {
             let branch = branch.clone().ok_or("Check out a branch to rebase it")?;
-            let conflict = rebase_conflict(repository, &onto);
-            Ok(GitDialog::rebase(
-                &branch,
-                onto,
-                name,
-                repository.remote_info().rebase_auto_stash,
-            )
-            .conflicting(conflict))
+            Ok(rebase(repository, &branch, onto, name))
         }),
         UserEvent::Merge => checked_out().map(|_| {
             let branch_label = branch.clone().unwrap_or_else(|| "HEAD".into());
@@ -414,6 +400,19 @@ fn not_head(repository: &Repository, hash: &CommitHash, what: &str) -> Result<()
 fn sort_newest_first(repository: &Repository, mut hashes: Vec<CommitHash>) -> Vec<CommitHash> {
     repository.sort_newest_first(&mut hashes);
     hashes
+}
+
+// Rebasing the current `branch` onto `onto`, shown as `label`.
+fn rebase(repository: &Repository, branch: &str, onto: String, label: &str) -> GitDialog {
+    let conflict = rebase_conflict(repository, &onto);
+    let between = Between {
+        branches: repository.branches_between(&onto),
+        by_config: repository
+            .config("rebase.updateRefs")
+            .is_some_and(|value| parse_git_bool(&value) == Some(true)),
+    };
+    let auto_stash = repository.remote_info().rebase_auto_stash;
+    GitDialog::rebase(branch, onto, label, auto_stash, between).conflicting(conflict)
 }
 
 // The conflicts rebasing the current branch onto `onto` stops at: the commits on it and not on
