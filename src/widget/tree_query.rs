@@ -200,11 +200,15 @@ fn path_matcher(smart_case: bool) -> &'static SkimMatcherV2 {
 pub fn name_matches(name: &str, query: &str, options: SearchOptions) -> bool {
     // yes or no: a lowercased copy alone, not the map of where each character was that
     // `match_range` makes to say where; asked of every row of a tree as the filter is typed
-    if !options.fuzzy && !name.is_ascii() && case_insensitive(options.smart_case, query) {
+    if !name.is_ascii() && case_insensitive(options.smart_case, query) {
         // each character on its own, as `match_range` lowers them: the whole string's makes a
         // final Σ ς, which the highlight would have as σ
         let lower: String = name.chars().flat_map(char::to_lowercase).collect();
-        return lower.contains(&query.to_lowercase());
+        let query = query.to_lowercase();
+        if !options.fuzzy || query.is_empty() {
+            return lower.contains(&query);
+        }
+        return CASE_SENSITIVE_MATCHER.fuzzy_match(&lower, &query).is_some();
     }
     if !options.fuzzy || query.is_empty() {
         return match_range(name, query, options).is_some();
@@ -234,7 +238,26 @@ pub fn match_range(
             .or_else(|| query.is_empty().then_some(0))?;
         return Some(start..start + query.len());
     }
-    // lowercasing can change byte lengths: each char lowercased, with where it is in `text`
+    let (lower, origins) = lowercased(text);
+    let query = query.to_lowercase();
+    let start = lower.find(&query)?;
+    let end = start + query.len();
+    // whole characters of `text`: the one it starts in, up to the next one not part of it
+    let first = origins.partition_point(|(from, _)| *from < start);
+    let first = origins.get(first).map_or(text.len(), |(_, at)| *at);
+    let last = origins[..origins.partition_point(|(from, _)| *from < end)].last();
+    let last = last.map_or(first, |(_, at)| {
+        text[*at..]
+            .chars()
+            .next()
+            .map_or(*at, |c| at + c.len_utf8())
+    });
+    Some(first..last.max(first))
+}
+
+// `text` with each char lowercased, which can change byte lengths and make several of one; for
+// each char of it, where it is in it and where the one it came from is in `text`.
+fn lowercased(text: &str) -> (String, Vec<(usize, usize)>) {
     let mut lower = String::new();
     let mut origins = Vec::new();
     for (at, c) in text.char_indices() {
@@ -243,14 +266,7 @@ pub fn match_range(
             lower.push(l);
         }
     }
-    let query = query.to_lowercase();
-    let start = lower.find(&query)?;
-    let end = start + query.len();
-    let origin = |i: usize| {
-        let found = origins.iter().find(|(from, _)| *from >= i);
-        found.map_or(text.len(), |(_, at)| *at)
-    };
-    Some(origin(start)..origin(end))
+    (lower, origins)
 }
 
 // Which way to go from the selection, to the next or the previous one; round, see `around`.
@@ -421,14 +437,22 @@ pub fn match_ranges(
     if !options.fuzzy || query.is_empty() {
         return match_range(name, query, options).into_iter().collect();
     }
-    let matcher = path_matcher(options.smart_case);
-    let Some((_, indices)) = matcher.fuzzy_indices(name, query) else {
-        return vec![];
-    };
+    // where the chars picked are in `name`, in order as the matcher gives them; it ignores the
+    // case of ASCII letters only
+    let picked: Option<Vec<usize>> =
+        if !name.is_ascii() && case_insensitive(options.smart_case, query) {
+            let (lower, origins) = lowercased(name);
+            let found = CASE_SENSITIVE_MATCHER.fuzzy_indices(&lower, &query.to_lowercase());
+            found.map(|(_, indices)| indices.into_iter().map(|i| origins[i].1).collect())
+        } else {
+            let starts: Vec<usize> = name.char_indices().map(|(at, _)| at).collect();
+            let found = path_matcher(options.smart_case).fuzzy_indices(name, query);
+            found.map(|(_, indices)| indices.into_iter().map(|i| starts[i]).collect())
+        };
+    let picked = picked.unwrap_or_default();
     let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
-    for (i, (at, c)) in name.char_indices().enumerate() {
-        // in order, as the matcher gives them
-        if indices.binary_search(&i).is_err() {
+    for (at, c) in name.char_indices() {
+        if picked.binary_search(&at).is_err() {
             continue;
         }
         match ranges.last_mut() {
@@ -526,8 +550,17 @@ mod tests {
     // Whether a name matches is what its ranges say, which drawing highlights, in every mode.
     #[test]
     fn test_name_matches_as_its_ranges_say() {
-        let names = ["src/main.rs", "Fix the Parser", "naïve café", "", "aaa"];
-        let queries = ["", "main", "MAIN", "fp", "FP", "café", "Ï", "zz", "a"];
+        let names = [
+            "src/main.rs",
+            "Fix the Parser",
+            "naïve café",
+            "KÖLN İx",
+            "",
+            "aaa",
+        ];
+        let queries = [
+            "", "main", "MAIN", "fp", "FP", "café", "Ï", "kö", "ix", "zz", "a",
+        ];
         for fuzzy in [false, true] {
             for smart_case in [false, true] {
                 let options = SearchOptions {
@@ -649,5 +682,35 @@ mod tests {
         assert_eq!(match_ranges("dïff.rs", "dïrs", fuzzy), [0..3, 6..8]);
         // only the rest of the path matched
         assert!(match_ranges("diff.rs", "src", fuzzy).is_empty());
+    }
+
+    // The matches are of whole characters of the text as it is, though lowercasing one can make
+    // more of them, as İ does i and a combining dot.
+    #[test]
+    fn test_matches_are_of_the_original_characters() {
+        for (text, query, smart_case, fuzzy, expected) in [
+            ("Serkan Tüysüz", "Tysz", false, true, "Tysz"),
+            ("更新📚", "更📚", false, true, "更📚"),
+            ("café", "é", false, false, "é"),
+            ("İstanbul", "is", true, true, "İs"),
+            ("İstanbul", "i\u{307}", true, true, "İ"),
+            ("KÖLN", "kö", true, true, "KÖ"),
+            ("ПРИВЕТ", "прт", true, true, "ПРТ"),
+            // a capital typed is matched as it is
+            ("Köln KÖLN", "KÖ", true, true, "KÖ"),
+            ("İstanbul", "i", true, false, "İ"),
+            ("İstanbul", "stan", true, false, "stan"),
+            ("Köln", "kö", true, true, "Kö"),
+            ("Köln", "kö", true, false, "Kö"),
+        ] {
+            let options = SearchOptions {
+                smart_case,
+                fuzzy,
+                ..Default::default()
+            };
+            let ranges = match_ranges(text, query, options);
+            let matched: String = ranges.into_iter().map(|range| &text[range]).collect();
+            assert_eq!(matched, expected, "{text:?} / {query:?}");
+        }
     }
 }

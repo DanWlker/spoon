@@ -905,8 +905,9 @@ pub fn stash_args(paths: &[String], message: &str, hides_untracked: bool) -> Git
 // it refreshed: one running in the background would make a git command running meanwhile, the
 // app's or the user's, fail on the lock, a rebase stopping halfway. `git diff` takes it whatever
 // this says, see `PATCH_DIFF_ARGS`; nothing that stages runs on a reload, see `resolved_conflicts`.
-// In tests, the git config of the user's home and system is left out, so the tests behave alike everywhere. A signature's check
-// would come before the fields read from `log`, `show` and `stash list`.
+// In tests, the git config, ignore and attributes files of the user's home and system are left
+// out, so the tests behave alike everywhere. A signature's check would come before the fields read
+// from `log`, `show` and `stash list`.
 pub fn git_command() -> Command {
     let mut cmd = Command::new("git");
     cmd.args(["-c", "log.showSignature=false"])
@@ -919,7 +920,12 @@ pub fn git_command() -> Command {
         .env("LANGUAGE", "en");
     // the repository a git hook running the tests was given would be written in place of theirs
     #[cfg(test)]
-    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+    // the ignore and attributes files are looked for in the home whatever the config says; git's
+    // merge helpers need it to exist
+    cmd.env("HOME", env!("CARGO_MANIFEST_DIR"))
+        .env_remove("XDG_CONFIG_HOME")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env_remove("GIT_EDITOR")
         .env_remove("GIT_DIR")

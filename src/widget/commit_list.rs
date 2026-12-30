@@ -1761,6 +1761,19 @@ mod tests {
     }
 
     #[test]
+    fn test_resize_to_fit_all_commits_preserves_selection() {
+        with_commit_list_state(&["first", "second"], |state| {
+            for height in [2, 3] {
+                state.update_height(1);
+                state.select_last();
+                assert_eq!(status(state), (0, 1, 1));
+                state.update_height(height);
+                assert_eq!(status(state), (1, 0, height));
+            }
+        });
+    }
+
+    #[test]
     fn test_scrolloff_keeps_context_for_selection_and_single_row_scrolling() {
         with_commit_list_state(&["commit"; 12], |state| {
             state.scrolloff = 2;
