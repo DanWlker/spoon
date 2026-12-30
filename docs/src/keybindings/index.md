@@ -25,6 +25,8 @@ A key acting on what still loads in the background (a diff, the files, a blame, 
 | Blame | the blame of the commit stepped to | every key but stepping again | |
 | Blame, just opened | the other commits changing the file | <kbd>[</kbd>, <kbd>]</kbd> and stepping on the commit shown; <kbd>e</kbd>, opening the file under its newest name | every other key |
 | The commit list, searching | the matches, found on another thread once typing pauses for 150ms | every key acting on the list, like <kbd>n/N</kbd>, which starts it at once | typing the search |
+| The commit list, as the app starts | the commits older than the newest 1000, shown first | searching, <kbd>G</kbd>, and going to a parent or folding a merge whose parents aren't loaded yet | every other key |
+| The sidebar, as the app starts | the commit of the selected ref, when it is older | <kbd>Enter</kbd> and the commands on its commit | every other key |
 | The blame opening | the blame | every key of the page under it | <kbd>Esc</kbd>, which stops it; the app's own keys |
 | The timeline opening | its first commit | every key of the page under it | <kbd>Esc</kbd>, which stops it; the app's own keys |
 | A popup looking for conflicts | the check | <kbd>Enter</kbd>, which runs once none were found, else shows them first | every other key |

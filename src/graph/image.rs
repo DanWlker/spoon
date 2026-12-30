@@ -130,23 +130,26 @@ impl<'a> GraphImageManager<'a> {
     // Takes over the images of the manager before it, on a graph laid out or loaded again: the
     // rows drawn the same keep their images, already in the terminal, so they aren't drawn again.
     // Those of the commits no longer shown, folded or gone like after a rebase, are deleted with
-    // the first frame, else they'd pile up in the terminal.
+    // the first frame, else they'd pile up in the terminal, and all of them when the cells changed
+    // width.
     pub fn with_images(mut self, images: GraphImages) -> Self {
         let GraphImages {
+            cell_width_type,
             mut images,
             mut image_ids,
             mut pending_uploads,
             mut deleting,
         } = images;
         images.retain(|commit_hash, _| {
-            let shown = self.graph.commit_pos_map.contains_key(commit_hash);
-            if !shown {
+            let kept = cell_width_type == self.cell_width_type
+                && self.graph.commit_pos_map.contains_key(commit_hash);
+            if !kept {
                 if let Some(image_id) = image_ids.remove(commit_hash) {
                     pending_uploads.extend(self.image_protocol.delete_image(image_id));
                     deleting.push(image_id);
                 }
             }
-            shown
+            kept
         });
         self.previous = images;
         self.image_ids = image_ids;
@@ -168,6 +171,7 @@ impl<'a> GraphImageManager<'a> {
         let mut images = std::mem::take(&mut self.previous);
         images.extend(self.prepared_image_map.drain());
         GraphImages {
+            cell_width_type: self.cell_width_type,
             images,
             image_ids: std::mem::replace(&mut self.image_ids, ImageIds::new()),
             pending_uploads: std::mem::take(&mut self.pending_uploads),
@@ -261,6 +265,7 @@ fn fingerprint(bytes: &[u8]) -> u64 {
 // or loaded again, see `GraphImageManager::with_images`.
 #[derive(Debug)]
 pub struct GraphImages {
+    cell_width_type: CellWidthType,
     images: FxHashMap<CommitHash, (u64, PreparedImage)>,
     image_ids: ImageIds,
     pending_uploads: Vec<String>,

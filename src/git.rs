@@ -325,6 +325,8 @@ pub struct Repository {
     // shared with the one replacing it on a reload, see `load_all_commits`
     commits: Vec<Arc<Commit>>,
     commit_indices: FxHashMap<CommitHash, usize>,
+    // see `is_newest_only`
+    newest_only: bool,
 
     children_map: ChildrenMap,
 
@@ -380,6 +382,13 @@ impl Repository {
         self.commit_indices
             .get(commit_hash)
             .map(|&index| &self.commits[index])
+    }
+
+    // Whether only its newest commits are loaded, for the app to start with while the others load,
+    // see `LoadOptions::load_newest`. The children of a commit loaded are loaded too, as git lists
+    // them before it, and so is whether HEAD has it; its parents may not be.
+    pub fn is_newest_only(&self) -> bool {
+        self.newest_only
     }
 
     // In the order `git log` gave them.

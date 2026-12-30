@@ -34,7 +34,7 @@ use crate::{
     widget::git_dialog::GitDialog,
     widget::ref_list::RefSelection,
     widget::style::WHEEL_ROWS,
-    Loader, Restart,
+    CellWidth, Loader, Restart, NEWEST_COMMITS,
 };
 
 // The terminal the app is laid out in, (columns, rows).
@@ -63,7 +63,7 @@ enum Step {
     Draw(Box<dyn FnOnce(&str)>),
     Check(Box<dyn FnOnce(&App)>),
     // acts on the app right away, before what it starts in the background is done
-    Act(Box<dyn FnOnce(&mut App)>),
+    Act(Act),
     // a frame drawn, and the cell of the text in it (moved by the offset) kept for `Mouse`
     Locate(&'static str, (i32, i32)),
     // the mouse at the cell located last, in the frame drawn then
@@ -86,6 +86,9 @@ enum TestGesture {
     WheelUp,
     Hover,
 }
+
+// Something done to the app right away.
+type Act = Box<dyn FnOnce(&mut App)>;
 
 // A frame drawn, cell by cell.
 type Cells = Vec<Vec<String>>;
@@ -206,6 +209,8 @@ struct Harness {
     loads: std::cell::Cell<usize>,
     // how many times the graph was laid out again after folding a merge, those dropped included
     regraphs: std::cell::Cell<usize>,
+    // done to the app as it starts, before the commits older than its first ones land
+    at_start: Option<Act>,
     quit: bool,
 }
 
@@ -220,6 +225,7 @@ impl Harness {
             },
             graph_width: None,
             launch,
+            newest: NEWEST_COMMITS,
         };
         Harness {
             path: path.to_path_buf(),
@@ -228,6 +234,7 @@ impl Harness {
             ec: EventController::without_terminal(),
             loads: Default::default(),
             regraphs: Default::default(),
+            at_start: None,
             quit: false,
         }
     }
@@ -239,6 +246,7 @@ impl Harness {
         let mut steps = steps.into_iter().flatten();
         let (path, ctx, ec, quit) = (&self.path, &self.ctx, &self.ec, &mut self.quit);
         let (loads, regraphs) = (&self.loads, &self.regraphs);
+        let at_start = &mut self.at_start;
         let (repository, layout) = self.loader.load_work()().unwrap();
         let mut repository = Arc::new(repository);
         loads.set(loads.get() + 1);
@@ -246,12 +254,17 @@ impl Harness {
             before: None,
             layout,
             images: None,
+            cells: CellWidth::Fit,
         };
         loop {
             // what the app was before reloading, None once done
             let next = self
                 .loader
                 .with_app(&repository, SIZE, ctx, ec, restart, |mut app| loop {
+                    if let Some(act) = at_start.take() {
+                        app.prepare_render(Rect::new(0, 0, SIZE.0, SIZE.1));
+                        act(&mut app);
+                    }
                     if let Some(ret) = settle(&mut app, ec, ctx, loads, regraphs) {
                         return match ret {
                             Ret::Quit => {
@@ -284,6 +297,7 @@ impl Harness {
                         before: Some((shell, context)),
                         layout: *layout,
                         images,
+                        cells: CellWidth::after(&repository),
                     };
                     if let Some(reloaded) = reloaded {
                         repository = Arc::new(*reloaded);
@@ -7929,4 +7943,145 @@ fn test_rebase_moves_the_branches_in_between_when_checked() {
             assert_eq!(subject(path, "elsewhere~2"), "c1\n");
         }),
     ]);
+}
+
+// `path` started with its `newest` commits only, `at_start` done to the app before the others land.
+fn from_newest(
+    path: &Path,
+    newest: usize,
+    launch: Launch,
+    at_start: impl FnOnce(&mut App) + 'static,
+) -> Harness {
+    let mut harness = Harness::new(path, launch);
+    harness.loader.newest = newest;
+    harness.at_start = Some(Box::new(at_start));
+    harness
+}
+
+fn press(app: &mut App, keys: &str) {
+    for key in keys.split(' ') {
+        let _ = app.handle_event(AppEvent::Key(parse_key_event(key).unwrap()));
+    }
+}
+
+fn subjects(app: &App) -> Vec<String> {
+    let commits = app.repository.all_commits().iter();
+    commits.map(|c| c.subject.clone()).collect()
+}
+
+// The app starts with the newest commits, the others landing after. A key looking among those
+// waits for them; the others act at once.
+#[test]
+fn test_newest_commits_show_before_the_others_load() {
+    // the newest commits first shown, the keys pressed then, whether they wait, and the commit
+    // selected in the end
+    for (newest, pressed, waits, selected) in [
+        (1, "shift-g", true, "c1"),
+        (1, "/ f e a t enter", true, "feat1"),
+        (1, "[", true, "c1"),
+        // moving stays where it went, and the parent of c2, c1, isn't loaded
+        (2, "j", false, "feat1"),
+        (2, "k", false, "c2"),
+        // the branches: feat, then master
+        (1, "1 g j", false, "feat1"),
+        (1, "1 g j enter", true, "feat1"),
+        // moved on since, the list keeps its own selection
+        (1, "1 g j esc k", false, "c2"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = repository(dir.path());
+        let mut harness = from_newest(&path, newest, launch(), move |app| {
+            assert_eq!(subjects(app), ["c2", "feat1"][..newest], "{pressed:?}");
+            assert!(app.loads_older_commits());
+            press(app, pressed);
+            let kept = !app.shell.app_status.kept.is_empty();
+            assert_eq!(kept, waits, "{pressed:?}");
+        });
+        let ctx = Rc::get_mut(&mut harness.ctx).unwrap();
+        ctx.ui_config.refs.follow = true;
+        harness.run(vec![check(move |app| {
+            assert_eq!(subjects(app), ["c2", "feat1", "c1"], "{pressed:?}");
+            assert!(!app.repository.is_newest_only());
+            assert!(app.shell.app_status.kept.is_empty(), "{pressed:?}");
+            assert_eq!(selected_subject(app), selected, "{pressed:?}");
+        })]);
+    }
+}
+
+// With no more commits than the app starts with, or than `--max-count`, they load once.
+#[test]
+fn test_all_commits_shown_first_load_once() {
+    for (max_count, newest) in [(None, 4), (Some(2), 2), (Some(1), 2)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = repository(dir.path());
+        let mut harness = Harness::new(&path, launch());
+        harness.loader.newest = newest;
+        harness.loader.options.max_count = max_count;
+        harness.run(vec![]);
+        assert_eq!(harness.loads.get(), 1, "{max_count:?} {newest}");
+    }
+}
+
+// Started on HEAD, checked out on a commit older than those first shown.
+#[test]
+fn test_initial_selection_of_an_older_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path());
+    git(&path, &["checkout", "-q", "feat"]);
+    let launch = Launch {
+        selection: InitialSelection::Head,
+        ..launch()
+    };
+    let selected = check(|app| assert_eq!(selected_subject(app), "feat1"));
+    from_newest(&path, 1, launch, |_| {}).run(vec![selected]);
+}
+
+// The others failing to load says so and leaves the newest usable: the keys waiting for them act.
+#[test]
+fn test_older_commits_failing_to_load_keep_the_newest() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path());
+    let broken = path.join(".git/refs/heads/broken");
+    let mut harness = from_newest(&path, 2, launch(), move |app| {
+        // loaded again with a branch git can't read
+        std::fs::write(&broken, format!("{}\n", "1".repeat(40))).unwrap();
+        let context = app.view.refresh_context().unwrap();
+        app.start_reload(super::Restore::Current(Box::new(context)));
+        press(app, "shift-g");
+    });
+    harness.run(vec![check(|app| {
+        assert_notice(app, "git rev-list failed");
+        assert_eq!(subjects(app), ["c2", "feat1"]);
+        assert_eq!(selected_subject(app), "feat1");
+    })]);
+}
+
+// The graph of all the commits is wider than that of the newest: its cells are picked again.
+#[test]
+fn test_cells_fit_the_whole_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path());
+    for i in 0..90 {
+        // each its own commit
+        let message = format!("x{i}");
+        let args = ["commit-tree", "HEAD^{tree}", "-p", "HEAD~", "-m", &message];
+        let commit = git(&path, &args);
+        git(&path, &["branch", &format!("b{i}"), commit.trim()]);
+    }
+    let mut harness = from_newest(&path, 1, launch(), |_| {});
+    harness.run(vec![]);
+    let cells = harness.ctx.graph.borrow().cell_width_type;
+    assert_eq!(cells, CellWidthType::Single);
+}
+
+// The primary branch on a commit older than those first shown isn't warned about as missing.
+#[test]
+fn test_older_primary_branch_is_not_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path());
+    let mut harness = from_newest(&path, 1, launch(), |app| {
+        assert_eq!(notices(app), [""; 0]);
+    });
+    harness.loader.options.primary_branch = Some("feat".into());
+    harness.run(vec![check(|app| assert_eq!(notices(app), [""; 0]))]);
 }

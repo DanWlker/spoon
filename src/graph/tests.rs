@@ -3795,21 +3795,23 @@ fn graph_laid_out_again_keeps_the_images_of_the_rows_drawn_the_same() -> TestRes
     git.branch_d("feat");
 
     let repository = git::Repository::load(repo_path, git::SortCommit::Chronological, None)?;
-    let manager = |folded: &FxHashSet<git::CommitHash>| {
+    let manager_of = |folded: &FxHashSet<git::CommitHash>,
+                      cell_width_type: graph::CellWidthType| {
         let params = graph::ImageParams::new(
             &crate::color::GraphColorSet::new(&crate::config::GraphColorConfig::default()),
-            graph::CellWidthType::Double,
+            cell_width_type,
             false,
         );
         graph::GraphImageManager::new(
             graph::calc_graph(&repository, None, folded),
             params,
-            graph::CellWidthType::Double,
+            cell_width_type,
             graph::GraphStyle::Rounded,
             graph::GraphImageWidthMode::Compact,
             crate::protocol::ImageProtocol::KittyUnicode(crate::protocol::Escapes::Direct),
         )
     };
+    let manager = |folded: &_| manager_of(folded, graph::CellWidthType::Double);
     let hash = |subject: &str| {
         let commits = repository.all_commits();
         let commit = commits.iter().find(|c| c.subject == subject).unwrap();
@@ -3861,8 +3863,14 @@ fn graph_laid_out_again_keeps_the_images_of_the_rows_drawn_the_same() -> TestRes
     let uploads = upload_all(&mut unfolded);
     assert!((2..5).contains(&uploads), "{uploads} of 5 uploaded again");
     assert_eq!(cells(&unfolded, "base1"), base1);
+
+    // cells of another width keep none, as every row is drawn differently
+    let single = manager_of(&Default::default(), graph::CellWidthType::Single);
+    let mut single = single.with_images(unfolded.into_images());
+    assert_eq!(single.drain_pending_uploads().len(), 5);
+    assert_eq!(upload_all(&mut single), 5);
     // left to no one, so dropping it writes no deletes to the test's output
-    drop(unfolded.into_images());
+    drop(single.into_images());
 
     Ok(())
 }

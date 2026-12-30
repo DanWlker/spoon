@@ -123,6 +123,10 @@ const REFS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 // slow in big repositories; focusing the terminal checks right away, see `refresh_now`.
 const FILES_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 
+// How many of the newest commits the app starts with, the others loading while it shows them: more
+// than a screen or two shows, and as quick to load as fewer.
+const NEWEST_COMMITS: usize = 1000;
+
 // The error in words, like toml's naming the line of the config, not as Rust's `Debug` shows it.
 fn main() -> std::process::ExitCode {
     match run() {
@@ -173,6 +177,7 @@ fn run() -> Result<()> {
         },
         graph_width,
         launch,
+        newest: NEWEST_COMMITS,
     };
 
     let search_options = Rc::new(std::cell::Cell::new(core_config.search));
@@ -241,6 +246,7 @@ fn run() -> Result<()> {
         before: None,
         layout,
         images: None,
+        cells: CellWidth::Fit,
     };
 
     // of the message typed, as the app quits, said once the terminal is given back
@@ -273,6 +279,7 @@ fn run() -> Result<()> {
                     before: Some((shell, context)),
                     layout: *layout,
                     images,
+                    cells: CellWidth::after(&repository),
                 };
                 if let Some(reloaded) = reloaded {
                     let before = std::mem::replace(&mut repository, Arc::new(*reloaded));
@@ -295,6 +302,28 @@ struct Restart {
     layout: graph::GraphLayout,
     // the graph images of the app before, see `Ret::Regraph`
     images: Option<graph::GraphImages>,
+    cells: CellWidth,
+}
+
+// How wide the cells of the graph are, see `check::decide_cell_width_type`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellWidth {
+    // as fits the terminal
+    Fit,
+    // as they were before
+    Keep,
+}
+
+impl CellWidth {
+    // Those of the app made again after showing `before`: picked at the start and kept, so the graph
+    // is cut like on a resize; picked again after the newest commits only, the others may make the
+    // graph wider.
+    fn after(before: &git::Repository) -> Self {
+        match before.is_newest_only() {
+            true => CellWidth::Fit,
+            false => CellWidth::Keep,
+        }
+    }
 }
 
 // What the repository and its graph are loaded with, the same on each reload; the tests load
@@ -304,25 +333,26 @@ struct Loader {
     // the rest of how the graph is drawn is in `AppContext::graph`
     graph_width: Option<GraphWidthType>,
     launch: app::Launch,
+    // how many of the newest commits the app starts with, see `NEWEST_COMMITS`
+    newest: usize,
 }
 
 impl Loader {
-    // Loads the repository the app starts with, and lays its graph out, as work to run on
-    // another thread; the app reloads it in the background after.
+    // Loads the repository the app starts with, its newest commits, and lays its graph out, as work
+    // to run on another thread; the app loads the others in the background after.
     fn load_work(
         &self,
     ) -> impl FnOnce() -> std::result::Result<(git::Repository, graph::GraphLayout), String> + Send
     {
         let options = self.options.clone();
+        let newest = self.newest;
         move || {
-            let (loaded, layout) = app::load_laid_out(
-                &options,
-                None,
-                &Default::default(),
-                None,
-                &Default::default(),
-            )?;
-            let (git::Loaded::Repository(repository) | git::Loaded::RefsGone(repository)) = loaded;
+            let cancel = Default::default();
+            let repository = options.load_newest(newest, &cancel)?;
+            let primary_branch = options.primary_branch.as_deref();
+            let layout =
+                graph::GraphLayout::calc(&repository, primary_branch, &Default::default(), &cancel)
+                    .expect("laid out, never cancelled");
             Ok((repository, layout))
         }
     }
@@ -389,14 +419,13 @@ impl Loader {
             before: refresh,
             layout,
             images,
+            cells,
         } = restart;
         // laid out on the thread loading it; a merge folded or unfolded meanwhile is laid out
         // again there, see `App::regraph_if_stale`
         let graph = graph::Graph::of(repository, layout);
-        // picked at the start and kept when made again: the graph then is cut like on a resize,
-        // instead of the app quitting on a reload in a narrow terminal
-        let cell_width_type = match &refresh {
-            None => {
+        let cell_width_type = match cells {
+            CellWidth::Fit => {
                 // the commits panel, inside its borders, beside the sidebar
                 let page = size
                     .0
@@ -404,7 +433,7 @@ impl Loader {
                     .saturating_sub(2);
                 check::decide_cell_width_type(&graph, page, self.graph_width)
             }
-            Some(_) => ctx.graph.borrow().cell_width_type,
+            CellWidth::Keep => ctx.graph.borrow().cell_width_type,
         };
         ctx.graph.borrow_mut().cell_width_type = cell_width_type;
         let graph_image_manager = ctx.graph_image_manager(graph);

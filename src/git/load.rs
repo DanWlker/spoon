@@ -173,6 +173,7 @@ impl Repository {
             submodule_repositories: Default::default(),
             commits,
             commit_indices,
+            newest_only: false,
             children_map,
             ref_map,
             head,
@@ -234,6 +235,25 @@ impl LoadOptions {
             }
             loaded => loaded.map(Loaded::Repository),
         }
+    }
+
+    // Loads the `count` newest commits, for the app to start with, see
+    // `Repository::is_newest_only`; all of them when there are no more to load.
+    pub fn load_newest(
+        &self,
+        count: usize,
+        cancel: &Cancel,
+    ) -> std::result::Result<Repository, String> {
+        let loads_all = self.max_count.is_some_and(|max| max <= count);
+        let options = LoadOptions {
+            max_count: Some(self.max_count.map_or(count, |max| max.min(count))),
+            ..self.clone()
+        };
+        let (Loaded::Repository(mut repository) | Loaded::RefsGone(mut repository)) =
+            options.load(None, None, cancel)?;
+        // with stashes there may be no more: loading again then only finds the same
+        repository.newest_only = !loads_all && repository.commits.len() >= count;
+        Ok(repository)
     }
 }
 

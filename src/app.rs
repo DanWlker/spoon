@@ -133,7 +133,7 @@ pub enum Ret {
 mod status_bar;
 
 // Loads the repository of `options` with the history of `revisions` (None: all of it), and lays
-// its graph out with the `folded` merges: when the app starts, and reloads, on another thread,
+// its graph out with the `folded` merges: when the app reloads, on another thread,
 // stopping once `cancel` says so. `before` is the repository a reload replaces, whose commits it
 // shares, see `Repository::load_scoped`.
 pub fn load_laid_out(
@@ -264,7 +264,7 @@ pub struct AppShell {
     // when the layout of the graph running after folding merges started, see `App::start_regraph`
     regraph: Option<PendingRegraph>,
     // the commit to select once the graph laid out with merges unfolded to show it lands, see
-    // `App::reveal_sidebar_selection`
+    // `App::reveal_sidebar_selection`, or once it is loaded, see `App::loads_older_commits`
     reveal: Option<CommitHash>,
     // what the mouse does, from its events, see `Pointer`
     pointer: Pointer,
@@ -590,8 +590,9 @@ impl<'a> App<'a> {
             None => (None, None),
         };
         let graph = graph_image_manager.graph();
-        // kept past the move of the manager into the commit list below
-        let warning = graph.warning.clone();
+        // kept past the move of the manager into the commit list below; with the newest commits only,
+        // the primary branch may be on an older one, still loading
+        let warning = (graph.warning.clone()).filter(|_| !repository.is_newest_only());
         // diffing a ref from the sidebar, the commits off the current branch are dimmed as
         // everywhere when one of the two is it, else both are shown alike
         let dimming = match shell.as_ref().map(|s| &s.graph_filter) {
@@ -719,6 +720,16 @@ impl<'a> App<'a> {
                 }
                 if launch.fetch && !repository.remotes().is_empty() {
                     app.fetch_on_launch();
+                }
+                if repository.is_newest_only() {
+                    // checked out on an older commit, selected once it is loaded
+                    if let InitialSelection::Head = launch.selection {
+                        let head = repository.head_commit();
+                        app.shell.reveal = head.filter(|head| repository.commit(head).is_none());
+                    }
+                    if let Some(context) = app.view.refresh_context() {
+                        app.start_reload(Restore::Current(Box::new(context)));
+                    }
                 }
             }
         }
@@ -1705,6 +1716,10 @@ impl App<'_> {
         if !keys.takes(event) {
             return;
         }
+        // moved on from the commit to select once it shows
+        if event.moves_selection() && self.current_scope() == Scope::CommitList {
+            self.shell.reveal = None;
+        }
         match keys.meaning(event) {
             event if event.home_scope() == Scope::Graph => self.handle_graph_event(event),
             event => self.view.handle_event(event, key),
@@ -2228,6 +2243,12 @@ impl App<'_> {
 
     // Shows the selected ref on the graph; the commit details stay open, showing its commit.
     fn select_sidebar_selection(&mut self) {
+        if self.loads_older_commits() {
+            // selected once loaded
+            self.shell.reveal = self
+                .sidebar_target()
+                .filter(|target| self.repository.commit(target).is_none());
+        }
         let Some(name) = self.shell.sidebar.selected_git_name() else {
             return;
         };
@@ -2266,6 +2287,10 @@ impl App<'_> {
         }
         self.blur_sidebar();
         if !self.view.select_commit(commit) {
+            if self.loads_older_commits() && self.repository.commit(commit).is_none() {
+                self.shell.reveal = Some(commit.clone());
+                return;
+            }
             let message = format!("{} isn't shown in the graph", commit.as_short_hash());
             self.ec.send(AppEvent::NotifyWarn(message));
         }
@@ -3544,6 +3569,9 @@ impl App<'_> {
             Some(_) => return false,
             None => {}
         }
+        if self.waits_for_older_commits(event) {
+            return true;
+        }
         if self.shell.sidebar_focused() {
             return staging;
         }
@@ -3559,6 +3587,36 @@ impl App<'_> {
             self.view.search_now();
         }
         waits
+    }
+
+    // Whether the app shows the newest commits while the older ones load, see
+    // `Repository::is_newest_only`; not once loading them failed.
+    fn loads_older_commits(&self) -> bool {
+        self.repository.is_newest_only() && self.shell.reload.is_some()
+    }
+
+    // Whether `event` looks among the older commits still loading: searching, going to the last
+    // commit or to a parent not loaded, folding a merge of one, or acting on the commit of a ref
+    // not loaded.
+    fn waits_for_older_commits(&self, event: UserEvent) -> bool {
+        use UserEvent::*;
+        if !self.loads_older_commits() {
+            return false;
+        }
+        let missing = |hash: &CommitHash| self.repository.commit(hash).is_none();
+        match (self.current_scope(), event) {
+            (Scope::CommitList, Search | GoToNext | GoToPrevious | GoToBottom) => true,
+            (Scope::CommitList, GoToParent | NavigateLeft | NavigateRight) => {
+                self.view.as_list_state().is_some_and(|list| {
+                    let selected = list.selected_commit_hash();
+                    self.repository.parents_hash(selected).iter().any(missing)
+                })
+            }
+            (Scope::Sidebar, event) if event == Confirm || event.home_scope() == Scope::Graph => {
+                self.sidebar_target().as_ref().is_some_and(missing)
+            }
+            _ => false,
+        }
     }
 
     // Runs the keys kept, see `Kept`, while what they act on is loaded; returns whether it ran one.
@@ -3749,8 +3807,10 @@ impl App<'_> {
             Restore::Given(context) => *context,
         };
         // the graph is drawn with the merges folded now, which show the commit to reveal: the
-        // graph laid out for it, of the repository before, no longer lands
-        if let Some(commit) = self.shell.reveal.take() {
+        // graph laid out for it, of the repository before, no longer lands; it may not be loaded
+        // still, with `--max-count`
+        let reveal = self.shell.reveal.take();
+        if let Some(commit) = reveal.filter(|commit| repository.commit(commit).is_some()) {
             context.list_context_mut().select = Reselect::Commit(commit);
         }
         // drawn over the last frame, like after folding a merge

@@ -70,7 +70,11 @@ impl App<'_> {
             return Some(names.join(", "));
         }
         let shell = &self.shell;
-        let reload = shell.reload.as_ref().map(|r| (r.started, "Reloading"));
+        let reloading = match self.loads_older_commits() {
+            true => "Loading the older commits",
+            false => "Reloading",
+        };
+        let reload = shell.reload.as_ref().map(|r| (r.started, reloading));
         let regraph = shell
             .regraph
             .as_ref()
