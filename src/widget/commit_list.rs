@@ -727,6 +727,11 @@ impl<'a> CommitListState<'a> {
     // How the applied search went, None without one.
     pub fn search_outcome(&self) -> Option<SearchOutcome> {
         let query = self.query.search().filter(|_| self.search_applied())?;
+        // the matches are still those of the search before
+        if self.is_search_pending() {
+            let query = query.to_string();
+            return Some(SearchOutcome::Searching { query });
+        }
         let selected = self.cursor.selected();
         Some(SearchOutcome::of(
             query,
@@ -2573,6 +2578,36 @@ mod tests {
             state.finish_search();
             assert_eq!(state.rows()[state.cursor.selected()].subject, "fix parser");
             assert!(!state.is_search_pending());
+        });
+    }
+
+    // Kept with enter before its matches are found, the search says neither that there are none
+    // nor how many the query before matched.
+    #[test]
+    fn test_search_kept_before_it_ran_says_it_is_searching() {
+        with_commit_list_state(&["other", "fix parser"], |state| {
+            let searching = |query: &str| Some((format!("Searching (query: \"{query}\")"), false));
+            let press = |state: &mut CommitListState<'_>, code: KeyCode| {
+                if state.query_mut().handle_key(KeyEvent::from(code)).is_some() {
+                    state.search_changed();
+                }
+            };
+            state.start_search();
+            press(state, KeyCode::Char('r'));
+            press(state, KeyCode::Enter);
+            assert_eq!(matched(state), searching("r"));
+            state.finish_search();
+            let found = ("Match 1 of 2 (query: \"r\")".into(), true);
+            assert_eq!(matched(state), Some(found));
+
+            // typed on from there
+            state.start_search();
+            press(state, KeyCode::Char('s'));
+            press(state, KeyCode::Enter);
+            assert_eq!(matched(state), searching("rs"));
+            state.finish_search();
+            let found = ("Match 1 of 1 (query: \"rs\")".into(), true);
+            assert_eq!(matched(state), Some(found));
         });
     }
 

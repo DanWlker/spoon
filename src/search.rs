@@ -6,6 +6,10 @@ use umbra::optional;
 // isn't a match.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchOutcome {
+    // still running, its matches not known yet
+    Searching {
+        query: String,
+    },
     Found {
         index: usize,
         total: usize,
@@ -55,6 +59,7 @@ impl SearchOutcome {
 impl std::fmt::Display for SearchOutcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            SearchOutcome::Searching { query } => write!(f, "Searching (query: \"{query}\")"),
             SearchOutcome::Found {
                 index,
                 total,

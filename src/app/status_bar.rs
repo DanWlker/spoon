@@ -148,7 +148,9 @@ impl App<'_> {
             StatusLine::SearchResult { outcome, options } => {
                 let span = Span::raw(outcome.to_string());
                 left.push(match outcome {
-                    SearchOutcome::Found { .. } => span.fg(theme.status_info_fg),
+                    SearchOutcome::Searching { .. } | SearchOutcome::Found { .. } => {
+                        span.fg(theme.status_info_fg)
+                    }
                     SearchOutcome::NotFound { .. } => span.fg(theme.status_warn_fg).bold(),
                 });
                 right.push(Span::raw(format!("{options} ")).fg(theme.muted_fg));
