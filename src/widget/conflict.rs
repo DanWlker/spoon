@@ -427,7 +427,7 @@ end
         assert!(!merged.status.success());
         assert!(git(path, &["diff", "--name-only", "--diff-filter=U"]).contains('f'));
 
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let view = ConflictView::load(repository.path(), "f", &Cancel::default());
         let view = view.sides().unwrap();
         assert_eq!(view.conflicts, 1);
@@ -461,7 +461,7 @@ end
         assert!(!merged.status.success());
         std::fs::write(path.join("f"), "\0\n<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n").unwrap();
 
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let view = ConflictView::load(repository.path(), "f", &Cancel::default());
         let view = view.sides().unwrap();
         assert_eq!(view.conflicts, 0);

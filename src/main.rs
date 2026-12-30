@@ -153,7 +153,6 @@ fn run() -> Result<()> {
         .initial_selection
         .or(core_config.option.initial_selection)
         .unwrap_or(InitialSelection::Latest);
-    let mailmap = core_config.git.mailmap;
     let primary_branch = args.primary_branch.filter(|s| !s.is_empty());
     let launch = app::Launch {
         page: if args.local_changes {
@@ -170,7 +169,6 @@ fn run() -> Result<()> {
             path: args.repo,
             sort: order,
             max_count,
-            mailmap,
             primary_branch,
         },
         graph_width,

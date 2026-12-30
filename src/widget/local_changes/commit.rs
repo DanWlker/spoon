@@ -10,11 +10,25 @@ pub struct CommitDraft {
     pub(super) summary: TextArea,
     pub(super) description: TextArea,
     pub(super) amend: Option<Amend>,
-    // git's prepared message put in the message box for the operation in progress, see
-    // `prepare_message`
-    pub(super) prepared_message: Option<String>,
+    // the message put in the message box, see `prepare_message`
+    pub(super) prepared: Prepared,
     // files conflicted when the changes last loaded, see `offer_resolved_commit`
     pub(super) conflicted: bool,
+}
+
+// The message the message box starts from, as the box holds it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) enum Prepared {
+    #[default]
+    None,
+    // git's, for the operation in progress or a squash merge
+    ByGit(String),
+    // `commit.template`, to be typed over: git refuses to commit it as it is; `hints` are its
+    // comment lines, left out of the message
+    Template {
+        message: String,
+        hints: Vec<String>,
+    },
 }
 
 // Amending the commit after `base`, the parent of HEAD: the staged section is compared to it
@@ -67,10 +81,25 @@ impl CommitDraft {
         self.amend.as_ref().map(|amend| amend.base.as_str())
     }
 
-    // The summary, then the description after a blank line.
+    // The summary, then the description after a blank line, without the hints of the template.
     pub(super) fn message(&self) -> String {
-        let summary = self.summary.text().trim().to_string();
-        let description = self.description.text().trim_end().to_string();
+        let hints = match &self.prepared {
+            // the message of a commit amended is no template typed over
+            Prepared::Template { hints, .. } if self.amend.is_none() => &hints[..],
+            _ => &[],
+        };
+        let typed = |text: &TextArea| {
+            let text = text.text();
+            let lines = text
+                .lines()
+                .filter(|l| !hints.iter().any(|h| h == l.trim_end()));
+            lines.collect::<Vec<_>>().join("\n")
+        };
+        let summary = typed(&self.summary).trim().to_string();
+        let mut description = typed(&self.description).trim_end().to_string();
+        if !hints.is_empty() {
+            description = description.trim_start_matches('\n').to_string();
+        }
         if description.trim().is_empty() {
             summary
         } else {
@@ -78,12 +107,32 @@ impl CommitDraft {
         }
     }
 
-    // The message typed, to keep over quitting: not git's, which it prepares again, nor that of the
+    // Whether the box holds what it was prepared with, or nothing.
+    fn is_unedited(&self) -> bool {
+        let message = self.message();
+        self.is_empty()
+            || match &self.prepared {
+                Prepared::None => false,
+                Prepared::ByGit(prepared) => *prepared == message,
+                Prepared::Template {
+                    message: prepared, ..
+                } => *prepared == message,
+            }
+    }
+
+    // Whether there is no message of the user's or of git's yet, only the template, if any: typing
+    // starts then rather than committing.
+    pub(super) fn is_untyped(&self) -> bool {
+        self.is_unedited() && !matches!(self.prepared, Prepared::ByGit(_))
+    }
+
+    // The message typed, to keep over quitting: not one prepared, which it is again, nor that of the
     // commit amended.
     pub fn typed_message(mut self) -> Option<String> {
         self.stop_amend();
-        let message = self.message();
-        (!message.is_empty() && self.prepared_message.as_ref() != Some(&message)).then_some(message)
+        (!self.is_unedited())
+            .then(|| self.message())
+            .filter(|message| !message.is_empty())
     }
 
     // Splits `message` into its first line and the rest, without the blank lines between.
@@ -112,7 +161,7 @@ impl LocalChangesState<'_> {
     // Focuses the commit section, typing the message right away when there is none yet.
     pub fn focus_commit(&mut self) {
         self.focus_files();
-        self.chosen = if self.draft.is_empty() {
+        self.chosen = if self.draft.is_untyped() {
             Focus::Typing(CommitField::Summary)
         } else {
             Focus::Commit(CommitField::Summary)
@@ -162,7 +211,7 @@ impl LocalChangesState<'_> {
     // Asks to confirm the commit (which also finishes a merge, cherry-pick or revert, or goes on with
     // the rebase it stopped in), or starts typing the message when there is none yet.
     pub fn commit(&mut self) -> Result<(), String> {
-        if self.draft.summary.text().trim().is_empty() {
+        if self.draft.summary.text().trim().is_empty() || self.draft.is_untyped() {
             self.focus_files();
             self.chosen = Focus::Typing(CommitField::Summary);
             return Ok(());
@@ -193,9 +242,10 @@ impl LocalChangesState<'_> {
             (Some(_), _) => CommitKind::AmendLast { branch },
             (None, finishing) => CommitKind::New { branch, finishing },
         };
-        let subject = self.draft.summary.text().trim().to_string();
-        let description = self.draft.description.text();
-        let body: Vec<String> = description.trim().lines().map(String::from).collect();
+        let message = self.draft.message();
+        let (subject, description) = message.split_once('\n').unwrap_or((&message, ""));
+        let subject = subject.to_string();
+        let body = description.trim().lines().map(String::from).collect();
         let files = self.changes.staged.clone();
         // amending a commit a rebase stopped at was warned about when it started
         let pushed = matches!(kind, CommitKind::AmendLast { .. })
@@ -267,29 +317,44 @@ impl LocalChangesState<'_> {
     }
 
     // Fills the message box with git's message for the operation in progress, or for a squash merge,
-    // and again when git's message changes, as at the next stop of a rebase or cherry-pick continued
-    // outside the app; a box edited or cleared since keeps what was typed. The message goes once the
+    // else with the template of the config, and again when that message changes, as at the next stop
+    // of a rebase or cherry-pick continued outside the app; a box edited or cleared since keeps what was typed. The message goes once the
     // operation is over, unless it was edited.
     pub(super) fn prepare_message(&mut self) {
         let message = match self.repository.operation_in_progress() {
             Some(_) => self.repository.prepared_message(),
             None => self.repository.squash_message(),
         };
-        // as the box holds it, to compare with what it holds
-        let message = message.map(|message| {
-            let mut draft = CommitDraft::default();
-            draft.set_message(&message);
-            draft.message()
-        });
-        if message == self.draft.prepared_message {
+        let mut fresh = CommitDraft::default();
+        match (message, self.repository.commit_template()) {
+            (Some(message), _) => {
+                fresh.set_message(&message);
+                fresh.prepared = Prepared::ByGit(fresh.message());
+            }
+            (None, Some(CommitTemplate { message, hints })) => {
+                // its first line is the summary's, blank in one starting with its hints
+                let (summary, description) = message.split_once('\n').unwrap_or((message, ""));
+                fresh.summary = TextArea::new(summary);
+                fresh.description = TextArea::new(description.trim_matches('\n'));
+                let hints = hints.clone();
+                let message = String::new();
+                fresh.prepared = Prepared::Template { message, hints };
+                // as the box holds it, to compare with what it holds
+                let held = fresh.message();
+                if let Prepared::Template { message, .. } = &mut fresh.prepared {
+                    *message = held;
+                }
+            }
+            (None, None) => {}
+        }
+        if fresh.prepared == self.draft.prepared {
             return;
         }
-        let unedited = self.draft.is_empty()
-            || self.draft.prepared_message.as_ref() == Some(&self.draft.message());
-        if unedited {
-            self.draft.set_message(message.as_deref().unwrap_or(""));
+        if self.draft.is_unedited() {
+            self.draft.summary = fresh.summary;
+            self.draft.description = fresh.description;
         }
-        self.draft.prepared_message = message;
+        self.draft.prepared = fresh.prepared;
     }
 
     // Once the last conflict of a rebase stop is resolved, in the app or outside, offers the commit

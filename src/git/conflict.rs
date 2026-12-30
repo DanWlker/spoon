@@ -437,7 +437,7 @@ mod tests {
         std::fs::write(path.join(name), "master\n").unwrap();
         git.add(&[name]);
         git.commit("master", "2024-01-03");
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
 
         let conflict = repository.first_conflict_work("HEAD", vec![(None, "feature".into())])(
             &Cancel::default(),
@@ -475,7 +475,7 @@ mod tests {
         repo.commit("existing", "2024-01-03");
         assert!(git_output(path, &["merge", "incoming"]).is_err());
 
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         repository
             .work_tree()
             .resolve_conflict("f", ConflictSide::Ours)
@@ -581,7 +581,7 @@ mod tests {
             [("lock".to_string(), true)]
         );
         assert!(resolved(b"both\n"));
-        let worktree = Repository::load(path, SortCommit::Chronological, None, false)
+        let worktree = Repository::load(path, SortCommit::Chronological, None)
             .unwrap()
             .work_tree();
         assert!(worktree.check_resolved(&["lock"]).is_ok());
@@ -598,7 +598,7 @@ mod tests {
         let repo = GitRepository::new(path);
         repo.init();
         repo.commit("base", "2024-01-01");
-        let worktree = Repository::load(path, SortCommit::Chronological, None, false)
+        let worktree = Repository::load(path, SortCommit::Chronological, None)
             .unwrap()
             .work_tree();
         std::fs::write(path.join(".git/index"), "broken").unwrap();
@@ -704,7 +704,7 @@ mod tests {
         assert!(git_output(path, &["merge", "incoming"]).is_err());
         std::fs::write(path.join("xa.txt"), "unsaved\n").unwrap();
 
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         repository
             .work_tree()
             .resolve_conflict("x*.txt", ConflictSide::Ours)
@@ -740,7 +740,7 @@ mod tests {
         repo.commit("existing", "2024-01-03");
         assert!(git_output(path, &["merge", "incoming"]).is_err());
 
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         repository
             .work_tree()
             .resolve_conflict("link", ConflictSide::Theirs)
@@ -790,7 +790,7 @@ mod tests {
         repo.commit("existing", "2024-01-03");
         assert!(git_output(path, &["merge", "incoming"]).is_err());
 
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         repository
             .work_tree()
             .resolve_conflict("sub", ConflictSide::Theirs)
@@ -844,7 +844,7 @@ mod tests {
         std::fs::rename(path.join("sub"), &other).unwrap();
         std::os::unix::fs::symlink("../other", path.join("sub")).unwrap();
 
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let err = repository
             .work_tree()
             .resolve_conflict("sub", ConflictSide::Theirs)
@@ -881,7 +881,7 @@ mod tests {
         assert!(git_output(path, &["merge", "incoming"]).is_err());
         std::fs::create_dir_all(path.join("sub")).unwrap();
 
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let err = repository
             .work_tree()
             .resolve_conflict("sub", ConflictSide::Theirs)

@@ -29,7 +29,7 @@ fn mailmap_enabled_rewrites_author_and_committer() -> TestResult {
     git.commit("commit", "2024-01-01");
     write_mailmap(repo_path);
 
-    let repository = Repository::load(repo_path, git::SortCommit::Chronological, None, true)?;
+    let repository = Repository::load(repo_path, git::SortCommit::Chronological, None)?;
     let commits = repository.all_commits();
     let commit = commits.first().unwrap();
 
@@ -50,8 +50,9 @@ fn mailmap_disabled_keeps_raw_identity() -> TestResult {
     git.init();
     git.commit("commit", "2024-01-01");
     write_mailmap(repo_path);
+    crate::test_support::git::git(repo_path, &["config", "log.mailmap", "false"]);
 
-    let repository = Repository::load(repo_path, git::SortCommit::Chronological, None, false)?;
+    let repository = Repository::load(repo_path, git::SortCommit::Chronological, None)?;
     let commits = repository.all_commits();
     let commit = commits.first().unwrap();
 
@@ -72,7 +73,7 @@ fn mailmap_enabled_without_mailmap_file_is_a_no_op() -> TestResult {
     git.init();
     git.commit("commit", "2024-01-01");
 
-    let repository = Repository::load(repo_path, git::SortCommit::Chronological, None, true)?;
+    let repository = Repository::load(repo_path, git::SortCommit::Chronological, None)?;
     let commits = repository.all_commits();
     let commit = commits.first().unwrap();
 
@@ -81,6 +82,33 @@ fn mailmap_enabled_without_mailmap_file_is_a_no_op() -> TestResult {
     assert_eq!(commit.committer_name, RAW_COMMITTER_NAME);
     assert_eq!(commit.committer_email, RAW_COMMITTER_EMAIL);
 
+    Ok(())
+}
+
+// The other places git reads one from, in the order it does.
+#[test]
+fn mailmap_of_the_config() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let repo_path = dir.path();
+    let git = test_git(repo_path);
+    git.init();
+    git.commit("commit", "2024-01-01");
+    write_mailmap(repo_path);
+    fs::rename(repo_path.join(".mailmap"), repo_path.join("names"))?;
+    let config = |args: &[&str]| {
+        crate::test_support::git::git(repo_path, &[&["config"], args].concat());
+    };
+    let author = || {
+        let repository = Repository::load(repo_path, git::SortCommit::Chronological, None);
+        repository.unwrap().all_commits()[0].author_name.clone()
+    };
+    assert_eq!(author(), RAW_AUTHOR_NAME);
+    config(&["mailmap.file", "names"]);
+    assert_eq!(author(), MAPPED_AUTHOR_NAME);
+    config(&["--unset", "mailmap.file"]);
+    let blob = crate::test_support::git::git(repo_path, &["hash-object", "-w", "names"]);
+    config(&["mailmap.blob", blob.trim()]);
+    assert_eq!(author(), MAPPED_AUTHOR_NAME);
     Ok(())
 }
 

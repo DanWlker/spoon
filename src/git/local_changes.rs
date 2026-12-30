@@ -11,15 +11,20 @@ use crate::path_tree::FileTree;
 use rustc_hash::FxHashSet;
 
 use super::{
-    command_line_parts, git_bytes, git_command, git_output, lock, output_result, pathspec_parts,
-    pathspecs, text_from_git, work_path, GitArgs, GitCommand, GitFile, GitFiles, Repository,
-    WorkTree,
+    command_line_parts, git_bytes, git_command, git_output, lock, output_result, parse_git_bool,
+    pathspec_parts, pathspecs, text_from_git, work_path, GitArgs, GitCommand, GitFile, GitFiles,
+    Repository, WorkTree,
 };
 
 impl Repository {
     #[cfg(test)]
     pub fn local_changes(&self) -> LocalChanges {
         load_local_changes(&self.path).unwrap()
+    }
+
+    // See `hides_untracked`.
+    pub fn hides_untracked(&self) -> bool {
+        hides_untracked(&self.path)
     }
 
     // Why `git status` failed in the working tree when the repository was loaded, the local
@@ -69,7 +74,8 @@ impl Repository {
         conflicted: &[&str],
     ) -> std::result::Result<Vec<GitArgs>, String> {
         // git status lists an untracked repository inside as `nested/`, which `clean -f` skips
-        if let Some(path) = untracked.iter().find(|path| path.ends_with('/')) {
+        let mut folders = untracked.iter().filter(|path| path.ends_with('/'));
+        if let Some(path) = folders.find(|path| work_path(&self.path, path).join(".git").exists()) {
             return Err(format!(
                 "{path} is a repository of its own, delete it yourself"
             ));
@@ -290,14 +296,30 @@ impl LocalChanges {
     }
 }
 
+// `status.showUntrackedFiles`.
+fn untracked_config(path: &Path) -> Option<String> {
+    git_output(path, &["config", "--get", "status.showUntrackedFiles"]).ok()
+}
+
+// Whether the config leaves the untracked files out of the local changes, like in a home directory
+// kept in git: stashing leaves them alone too.
+pub(super) fn hides_untracked(path: &Path) -> bool {
+    untracked_config(path)
+        .is_some_and(|v| v.trim() == "no" || parse_git_bool(v.trim()) == Some(false))
+}
+
 // The changes `git status` finds, which doesn't save in the index what it refreshed of it, see
 // `git_command`: the next checks look at the files a tool touched again, until git refreshes the
 // index, like on committing. Fails in bare repositories, which have no working tree, and in a
 // broken one, like a submodule whose git directory is gone.
 pub(super) fn load_local_changes(path: &Path) -> std::result::Result<LocalChanges, String> {
-    let args = ["status", "--porcelain=v1", "--untracked-files=all", "-z"];
+    let mut args = vec!["status", "--porcelain=v1", "-z"];
+    // each untracked file, like lazygit, unless the config says how to show them
+    if untracked_config(path).is_none() {
+        args.push("--untracked-files=all");
+    }
     let output = git_command()
-        .args(args)
+        .args(&args)
         .current_dir(path)
         .stdin(std::process::Stdio::null())
         .output()
@@ -639,7 +661,7 @@ mod tests {
         write("important.log", "keep\n");
 
         // only the files named, not those their names match as patterns
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let commands = repository
             .discard_commands(&["foo[1].txt"], &["*.log"], &[])
             .unwrap();
@@ -675,7 +697,7 @@ mod tests {
         }
         repo.add(&["t.txt"]);
         repo.commit("t", "2024-01-01");
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
 
         repository.ignore_path(Entry::File("a[1].txt")).unwrap();
         repository.ignore_path(Entry::Dir("build")).unwrap();
@@ -706,7 +728,7 @@ mod tests {
         repo.init();
         repo.commit("first", "2024-01-01");
         std::fs::write(path.join("a.txt"), "x").unwrap();
-        let repository = Repository::load(&path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(&path, SortCommit::Chronological, None).unwrap();
 
         assert!(repository.ignore_path(Entry::File("a.txt")).is_err());
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "kept\n");
@@ -722,7 +744,7 @@ mod tests {
         let path = dir.path();
         GitRepository::new(path).init();
         std::fs::write(path.join("a\n*"), "x").unwrap();
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         assert!(repository.ignore_path(Entry::File("a\n*")).is_err());
         assert!(!path.join(".gitignore").exists());
     }
@@ -740,7 +762,7 @@ mod tests {
         for file in names.iter().chain(&["xa.log", "qa.txt"]) {
             std::fs::write(path.join(file), "x").unwrap();
         }
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         for name in names {
             repository.ignore_path(Entry::File(name)).unwrap();
         }
@@ -764,7 +786,7 @@ mod tests {
         std::fs::write(path.join("sub/f"), "b").unwrap();
 
         let repository =
-            Repository::load(&path.join("sub"), SortCommit::Chronological, None, false).unwrap();
+            Repository::load(&path.join("sub"), SortCommit::Chronological, None).unwrap();
         let changes = repository.local_changes();
         assert_eq!(changes.unstaged[0].path, "sub/f");
         repository.work_tree().stage_paths(&["sub/f"]).unwrap();

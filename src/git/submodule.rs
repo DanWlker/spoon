@@ -278,8 +278,7 @@ mod tests {
         std::fs::write(sub.join("a.txt"), "three\n").unwrap();
         std::fs::write(sub.join("new.txt"), "new\n").unwrap();
 
-        let repository =
-            Repository::load(&superproject, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(&superproject, SortCommit::Chronological, None).unwrap();
         assert!(repository.is_submodule("sub"));
         let info = submodule_info(repository.path(), "sub").unwrap();
         let head = info.head.clone().unwrap();
@@ -343,8 +342,7 @@ mod tests {
         .unwrap();
         std::fs::write(index.trim_end(), "broken").unwrap();
 
-        let repository =
-            Repository::load(&superproject, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(&superproject, SortCommit::Chronological, None).unwrap();
         let info = submodule_info(repository.path(), "sub").unwrap();
         assert!(info.head.is_some());
         assert_eq!(info.uncommitted, None);
@@ -358,8 +356,7 @@ mod tests {
         // to the superproject above and read its HEAD
         std::fs::remove_file(superproject.join("sub/.git")).unwrap();
 
-        let repository =
-            Repository::load(&superproject, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(&superproject, SortCommit::Chronological, None).unwrap();
         let info = submodule_info(repository.path(), "sub").unwrap();
         assert_eq!(info.head, None);
         assert_eq!(info.uncommitted, None);
@@ -376,8 +373,7 @@ mod tests {
         std::fs::remove_dir_all(&sub).unwrap();
         std::os::unix::fs::symlink(dir.path().join("base"), &sub).unwrap();
 
-        let repository =
-            Repository::load(&superproject, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(&superproject, SortCommit::Chronological, None).unwrap();
         let info = submodule_info(repository.path(), "sub").unwrap();
         assert_eq!((info.head, info.uncommitted), (None, None));
         let loaded = repository.submodule_repository("sub", &info.index, "HEAD");

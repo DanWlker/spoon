@@ -16,6 +16,7 @@ use crate::{
     keybind::UserEvent,
     refresher::{Unhandled, Wake},
     search::SearchOutcome,
+    view::CopyForm,
     view::RefreshViewContext,
     widget::commit_tabs::DetailTab,
 };
@@ -73,6 +74,11 @@ pub enum AppEvent {
     RunAction(UserEvent),
     // closes the help or another window over everything
     CloseOverlay,
+    // the hashes of commits, shortened by git when short, see `Repository::short_hashes`
+    CopyHashes {
+        commits: Vec<CommitHash>,
+        form: CopyForm,
+    },
     CopyToClipboard {
         name: String,
         value: String,

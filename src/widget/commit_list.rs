@@ -20,7 +20,7 @@ use crate::{
     color::ColorTheme,
     context::AppContext,
     event::{AppEvent, Sender},
-    git::{Commit, CommitHash, Head, Ref, Repository, Tracking},
+    git::{short_hash_len, Commit, CommitHash, Head, Ref, Repository, Tracking},
     graph::{Fold, Graph, GraphImageManager, GraphImages},
     keybind::UserEvent,
     layout::{Closes, RowMap, Target},
@@ -1278,7 +1278,7 @@ fn calc_cell_widths(
 ) -> [Constraint; 4] {
     let pad = 2;
     let mut name_cell_width = name_width.saturating_add(pad);
-    let mut hash_cell_width = 7 + pad;
+    let mut hash_cell_width = short_hash_len() as u16 + pad;
     let mut date_cell_width = date_width.saturating_add(pad);
 
     // summed wider than the widths, which the config sets up to u16::MAX

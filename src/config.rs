@@ -170,8 +170,6 @@ pub struct CoreOptionConfig {
 #[optional(derives = [Deserialize], attrs = [serde(deny_unknown_fields)])]
 #[derive(Debug, Clone, PartialEq, Eq, SmartDefault)]
 pub struct CoreGitConfig {
-    #[default = false]
-    pub mailmap: bool,
     // the tool `git mergetool` runs, its own `merge.tool` config when None
     pub merge_tool: Option<String>,
 }
@@ -379,10 +377,7 @@ mod tests {
                     graph_antialias: None,
                     initial_selection: None,
                 },
-                git: CoreGitConfig {
-                    mailmap: false,
-                    merge_tool: None,
-                },
+                git: CoreGitConfig { merge_tool: None },
                 search: SearchOptions {
                     target: SearchTarget::All,
                     smart_case: true,
@@ -447,7 +442,6 @@ mod tests {
             graph_antialias = true
             initial_selection = "head"
             [core.git]
-            mailmap = true
             [core.search]
             target = "author"
             smart_case = true
@@ -489,10 +483,7 @@ mod tests {
                     graph_antialias: Some(true),
                     initial_selection: Some(InitialSelection::Head),
                 },
-                git: CoreGitConfig {
-                    mailmap: true,
-                    merge_tool: None,
-                },
+                git: CoreGitConfig { merge_tool: None },
                 search: SearchOptions {
                     target: SearchTarget::Author,
                     smart_case: true,
@@ -574,10 +565,7 @@ mod tests {
                     graph_antialias: None,
                     initial_selection: None,
                 },
-                git: CoreGitConfig {
-                    mailmap: false,
-                    merge_tool: None,
-                },
+                git: CoreGitConfig { merge_tool: None },
                 search: SearchOptions {
                     target: SearchTarget::All,
                     smart_case: true,

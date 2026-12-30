@@ -1427,7 +1427,7 @@ mod tests {
         let git = GitRepository::new(path);
         git.init();
         git.commit("empty", "2024-01-01");
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let commit = repository.all_commits()[0].clone();
         let mut files = CommitFilesState::new(&repository, &commit, TreeView::Tree);
         files.ensure_loaded();
@@ -1451,7 +1451,7 @@ mod tests {
         fs::write(path.join("a.txt"), long).unwrap();
         git.add(&["a.txt"]);
         git.commit("first", "2024-01-01");
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let commit = repository.all_commits()[0].clone();
         let theme = test_ctx().color_theme.clone();
         let bar = |buf: &Buffer| {
@@ -1540,8 +1540,7 @@ mod tests {
 
         repo.add(&["sub"]);
         repo.commit("bump the submodule", "2024-01-04");
-        let repository =
-            Repository::load(&superproject, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(&superproject, SortCommit::Chronological, None).unwrap();
         (repository, superproject, first, second)
     }
 
@@ -1615,7 +1614,7 @@ mod tests {
         std::fs::write(path.join("b.txt"), "one\ntwo\n").unwrap();
         repo.add(&["a.txt", "b.txt"]);
         repo.commit("c1", "2024-01-01");
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let head = repository.head_commit().unwrap();
         let (commit, changes) = repository.commit_detail(&head);
         let mut state = CommitFilesState::new(&repository, &commit, TreeView::Tree);
@@ -1685,8 +1684,7 @@ mod tests {
         let repo = GitRepository::new(&superproject);
         repo.commit("remove the submodule", "2024-01-05");
 
-        let repository =
-            Repository::load(&superproject, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(&superproject, SortCommit::Chronological, None).unwrap();
         let bump = repository
             .all_commits()
             .iter()
@@ -1776,7 +1774,7 @@ mod tests {
         git.add(&["src/a.rs"]);
         git.commit("second", "2024-01-02");
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let commits = repository.all_commits();
         let (second, first) = (
             commits[0].commit_hash.clone(),
@@ -1972,7 +1970,7 @@ mod tests {
             .output()?;
         git.commit("rename a to x", "2024-01-04");
 
-        let repository = Repository::load(path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(path, SortCommit::Chronological, None)?;
         let hashes: Vec<CommitHash> = repository
             .all_commits()
             .iter()
@@ -2021,7 +2019,7 @@ mod tests {
         fs::write(path.join("b"), "b\n").unwrap();
         git.add(&["b"]);
         git.commit("add b", "2024-01-02");
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let hashes: Vec<CommitHash> = repository
             .all_commits()
             .iter()
@@ -2056,7 +2054,7 @@ mod tests {
         fs::write(path.join("b"), "b\n").unwrap();
         git.add(&["b"]);
         git.commit("add b", "2024-01-02");
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let hashes: Vec<CommitHash> = repository
             .all_commits()
             .iter()
@@ -2093,7 +2091,7 @@ mod tests {
         fs::write(repo_path.join("b.txt"), "b\n")?;
         git.add(&["a.txt", "b.txt"]);
         git.commit("first", "2024-01-01");
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let first = repository.all_commits()[0].commit_hash.clone();
         let mut state = CommitChangesState::new(&repository, test_ctx(), first, TreeView::Tree);
         let ec = crate::event::EventController::without_terminal();
@@ -2123,7 +2121,7 @@ mod tests {
         git.add(&["f"]);
         git.commit("second", "2024-01-02");
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let second = repository.all_commits()[0].commit_hash.clone();
         let mut state = CommitChangesState::new(&repository, test_ctx(), second, TreeView::Tree);
         state.ensure_loaded();
@@ -2213,7 +2211,7 @@ mod tests {
         fs::write(repo_path.join("f"), "one\n\ttwo\nthree\n")?;
         git.add(&["f"]);
         git.commit("first", "2024-01-01");
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let commit = repository.all_commits()[0].clone();
         let (_, changes) = repository.commit_detail(&commit.commit_hash);
         let mut state = CommitFilesState::new(&repository, &commit, TreeView::Tree);
@@ -2272,12 +2270,12 @@ mod tests {
                 .map(|r| format!("{}{}", r.depth, r.name))
                 .collect()
         };
-        let repository = Repository::load(path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(path, SortCommit::Chronological, None)?;
         let mut local = LocalChangesState::load(&repository);
         local.focus_section(crate::widget::local_changes::LocalChangesSection::Staged);
         let local_rows = names(local.rows());
         git.commit("second", "2024-01-02");
-        let repository = Repository::load(path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(path, SortCommit::Chronological, None)?;
         let head = repository.head_commit().unwrap();
         let state = CommitChangesState::new(&repository, test_ctx(), head, TreeView::Tree);
         assert_eq!(names(state.tree.rows()), local_rows);

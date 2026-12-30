@@ -646,7 +646,7 @@ mod tests {
         repo.add(&["b"]);
         repo.commit("c3", "2024-01-04");
         let head = CommitHash::from(repo.rev_parse_head().as_str());
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let ec = EventController::without_terminal();
         let mut view = TimelineView::new(&repository, &head, "b", test_ctx(), ec.sender()).unwrap();
         let key = KeyEvent::new(KeyCode::Null, KeyModifiers::NONE);
@@ -734,7 +734,7 @@ mod tests {
         fs::write(path.join("b"), "one\nTWO\n").unwrap();
         repo.add(&["b"]);
         repo.commit("c3", "2024-01-03");
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let ec = EventController::without_terminal();
         let cancel = crate::background::Cancel::default();
         let revision = repository.last_revision_work(&c2, "b")(&cancel).unwrap();
@@ -790,7 +790,7 @@ mod tests {
         git(path, &["mv", "a", "b"]);
         repo.commit("c2", "2024-01-02");
         let head = CommitHash::from(repo.rev_parse_head().as_str());
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let ec = EventController::without_terminal();
         let cancel = crate::background::Cancel::default();
         let revision = repository.last_revision_work(&head, "b")(&cancel).unwrap();
@@ -821,7 +821,7 @@ mod tests {
             repo.commit(text, date);
         }
         let head = CommitHash::from(repo.rev_parse_head().as_str());
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let ec = EventController::without_terminal();
         let mut view = TimelineView::new(&repository, &head, "a", test_ctx(), ec.sender()).unwrap();
         // the diff panel alone, the subjects of the commits beside it naming them too
@@ -868,7 +868,7 @@ mod tests {
             repo.commit(text, date);
         }
         let head = CommitHash::from(repo.rev_parse_head().as_str());
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let ec = EventController::without_terminal();
         let ctx = test_ctx();
         ctx.diff_layout.set(DiffLayout::Split);
@@ -917,7 +917,7 @@ mod tests {
             repo.commit(&format!("c{i}"), "2024-01-01");
         }
         let head = CommitHash::from(repo.rev_parse_head().as_str());
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let ec = EventController::without_terminal();
         let mut view = TimelineView::new(&repository, &head, "a", test_ctx(), ec.sender()).unwrap();
         view.cursor.fit(5, view.history.len(), 0);

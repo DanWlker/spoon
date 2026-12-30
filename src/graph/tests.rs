@@ -2251,7 +2251,7 @@ fn orphan_003() -> TestResult {
     git.commit("Root 3", "2024-01-03");
 
     // Every row has the same empty edge list, but its commit is in a different column.
-    let repository = git::Repository::load(repo_path, git::SortCommit::Chronological, None, true)?;
+    let repository = git::Repository::load(repo_path, git::SortCommit::Chronological, None)?;
     let graph = graph::calc_graph(&repository, None, &Default::default());
     assert!((0..graph.edges.len()).all(|row| graph.edges.at(row).is_empty()));
     assert_eq!(
@@ -2481,7 +2481,7 @@ fn complex_002() -> TestResult {
         }
     }
 
-    let repository = git::Repository::load(repo_path, git::SortCommit::Chronological, None, true)?;
+    let repository = git::Repository::load(repo_path, git::SortCommit::Chronological, None)?;
     let graph = graph::calc_graph(&repository, None, &Default::default());
     let mut connections: FxHashMap<(graph::EdgeType, usize), FxHashSet<(usize, usize)>> =
         FxHashMap::default();
@@ -3439,8 +3439,7 @@ fn primary_branch_001() -> TestResult {
 
     assert_graph_snapshots(repo_path, options);
 
-    let normal_repository =
-        git::Repository::load(repo_path, git::SortCommit::Chronological, None, true)?;
+    let normal_repository = git::Repository::load(repo_path, git::SortCommit::Chronological, None)?;
     let normal_graph = graph::calc_graph(&normal_repository, None, &Default::default());
     let normal_feature_tip = normal_graph
         .commits
@@ -3453,7 +3452,7 @@ fn primary_branch_001() -> TestResult {
     );
 
     for sort in [git::SortCommit::Chronological, git::SortCommit::Topological] {
-        let repository = git::Repository::load(repo_path, sort, None, true)?;
+        let repository = git::Repository::load(repo_path, sort, None)?;
         let graph = graph::calc_graph(&repository, Some("master"), &Default::default());
 
         assert_eq!(graph.warning, None);
@@ -3573,7 +3572,7 @@ fn primary_branch_merge_back() -> TestResult {
     git.commit("feat3", "2024-01-08");
     git.checkout("master");
 
-    let repository = git::Repository::load(repo_path, git::SortCommit::Chronological, None, true)?;
+    let repository = git::Repository::load(repo_path, git::SortCommit::Chronological, None)?;
     let graph = graph::calc_graph(&repository, Some("master"), &Default::default());
 
     let m4 = graph.commits.iter().find(|c| c.subject == "004").unwrap();
@@ -3618,7 +3617,7 @@ fn primary_branch_fallback_unresolved_or_none() -> TestResult {
     git.checkout("master");
     git.commit("003", "2024-01-03");
 
-    let repository = git::Repository::load(repo_path, git::SortCommit::Chronological, None, true)?;
+    let repository = git::Repository::load(repo_path, git::SortCommit::Chronological, None)?;
 
     let graph_none = graph::calc_graph(&repository, None, &Default::default());
     let graph_unknown =
@@ -3654,8 +3653,7 @@ fn primary_branch_max_count() -> TestResult {
 
     // Case 1: max_count = 2 (only feat3 and feat2 loaded, primary branch master tip is excluded)
     // Must return warning and fall back to the normal graph layout.
-    let repo_truncated =
-        git::Repository::load(repo_path, git::SortCommit::Chronological, Some(2), true)?;
+    let repo_truncated = git::Repository::load(repo_path, git::SortCommit::Chronological, Some(2))?;
     let graph_truncated = graph::calc_graph(&repo_truncated, Some("master"), &Default::default());
     let graph_normal = graph::calc_graph(&repo_truncated, None, &Default::default());
     assert_eq!(graph_truncated.commit_pos_map, graph_normal.commit_pos_map);
@@ -3666,8 +3664,7 @@ fn primary_branch_max_count() -> TestResult {
 
     // Case 2: max_count = 5 (all commits loaded, primary branch master tip is visible)
     // Feature commits must be on pos_x = 1, and master commits on pos_x = 0.
-    let repo_full =
-        git::Repository::load(repo_path, git::SortCommit::Chronological, Some(5), true)?;
+    let repo_full = git::Repository::load(repo_path, git::SortCommit::Chronological, Some(5))?;
     let graph_full = graph::calc_graph(&repo_full, Some("master"), &Default::default());
     let feat3_full = graph_full
         .commits
@@ -3684,8 +3681,7 @@ fn primary_branch_max_count() -> TestResult {
 
     // Case 3: max_count = 4 (feat3, feat2, feat1, 002 loaded; master tip 002 is included, older 001 truncated)
     // Pinning the visible part of the spine to column 0.
-    let repo_part =
-        git::Repository::load(repo_path, git::SortCommit::Chronological, Some(4), true)?;
+    let repo_part = git::Repository::load(repo_path, git::SortCommit::Chronological, Some(4))?;
     let graph_part = graph::calc_graph(&repo_part, Some("master"), &Default::default());
     let feat3_part = graph_part
         .commits
@@ -3722,7 +3718,7 @@ fn fold_merge_hides_what_it_brought_in() -> TestResult {
     let subjects = |graph: &graph::Graph| -> Vec<String> {
         graph.commits.iter().map(|c| c.subject.clone()).collect()
     };
-    let load = || git::Repository::load(repo_path, git::SortCommit::Chronological, None, true);
+    let load = || git::Repository::load(repo_path, git::SortCommit::Chronological, None);
 
     let repository = load()?;
     let graph = graph::calc_graph(&repository, None, &Default::default());
@@ -3798,7 +3794,7 @@ fn graph_laid_out_again_keeps_the_images_of_the_rows_drawn_the_same() -> TestRes
     git.merge(&["feat"], "2024-01-05");
     git.branch_d("feat");
 
-    let repository = git::Repository::load(repo_path, git::SortCommit::Chronological, None, true)?;
+    let repository = git::Repository::load(repo_path, git::SortCommit::Chronological, None)?;
     let manager = |folded: &FxHashSet<git::CommitHash>| {
         let params = graph::ImageParams::new(
             &crate::color::GraphColorSet::new(&crate::config::GraphColorConfig::default()),
@@ -3895,7 +3891,7 @@ fn prepared_images_far_from_the_screen_are_dropped() -> TestResult {
     import.stdin.take().unwrap().write_all(stream.as_bytes())?;
     assert!(import.wait()?.success());
 
-    let repository = git::Repository::load(repo_path, git::SortCommit::Chronological, None, true)?;
+    let repository = git::Repository::load(repo_path, git::SortCommit::Chronological, None)?;
     let params = graph::ImageParams::new(
         &crate::color::GraphColorSet::new(&crate::config::GraphColorConfig::default()),
         graph::CellWidthType::Double,
@@ -3946,8 +3942,7 @@ fn layout_stops_once_cancelled() -> TestResult {
     let git = &GitRepository::new(dir.path());
     git.init();
     git.commit("one", "2024-01-01");
-    let repository =
-        git::Repository::load(dir.path(), git::SortCommit::Chronological, None, false)?;
+    let repository = git::Repository::load(dir.path(), git::SortCommit::Chronological, None)?;
     let folded = FxHashSet::default();
     let layout = |cancel: Cancel| graph::GraphLayout::calc(&repository, None, &folded, &cancel);
     assert!(layout(Cancel::default()).is_some());
@@ -3968,7 +3963,7 @@ fn layout_of_another_repository_is_refused() {
             git.commit(subject, &format!("2024-01-0{}", i + 1));
         }
         let repository =
-            git::Repository::load(dir.path(), git::SortCommit::Chronological, None, false).unwrap();
+            git::Repository::load(dir.path(), git::SortCommit::Chronological, None).unwrap();
         (dir, repository)
     };
     let (_one, one) = load(&["a", "b"]);
@@ -3998,8 +3993,7 @@ fn merge_line_keeps_off_the_primary_column() -> TestResult {
     git.checkout("f");
     git.merge(&["g1"], "2024-01-05");
 
-    let repository =
-        git::Repository::load(dir.path(), git::SortCommit::Chronological, None, false)?;
+    let repository = git::Repository::load(dir.path(), git::SortCommit::Chronological, None)?;
     let graph = graph::calc_graph(&repository, Some("master"), &Default::default());
     let tip = graph
         .commits
@@ -4029,8 +4023,7 @@ fn stash_a_branch_points_at_is_shown_once() -> TestResult {
     git.stash("2024-01-02");
     crate::test_support::git::git(dir.path(), &["branch", "keep", "stash@{0}"]);
 
-    let repository =
-        git::Repository::load(dir.path(), git::SortCommit::Chronological, None, false)?;
+    let repository = git::Repository::load(dir.path(), git::SortCommit::Chronological, None)?;
     let mut hashes: Vec<_> = repository
         .all_commits()
         .iter()
@@ -4058,8 +4051,7 @@ fn stash_stored_twice_is_shown_once() -> TestResult {
     run(&["stash", "-u"]);
     run(&["stash", "store", "-m", "again", first.trim()]);
 
-    let repository =
-        git::Repository::load(dir.path(), git::SortCommit::Chronological, None, false)?;
+    let repository = git::Repository::load(dir.path(), git::SortCommit::Chronological, None)?;
     let mut hashes: Vec<_> = repository
         .all_commits()
         .iter()

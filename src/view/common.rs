@@ -14,8 +14,8 @@ use crate::{
     event::{AppEvent, Sender},
     external::editor_command,
     git::{
-        git_bytes, work_path, AfterTask, CommitHash, FileHistoryResult, FileRevision, GitCommand,
-        GitTask, PatchDirection, Repository,
+        git_bytes, short_hash_len, work_path, AfterTask, CommitHash, FileHistoryResult,
+        FileRevision, GitCommand, GitTask, PatchDirection, Repository,
     },
     graph_commands::{moves_head, single_commit_command, Compare},
     keybind::UserEvent,
@@ -137,35 +137,20 @@ impl CopyForm {
     }
 }
 
-// Copies a commit hash, short or in full.
-pub fn copy_hash(hash: &CommitHash, form: CopyForm) -> AppEvent {
-    let (name, value) = match form {
-        CopyForm::Full => ("Commit SHA", hash.as_str()),
-        CopyForm::Short => ("Commit SHA (short)", hash.as_short_hash()),
-    };
-    AppEvent::copy(name, value)
-}
-
-// Copies several commit hashes, short or in full, one per line.
-pub fn copy_hashes(hashes: &[CommitHash], form: CopyForm) -> AppEvent {
-    let (name, value): (&str, Vec<&str>) = match form {
-        CopyForm::Full => (
-            "Commit SHAs",
-            hashes.iter().map(CommitHash::as_str).collect(),
-        ),
-        CopyForm::Short => (
-            "Commit SHAs (short)",
-            hashes.iter().map(CommitHash::as_short_hash).collect(),
-        ),
-    };
-    AppEvent::copy(name, value.join("\n"))
+// Copies commit hashes, short or in full, one per line.
+pub fn copy_hashes(commits: &[CommitHash], form: CopyForm) -> AppEvent {
+    let commits = commits.to_vec();
+    AppEvent::CopyHashes { commits, form }
 }
 
 // The keys acting on a commit wherever it is shown: copying its hash, opening its page, checking
 // it out and selecting it on the graph.
 pub fn commit_event(event: UserEvent, commit: &CommitHash) -> Option<AppEvent> {
     match event {
-        UserEvent::ShortCopy | UserEvent::FullCopy => Some(copy_hash(commit, CopyForm::of(event))),
+        UserEvent::ShortCopy | UserEvent::FullCopy => Some(copy_hashes(
+            std::slice::from_ref(commit),
+            CopyForm::of(event),
+        )),
         UserEvent::OpenInBrowser | UserEvent::CopyLink => Some(AppEvent::Link {
             target: LinkTarget::Commit(commit.clone()),
             action: LinkAction::of(event),
@@ -363,13 +348,10 @@ pub fn file_link(
 // `line` from a diff or text, or says which is gone from it.
 pub fn edit_files(repository: &Repository, files: &[&str], line: Option<usize>) -> AppEvent {
     match repository.working_tree_paths(files) {
-        Ok(paths) => AppEvent::RunExternal(editor_command(&paths, line)),
+        Ok(paths) => AppEvent::RunExternal(editor_command(&repository.editor(), &paths, line)),
         Err(err) => AppEvent::NotifyError(err),
     }
 }
-
-// The hash of a commit is cut to this many characters in the blame and the timeline.
-pub const SHORT_HASH_WIDTH: usize = 7;
 
 // A commit changing a file, as the blame and the timeline show it: its hash, date and subject,
 // with what `search` matches in them highlighted.
@@ -386,7 +368,7 @@ pub fn revision_spans(
     let date = format_date(ctx, &revision.date);
     let mut spans = text(
         revision.commit.as_str(),
-        SHORT_HASH_WIDTH,
+        short_hash_len(),
         theme.list_hash_fg,
     );
     spans.push(Span::raw(" "));
@@ -629,8 +611,7 @@ mod tests {
         }
         git.add(&["a", "b"]);
         git.commit("init", "2024-01-01");
-        let repository =
-            Repository::load(dir.path(), SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(dir.path(), SortCommit::Chronological, None).unwrap();
 
         let short = copy_paths(&repository, ["a", "b"], CopyForm::Short);
         let AppEvent::CopyToClipboard { name, value } = short else {

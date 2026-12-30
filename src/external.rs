@@ -76,18 +76,18 @@ fn copy_to_clipboard_auto(value: String) -> Result<(), String> {
     })
 }
 
-// Opens `paths` in the user's editor: $VISUAL, then $EDITOR, then vi; one path at `line`, from
-// 1, when given, see `line_args`.
-// The variables are expanded by the shell, so they may include arguments, like "code --wait".
-pub fn editor_command(paths: &[PathBuf], line: Option<usize>) -> Vec<OsString> {
+// Opens `paths` in `editor`, see `Repository::editor`; one path at `line`, from 1, when given, see
+// `line_args`. The shell runs it, as git does, so it may include arguments, like "code --wait"; it
+// is the shell's own name too, see `command_name`.
+pub fn editor_command(editor: &str, paths: &[PathBuf], line: Option<usize>) -> Vec<OsString> {
     let mut command: Vec<OsString> = vec![
         "sh".into(),
         "-c".into(),
-        r#"exec ${VISUAL:-${EDITOR:-vi}} "$@""#.into(),
-        "sh".into(),
+        format!(r#"{editor} "$@""#).into(),
+        editor.into(),
     ];
     match (paths, line) {
-        ([path], Some(line)) => command.extend(line_args(&editor(), path, line)),
+        ([path], Some(line)) => command.extend(line_args(editor, path, line)),
         _ => command.extend(paths.iter().map(|path| path.into())),
     }
     command
@@ -111,14 +111,6 @@ fn line_args(editor: &str, path: &Path, line: usize) -> Vec<OsString> {
         "hx" | "helix" | "zed" | "subl" => vec![at_line()],
         _ => vec![path.into()],
     }
-}
-
-// The editor `editor_command` runs, as the variables name it.
-fn editor() -> String {
-    let set = |var| std::env::var(var).ok().filter(|v| !v.is_empty());
-    set("VISUAL")
-        .or_else(|| set("EDITOR"))
-        .unwrap_or_else(|| "vi".into())
 }
 
 // Resolves the conflicts of `path` (relative to `toplevel`) in a merge tool, git's merge.tool unless given.
@@ -157,10 +149,11 @@ pub fn exec_interactive(command: &[OsString]) -> Result<(), String> {
 
 // What the user knows the command by: the editor of `editor_command`, not the shell running it.
 fn command_name(command: &[OsString]) -> String {
-    if command[0] != "sh" {
-        return command[0].to_string_lossy().into_owned();
-    }
-    editor()
+    let name = match command {
+        [shell, _, _, editor, ..] if shell == "sh" => editor,
+        _ => &command[0],
+    };
+    name.to_string_lossy().into_owned()
 }
 
 #[cfg(test)]
@@ -224,13 +217,15 @@ mod tests {
     #[test]
     fn test_editor_and_merge_tool_commands() {
         let editor = editor_command(
+            "code --wait",
             &[
                 PathBuf::from("/repo/a b.txt"),
                 PathBuf::from("/repo/b c.txt"),
             ],
             Some(3),
         );
-        assert_eq!(editor[0], "sh");
+        assert_eq!(editor[..3], ["sh", "-c", r#"code --wait "$@""#]);
+        assert_eq!(command_name(&editor), "code --wait");
         assert_eq!(editor[4], "/repo/a b.txt");
         assert_eq!(editor[5], "/repo/b c.txt");
 
@@ -269,7 +264,7 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         let name = crate::git::text_from_git(b"caf\xe9.txt");
         let path = crate::git::work_path(Path::new("/repo"), &name);
-        let editor = editor_command(std::slice::from_ref(&path), None);
+        let editor = editor_command("vi", std::slice::from_ref(&path), None);
         assert_eq!(editor[4].as_bytes(), b"/repo/caf\xe9.txt");
         let tool = merge_tool_command(Path::new("/repo"), &name, None);
         assert_eq!(tool.last().unwrap().as_bytes(), b"caf\xe9.txt");

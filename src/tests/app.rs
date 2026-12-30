@@ -216,7 +216,6 @@ impl Harness {
                 path: path.to_path_buf(),
                 sort: SortCommit::Chronological,
                 max_count: None,
-                mailmap: false,
                 primary_branch: None,
             },
             graph_width: None,
@@ -6723,7 +6722,7 @@ fn test_compare_with_the_current_branch() {
     use crate::git::{NamedRef, Repository as Repo, Rev, SortCommit};
     let dir = tempfile::tempdir().unwrap();
     let path = repository(dir.path());
-    let loaded = Repo::load(&path, SortCommit::Chronological, None, false).unwrap();
+    let loaded = Repo::load(&path, SortCommit::Chronological, None).unwrap();
     let branch = |name: &str| Rev::Ref(NamedRef::Branch(name.into()));
     let compare = |base: Rev, target: Rev| super::Compare { base, target };
 
@@ -7811,6 +7810,30 @@ fn test_commit_popup_warns_of_likely_mistakes() {
         keys("ctrl-r c j"),
         popup(false, true),
     ]);
+}
+
+// What the config says as the app starts: the lines around a change in a diff, and how long the
+// hashes are.
+#[test]
+fn test_diff_context_and_hashes_follow_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path());
+    git(&path, &["config", "diff.context", "5"]);
+    git(&path, &["config", "core.abbrev", "12"]);
+    let head = git(&path, &["rev-parse", "HEAD"]);
+    let head: &'static str = head.trim().to_string().leak();
+    Harness::new(&path, launch()).run(vec![
+        check(|app| assert_eq!(app.ctx.diff_options.get().context, 5)),
+        screen(move |screen| {
+            assert!(screen.contains(&head[..12]), "{screen}");
+            assert!(!screen.contains(&head[..13]), "{screen}");
+        }),
+    ]);
+    // none is one, as git stages no hunk without any
+    git(&path, &["config", "diff.context", "0"]);
+    Harness::new(&path, launch()).run(vec![check(|app| {
+        assert_eq!(app.ctx.diff_options.get().context, 1)
+    })]);
 }
 
 // A message typed and not committed is there again at the next start; once committed, or cleared,

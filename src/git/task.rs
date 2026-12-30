@@ -14,7 +14,8 @@ use std::{
 use jiff::ZonedDateTime;
 
 use super::{
-    load::current_branch, CommitHash, GitFile, GitFiles, Head, Operation, PushTo, Repository,
+    load::current_branch, local_changes::hides_untracked, CommitHash, GitFile, GitFiles, Head,
+    Operation, PushTo, Repository,
 };
 use crate::background::Cancel;
 
@@ -31,6 +32,15 @@ impl Repository {
             files: self.files.clone(),
         }
     }
+}
+
+// The message new commits start from, see `Repository::commit_template`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitTemplate {
+    pub message: String,
+    // its comment lines, which git leaves out of the commit when they are typed over in an editor;
+    // only these, not every line starting like one, which a message typed may have
+    pub hints: Vec<String>,
 }
 
 // The work tree of a repository and the git directory: what running git commands changing the
@@ -115,6 +125,35 @@ impl Repository {
     pub fn squash_message(&self) -> Option<String> {
         let content = self.files.read(GitFile::SquashMsg)?;
         without_comments(&content, &self.comment_starts(&content))
+    }
+
+    // `commit.template`, as last loaded.
+    pub fn commit_template(&self) -> Option<&CommitTemplate> {
+        self.commit_template.as_ref()
+    }
+
+    // The message new commits start from by the config, None without one or when its file can't be
+    // read.
+    pub(super) fn read_commit_template(&self) -> Option<CommitTemplate> {
+        let get = |args: &[&str]| git_output(&self.path, &[&["config"], args].concat()).ok();
+        let file = get(&["--type=path", "--get", "commit.template"])?;
+        // a path in it is from the top of the work tree
+        let content = std::fs::read(work_path(&self.path, file.trim_end_matches('\n'))).ok()?;
+        let message = text_from_git(&content);
+        let cleanup = get(&["--get", "commit.cleanup"]).unwrap_or_default();
+        let hints = match cleanup.trim() {
+            // git keeps the comments with these
+            "whitespace" | "verbatim" | "scissors" => vec![],
+            _ => {
+                let starts = self.comment_starts(&message);
+                let lines = message.lines().map(str::trim_end);
+                lines
+                    .filter(|l| starts.iter().any(|s| l.starts_with(s.as_str())))
+                    .map(String::from)
+                    .collect()
+            }
+        };
+        Some(CommitTemplate { message, hints })
     }
 
     // The command continuing a rebase, or the remaining commits of a cherry-pick or revert of
@@ -529,7 +568,9 @@ pub fn run_task(path: &Path, task: &GitTask) -> std::result::Result<(), String> 
     let stashed = task.stash && {
         let before = stash_top();
         let message = format!("spoon: {}", task.running);
-        let args = GitCommand::Stash.args(["push", "--include-untracked", "-m", &message]);
+        let untracked = (!hides_untracked(path)).then_some("--include-untracked");
+        let args = ["push"].into_iter().chain(untracked);
+        let args = GitCommand::Stash.args(args.chain(["-m", &message]));
         run_task_step(path, &args, None, task)?;
         stash_top() != before
     };
@@ -830,10 +871,13 @@ fn wait_or_stop(mut child: Child, stop: impl Fn() -> bool) -> std::io::Result<Op
 // Its paths can't be split in parts, which would be as many stashes, nor read from the input: git
 // runs `add` with them all, failing past the limit after it saved the stash; past the limit, the
 // command itself doesn't start, which changes nothing, see `fits_a_command_line`.
-pub fn stash_args(paths: &[String], message: &str) -> GitArgs {
-    let mut args: Vec<String> = ["push", "--include-untracked", "--quiet"]
-        .map(String::from)
-        .to_vec();
+// The files git doesn't track stay where the config hides them, see `hides_untracked`.
+pub fn stash_args(paths: &[String], message: &str, hides_untracked: bool) -> GitArgs {
+    let mut args = vec!["push".to_string()];
+    if !hides_untracked {
+        args.push("--include-untracked".into());
+    }
+    args.push("--quiet".into());
     if !message.is_empty() {
         args.extend(["--message".into(), message.into()]);
     }
@@ -863,6 +907,7 @@ pub fn git_command() -> Command {
     #[cfg(test)]
     cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_EDITOR")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
@@ -1229,7 +1274,7 @@ mod tests {
         git(path, &["config", "core.commentChar", "auto"]);
         let message = "Subject\n\n# heading\n$ cargo test\n\n; Conflicts:\n;\ta.txt\n";
         std::fs::write(path.join(".git/MERGE_MSG"), message).unwrap();
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         assert_eq!(
             repository.prepared_message().as_deref(),
             Some("Subject\n\n# heading\n$ cargo test\n\nConflicts:\n  a.txt")
@@ -1483,8 +1528,8 @@ mod tests {
         ] {
             git(&["config", key, value]);
         }
-        let load = || Repository::load(path, Default::default(), None, false).unwrap();
-        assert!(load().remote_info().pull_rebase);
+        let load = || Repository::load(path, Default::default(), None).unwrap();
+        assert!(load().remote_info().pull_type.rebases());
         // a hunk adding trailing spaces is staged with them
         std::fs::write(path.join("f.txt"), "main  \n").unwrap();
         let patch = git_output(path, &["diff"]).unwrap();
@@ -1660,7 +1705,7 @@ mod tests {
         repo.commit("master", "2024-01-03");
         let _ = git_output(path, &["merge", "side"]);
 
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let message = repository.prepared_message().unwrap();
         assert_eq!(message, "Merge branch 'side'\n\nConflicts:\n  f");
     }
@@ -1768,7 +1813,7 @@ mod tests {
         std::fs::write(path.join("a"), "2\n").unwrap();
         // gone since it was listed
         let task = GitTask {
-            commands: vec![stash_args(&["a".into(), "gone".into()], "")],
+            commands: vec![stash_args(&["a".into(), "gone".into()], "", false)],
             ..Default::default()
         };
         let err = run_task(path, &task).unwrap_err();
@@ -1792,7 +1837,7 @@ mod tests {
         let repo = GitRepository::new(path);
         repo.init();
         repo.commit("a", "2024-01-01");
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         // the log is shared by the tests running at the same time, so this one is found by name
         assert!(repository
             .work_tree()

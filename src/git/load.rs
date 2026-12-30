@@ -18,8 +18,9 @@ use crate::{
 };
 
 use super::{
-    git_command, git_output, load_submodules, ChildrenMap, Commit, CommitHash, Head, LocalBranches,
-    Operation, Ref, RefMap, Repository, SortCommit, TrackState, Tracking, WorkTree,
+    git_command, git_output, git_output_bytes, load_submodules, parse_git_bool, short_hash_len,
+    work_path, ChildrenMap, Commit, CommitHash, Head, LocalBranches, Operation, Ref, RefMap,
+    RefOrder, Repository, SortCommit, TrackState, Tracking, WorkTree,
 };
 use crate::git::{diff::empty_tree, text_from_git, FilesSnapshot, LoadedFiles, Seen};
 
@@ -32,14 +33,9 @@ thread_local! {
 
 impl Repository {
     #[cfg(test)]
-    pub fn load(
-        path: &Path,
-        sort: SortCommit,
-        max_count: Option<usize>,
-        mailmap: bool,
-    ) -> Result<Self> {
+    pub fn load(path: &Path, sort: SortCommit, max_count: Option<usize>) -> Result<Self> {
         let cancel = Cancel::default();
-        Self::load_scoped(path, sort, max_count, mailmap, None, None, &cancel)
+        Self::load_scoped(path, sort, max_count, None, None, &cancel)
     }
 
     // `revisions` loads only their history, like ["HEAD"] for the current branch; else that of
@@ -50,7 +46,6 @@ impl Repository {
         path: &Path,
         sort: SortCommit,
         max_count: Option<usize>,
-        mailmap: bool,
         revisions: Option<&[String]>,
         before: Option<&Repository>,
         cancel: &Cancel,
@@ -60,6 +55,7 @@ impl Repository {
         // the refs as of before they load, so the check after sees one changed meanwhile, see
         // `App::check_refs`
         let refs_snapshot = refs_snapshot(path, &files).ok();
+        let mailmap = load_mailmap(path, toplevel.is_some());
         // what doesn't depend on the commits loads alongside them
         let local_changes_started = Instant::now();
         std::thread::scope(|scope| {
@@ -72,10 +68,19 @@ impl Repository {
             let textconv_drivers = scope.spawn(|| load_textconv_drivers(path));
             let operation = scope.spawn(|| files.operation());
             let branches = scope.spawn(|| load_branches(path));
+            let ref_order = scope.spawn(|| load_ref_order(path));
             let submodules = scope.spawn(|| load_submodules(path));
             let empty_tree = scope.spawn(|| empty_tree(path).ok());
-            let (commits, ref_map, head) =
-                load_commits(path, sort, max_count, mailmap, revisions, before, cancel)?;
+            let short_hash_len = scope.spawn(|| load_short_hash_len(path));
+            let (commits, ref_map, head) = load_commits(
+                path,
+                sort,
+                max_count,
+                mailmap.as_deref(),
+                revisions,
+                before,
+                cancel,
+            )?;
             let mut repository =
                 Self::new(path.to_path_buf(), files.clone(), commits, ref_map, head);
             #[cfg(test)]
@@ -96,8 +101,12 @@ impl Repository {
             repository.refs_snapshot = refs_snapshot;
             repository.operation = joined(operation);
             repository.branches = joined(branches);
+            repository.ref_order = joined(ref_order);
             repository.submodules = joined(submodules);
             repository.empty_tree = joined(empty_tree);
+            repository.short_hash_len = joined(short_hash_len);
+            repository.commit_template = repository.read_commit_template();
+            repository.mailmap = mailmap.clone();
             // walked here, off the thread drawing, which needs it for the first frame's keys
             repository.head_history();
             Ok(repository)
@@ -117,7 +126,7 @@ impl Repository {
             SortCommit::Chronological,
             Listed::Revisions(revisions),
             None,
-            false,
+            load_mailmap(path, toplevel.is_some()).as_deref(),
             None,
             cancel,
         )?;
@@ -170,6 +179,10 @@ impl Repository {
             remotes: Vec::new(),
             textconv_drivers: Vec::new(),
             head_history: Default::default(),
+            short_hash_len: short_hash_len(),
+            ref_order: RefOrder::default(),
+            mailmap: None,
+            commit_template: None,
             empty_tree: None,
         }
     }
@@ -181,7 +194,6 @@ pub struct LoadOptions {
     pub path: PathBuf,
     pub sort: SortCommit,
     pub max_count: Option<usize>,
-    pub mailmap: bool,
     // the branch the graph keeps in the first column, laid out with it, see `graph::GraphLayout::calc`
     pub primary_branch: Option<String>,
 }
@@ -210,7 +222,6 @@ impl LoadOptions {
                 &self.path,
                 self.sort,
                 self.max_count,
-                self.mailmap,
                 revisions,
                 before,
                 cancel,
@@ -376,14 +387,14 @@ fn load_commits(
     path: &Path,
     sort: SortCommit,
     max_count: Option<usize>,
-    mailmap: bool,
+    mailmap: Option<&[u8]>,
     revisions: Option<&[String]>,
     before: Option<&Repository>,
     cancel: &Cancel,
 ) -> std::result::Result<(Vec<Arc<Commit>>, RefMap, Head), String> {
     let (mut ref_map, head) = load_refs(path);
 
-    let (stashes, stash_ref_map) = load_stashes(path, mailmap);
+    let (stashes, stash_ref_map) = load_stashes(path, mailmap.is_some());
     // a graph of some refs leaves the stashes out, they stay in the sidebar
     let stashes = if revisions.is_some() { vec![] } else { stashes };
     let listed = match revisions {
@@ -420,11 +431,12 @@ fn load_all_commits(
     sort: SortCommit,
     listed: Listed,
     max_count: Option<usize>,
-    mailmap: bool,
+    mailmap: Option<&[u8]>,
     before: Option<&Repository>,
     cancel: &Cancel,
 ) -> std::result::Result<Vec<Arc<Commit>>, String> {
-    let before = before.filter(|_| !mailmap);
+    let before = before.filter(|before| before.mailmap.as_deref() == mailmap);
+    let mailmap = mailmap.is_some();
     let mut cmd = git_command();
     cmd.current_dir(path).arg("rev-list").arg(match sort {
         SortCommit::Chronological => "--date-order",
@@ -813,6 +825,57 @@ fn load_textconv_drivers(path: &Path) -> Vec<String> {
         .collect()
 }
 
+// What `.mailmap` maps the names in the commits by, the bytes of each place git reads it from, to see
+// it change; None without one, or where `log.mailmap` turns it off, as `git log` does.
+fn load_mailmap(path: &Path, work_tree: bool) -> Option<Vec<u8>> {
+    let pattern = r"^(log\.mailmap|mailmap\.(file|blob))$";
+    let args = [
+        "config",
+        "-z",
+        "--type=bool-or-str",
+        "--get-regexp",
+        pattern,
+    ];
+    let config = git_output(path, &args).unwrap_or_default();
+    let get = |name: &str| {
+        let entry = config.split('\0').rev().find_map(|entry| {
+            let (key, value) = entry.split_once('\n').unwrap_or((entry, "true"));
+            (key == name).then_some(value)
+        });
+        entry.filter(|value| !value.is_empty())
+    };
+    if get("log.mailmap").and_then(parse_git_bool) == Some(false) {
+        return None;
+    }
+    let mut mailmap = vec![];
+    let file = path.join(".mailmap");
+    // git doesn't follow a link there
+    if work_tree && !file.is_symlink() {
+        mailmap.extend(std::fs::read(file).unwrap_or_default());
+    }
+    if let Some(blob) = get("mailmap.blob").or((!work_tree).then_some("HEAD:.mailmap")) {
+        mailmap.extend(git_output_bytes(path, &["cat-file", "blob", blob]).unwrap_or_default());
+    }
+    if get("mailmap.file").is_some() {
+        // with its ~ expanded, from the directory git runs in
+        let file = git_output(path, &["config", "--type=path", "--get", "mailmap.file"]);
+        let file = work_path(path, file.unwrap_or_default().trim_end_matches('\n'));
+        mailmap.extend(std::fs::read(file).unwrap_or_default());
+    }
+    Some(mailmap).filter(|mailmap| !mailmap.is_empty())
+}
+
+// The shortest of the last hashes as git shows them, which makes one longer where another object
+// starts alike; 7 without commits, as git starts from.
+fn load_short_hash_len(path: &Path) -> usize {
+    git_output(path, &["log", "--max-count=10", "--format=%h"])
+        .unwrap_or_default()
+        .lines()
+        .map(str::len)
+        .min()
+        .unwrap_or(7)
+}
+
 // The names of the remotes, sorted.
 fn load_remotes(path: &Path) -> Vec<String> {
     let mut remotes: Vec<String> = git_output(path, &["remote"])
@@ -884,6 +947,21 @@ pub(super) fn load_branches(path: &Path) -> LocalBranches {
     branches
 }
 
+// See `RefOrder`: listed by the commands the settings are for, which sort by them.
+fn load_ref_order(path: &Path) -> RefOrder {
+    let order = |key: &str, list: &[&str]| {
+        git_output(path, &["config", "--get", key]).ok()?;
+        let list = [list, &["--no-column", "--format=%(refname)"]].concat();
+        let refs = git_output(path, &list).ok()?;
+        let places = refs.lines().enumerate();
+        Some(places.map(|(i, name)| (name.to_string(), i)).collect())
+    };
+    RefOrder {
+        branches: order("branch.sort", &["branch", "--all"]),
+        tags: order("tag.sort", &["tag", "--list"]),
+    }
+}
+
 // A fingerprint of the branches, remote branches, tags, HEAD, the stashes and the operation in
 // progress, which changes when they are changed from outside the app, like lazygit's
 // `RefsSnapshot`: where each ref points (a fetch in the background moves the remote ones), the
@@ -940,7 +1018,7 @@ mod tests {
         repo.commit("signed", "2024-01-01");
         repo.stash("2024-01-02");
 
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let head = repo.rev_parse_head();
         assert_eq!(repository.head_commit().unwrap().as_str(), head.trim());
         for commit in repository.all_commits() {
@@ -983,7 +1061,7 @@ mod tests {
         std::fs::write(path.join("f.txt"), "one\n").unwrap();
         repo.add(&["f.txt"]);
         repo.commit("one", "2024-01-01");
-        let load = |path: &Path| Repository::load(path, SortCommit::Chronological, None, false);
+        let load = |path: &Path| Repository::load(path, SortCommit::Chronological, None);
         assert_eq!(load(&path).unwrap().local_changes_error(), None);
 
         std::fs::write(path.join(".git/info/attributes"), "f.txt filter=broken\n").unwrap();
@@ -1011,7 +1089,7 @@ mod tests {
         repo.init();
         repo.commit("first", "2024-01-01");
         git(path, &["branch", "refs/heads/foo"]);
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let mut names: Vec<String> = repository
             .all_refs()
             .into_iter()
@@ -1036,7 +1114,7 @@ mod tests {
         repo.add(&["a.txt"]);
         repo.commit("first", "2024-01-01");
         repo.stash("2024-01-02");
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
 
         // the root commit's files, against the empty tree like its diff
         let root = repository.head_commit().unwrap();
@@ -1072,7 +1150,7 @@ mod tests {
         std::fs::write(path.join("a.txt"), "a\n").unwrap();
         repo.add(&["a.txt"]);
         repo.commit("first", "2024-01-01");
-        let repository = Repository::load(&path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(&path, SortCommit::Chronological, None).unwrap();
         assert!(repository.head_commit().is_some());
     }
 
@@ -1092,7 +1170,7 @@ mod tests {
         git(path, &["config", "remote.origin.fetch", fetch]);
         git(path, &["config", "branch.master.remote", "origin"]);
         git(path, &["config", "branch.master.merge", "refs/heads/x"]);
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let state = |r: &Repository| r.branch_tracking()["master"].state;
         assert_eq!(
             state(&repository),
@@ -1102,7 +1180,7 @@ mod tests {
             }
         );
         git(path, &["update-ref", "-d", "refs/remotes/origin/x"]);
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         assert_eq!(state(&repository), TrackState::Gone);
     }
 
@@ -1123,7 +1201,7 @@ mod tests {
             path,
             &["update-ref", "--create-reflog", "refs/stash", root.trim()],
         );
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         assert!(repository.head_commit().is_some());
     }
 
@@ -1156,7 +1234,7 @@ mod tests {
         .unwrap();
 
         // the status, remotes and refs are loaded in the background while the commits are
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         assert_eq!(repository.loaded_local_change_count(), 1);
         // taken by the page, the count stays as loaded, without running git status again
         std::fs::write(path.join("b"), "b\n").unwrap();
@@ -1234,7 +1312,7 @@ mod tests {
         // a branch to an object that doesn't exist, like after a broken copy of the repository
         let missing = "1234567890123456789012345678901234567890\n";
         std::fs::write(path.join(".git/refs/heads/broken"), missing).unwrap();
-        let err = Repository::load(path, SortCommit::Chronological, None, false).unwrap_err();
+        let err = Repository::load(path, SortCommit::Chronological, None).unwrap_err();
         assert!(
             err.to_string()
                 .starts_with("git rev-list failed: fatal: bad object"),
@@ -1309,7 +1387,7 @@ mod tests {
         git(path, &["checkout", "-q", "--detach", "b0"]);
         git(path, &["commit", "-q", "--allow-empty", "-m", "detached"]);
 
-        let repository = Repository::load(path, sort, max_count, false).unwrap();
+        let repository = Repository::load(path, sort, max_count).unwrap();
         let count = max_count.unwrap_or(usize::MAX).to_string();
         let mut args = vec!["log", "--branches", "HEAD", order, "--format=%H %P|%an|%s"];
         if max_count.is_some() {
@@ -1347,7 +1425,7 @@ mod tests {
         import_history(path, 300);
         git(path, &["checkout", "-q", "b0"]);
         let sort = SortCommit::Chronological;
-        let mut before = Repository::load(path, sort, None, false).unwrap();
+        let mut before = Repository::load(path, sort, None).unwrap();
         let changes: [&[&str]; 5] = [
             &["commit", "-q", "--allow-empty", "-m", "new"],
             &["commit", "-q", "--allow-empty", "--amend", "-m", "amended"],
@@ -1361,9 +1439,8 @@ mod tests {
             git(path, change);
             let cancel = Cancel::default();
             let reloaded =
-                Repository::load_scoped(path, sort, None, false, None, Some(&before), &cancel)
-                    .unwrap();
-            let anew = Repository::load(path, sort, None, false).unwrap();
+                Repository::load_scoped(path, sort, None, None, Some(&before), &cancel).unwrap();
+            let anew = Repository::load(path, sort, None).unwrap();
             assert_eq!(shown(reloaded.all_commits()), shown(anew.all_commits()));
             for commit in reloaded.all_commits() {
                 if let Some(kept) = before.shared_commit(&commit.commit_hash) {
@@ -1390,25 +1467,25 @@ mod tests {
         git(dir.path(), &clone);
         let path = dir.path().join("clone");
         let sort = SortCommit::Chronological;
-        let load = |mailmap, before: Option<&Repository>| {
+        let load = |before: Option<&Repository>| {
             let cancel = Cancel::default();
-            Repository::load_scoped(&path, sort, None, mailmap, None, before, &cancel).unwrap()
+            Repository::load_scoped(&path, sort, None, None, before, &cancel).unwrap()
         };
 
-        let shallow = load(false, None);
+        let shallow = load(None);
         assert_eq!(shallow.all_commits().len(), 1);
         git(&path, &["fetch", "-q", "--unshallow"]);
-        let reloaded = load(false, Some(&shallow));
+        let reloaded = load(Some(&shallow));
         assert!(reloaded.all_commits().len() > 1);
         assert_eq!(
             shown(reloaded.all_commits()),
-            shown(load(false, None).all_commits())
+            shown(load(None).all_commits())
         );
 
-        let mapped = load(true, None);
+        let mapped = load(None);
         assert_eq!(mapped.all_commits()[0].author_name, "Ann");
         std::fs::write(path.join(".mailmap"), "Anna <ann@old>\n").unwrap();
-        let reloaded = load(true, Some(&mapped));
+        let reloaded = load(Some(&mapped));
         assert_eq!(reloaded.all_commits()[0].author_name, "Anna");
     }
 
@@ -1462,20 +1539,13 @@ mod tests {
                 .collect()
         };
         // all commits, the other branch's off the history of HEAD
-        let all = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let all = Repository::load(path, SortCommit::Chronological, None).unwrap();
         assert_eq!(subjects(&all), ["main", "-other", "base"]);
         let head = ["HEAD".to_string()];
         let sort = SortCommit::Chronological;
-        let head_only = Repository::load_scoped(
-            path,
-            sort,
-            None,
-            false,
-            Some(&head),
-            None,
-            &Cancel::default(),
-        )
-        .unwrap();
+        let head_only =
+            Repository::load_scoped(path, sort, None, Some(&head), None, &Cancel::default())
+                .unwrap();
         assert_eq!(subjects(&head_only), ["main", "base"]);
     }
 
@@ -1519,7 +1589,7 @@ mod tests {
         repo.add(&["f"]);
         git(path, &["stash", "push", "-q", "-m", "st\x1fash"]);
 
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let head = repository.head_commit().unwrap();
         let commit = repository.commit(&head).unwrap();
         assert_eq!(commit.subject, "sub\x1fject\x01");
@@ -1584,7 +1654,7 @@ fn test_refs_changed_while_loading_are_seen_by_the_next_check() {
     let commit =
         move || crate::test_support::git::GitRepository::new(&outside).commit("two", "2024-01-02");
     AFTER_LISTED.with(|hook| hook.set(Some(Box::new(commit))));
-    let repository = Repository::load(&path, SortCommit::Chronological, None, false).unwrap();
+    let repository = Repository::load(&path, SortCommit::Chronological, None).unwrap();
     assert_eq!(repository.all_commits().len(), 1);
     assert_ne!(
         repository.refs_snapshot.as_deref(),

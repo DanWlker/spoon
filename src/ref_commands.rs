@@ -144,7 +144,12 @@ pub fn ref_command(
             Ok(GitDialog::edit_remote(name, &url))
         }
         (UserEvent::Select, RefSelection::Stash(name)) => match loaded_stash(repository, name) {
-            Some((message, target)) => Ok(GitDialog::apply_stash(name, &message, target)),
+            Some((message, target)) => Ok(GitDialog::apply_stash(
+                name,
+                &message,
+                target,
+                restores_index(repository),
+            )),
             None => Err(format!("{name} is gone, reload to see the stashes")),
         },
         _ => return None,
@@ -264,9 +269,19 @@ pub fn lone_stash(repository: &Repository, hash: &CommitHash) -> Option<GitDialo
             name,
             message,
             target,
-        }] => Some(GitDialog::apply_stash(name, message, target.clone())),
+        }] => Some(GitDialog::apply_stash(
+            name,
+            message,
+            target.clone(),
+            restores_index(repository),
+        )),
         _ => None,
     }
+}
+
+// Whether applying a stash restores what was staged as staged, by the config.
+fn restores_index(repository: &Repository) -> bool {
+    repository.config_bool("stash.index") == Some(true)
 }
 
 // The message and commit of the stash `name`, as loaded.
@@ -297,7 +312,7 @@ mod tests {
         selection: RefSelection,
         keys: &[Result<char, UserEvent>],
     ) {
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let mut dialog = ref_command(&repository, event, &selection, &RefPicks::default())
             .unwrap()
             .unwrap();
@@ -343,7 +358,7 @@ mod tests {
                 "a",
             ],
         );
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let header = RefSelection::Section(RefSection::Remotes);
         let none = RefPicks::default();
         assert!(ref_command_applies(
@@ -369,7 +384,7 @@ mod tests {
 
         // only a remote's folder edits it
         use RefSection::*;
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let folder = RefSelection::Folder(Remotes, "other".into());
         let picks = RefPicks::default();
         assert!(!ref_command_applies(
@@ -403,7 +418,7 @@ mod tests {
             "origin2\thttps://a.example/r.gitx (fetch)"
         );
         // nothing changed, nothing to run
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let folder = RefSelection::Folder(Remotes, "origin2".into());
         let dialog = ref_command(&repository, UserEvent::EditRef, &folder, &picks).unwrap();
         let refused = dialog.unwrap().command().unwrap().unwrap_err();
@@ -421,7 +436,7 @@ mod tests {
         git(path, &["config", "user.email", "t@t"]);
         git(path, &["commit", "-q", "--allow-empty", "-m", "c1"]);
         git(path, &["branch", "b"]);
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let picked = RefPicks::new(RefSection::Branches, vec!["main".into(), "b".into()]);
         let header = RefSelection::Section(RefSection::Tags);
         let branch = RefSelection::Ref(NamedRef::Branch("b".into()));
@@ -443,7 +458,7 @@ mod tests {
         git(path, &["commit", "-q", "--allow-empty", "-m", "c1"]);
         std::fs::write(path.join("f"), "1\n").unwrap();
         git(path, &["stash", "push", "-q", "--include-untracked"]);
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let picked = RefPicks::new(RefSection::Stashes, vec!["stash@{0}".into()]);
         let none = RefPicks::new(RefSection::Stashes, vec![]);
         let on_stash = RefSelection::Stash("stash@{0}".into());
@@ -466,7 +481,7 @@ mod tests {
         git(path, &["commit", "-q", "--allow-empty", "-m", "c1"]);
         std::fs::write(path.join("f"), "1\n").unwrap();
         git(path, &["stash", "push", "-q", "--include-untracked"]);
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let none = RefPicks::default();
         let refused = |event, selection: RefSelection| {
             let command = ref_command(&repository, event, &selection, &none).unwrap();
@@ -519,8 +534,7 @@ mod tests {
             RefPicks::new(section, names.iter().map(|n| n.to_string()).collect())
         };
         let delete = |picked: RefPicks| {
-            let repository =
-                Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+            let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
             // the picked refs, whatever is selected
             let selection = RefSelection::Section(RefSection::Branches);
             let dialog = ref_command(&repository, UserEvent::DeleteRef, &selection, &picked)
@@ -547,7 +561,7 @@ mod tests {
         );
 
         // the checked-out branch can't be among them
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let picked = picks(Branches, &["b", "main"]);
         let refused = ref_command(
             &repository,
@@ -594,7 +608,7 @@ mod tests {
         git(path, &["checkout", "-q", "-b", "topic"]);
 
         // the current branch can't be deleted
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let selection = RefSelection::Ref(NamedRef::Branch("topic".into()));
         let deleted = ref_command(
             &repository,
@@ -619,7 +633,7 @@ mod tests {
 
         // no longer tracking it
         let selection = RefSelection::Ref(NamedRef::Branch("topic2".into()));
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let mut dialog = ref_command(
             &repository,
             UserEvent::EditRef,
@@ -646,7 +660,7 @@ mod tests {
         git(path, &["checkout", "-q", "-b", "ahead"]);
         git(path, &["commit", "-q", "--allow-empty", "-m", "c2"]);
         git(path, &["checkout", "-q", "main"]);
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let ahead = RefSelection::Ref(NamedRef::Branch("ahead".into()));
         let dialog = ref_command(
             &repository,
@@ -671,7 +685,7 @@ mod tests {
         // which origin/HEAD naming it doesn't keep
         git(path, &["remote", "set-head", "origin", "up"]);
         git(path, &["checkout", "-q", "main"]);
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let dialog = ref_command(&repository, UserEvent::DeleteRef, &up, &RefPicks::default());
         let dialog = format!("{:?}", dialog.unwrap().unwrap());
         assert!(
@@ -727,7 +741,7 @@ mod tests {
         assert_eq!(git(path, &["tag"]), "");
         assert_eq!(git(remote_dir.path(), &["tag"]), "");
         // what works where: the commands of the graph on a ref, a new remote on the remotes
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let applies = |event, selection: RefSelection, picked: &RefPicks| {
             ref_command_applies(&repository, event, &selection, picked)
         };
@@ -833,7 +847,7 @@ mod tests {
         assert_eq!(git(path, &["stash", "list"]), "");
 
         // space on another row opens or closes it
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let section = RefSelection::Section(Branches);
         assert!(ref_command(
             &repository,

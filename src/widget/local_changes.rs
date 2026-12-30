@@ -21,8 +21,8 @@ use crate::{
     context::AppContext,
     event::{AppEvent, Sender},
     git::{
-        submodule_gitlink_at, submodule_info, AfterTask, CommitHash, ConflictSide, DiffOf,
-        DiffWork, FilesSnapshot, GitCommand, GitTask, LocalChangeFile, LocalChangeStatus,
+        submodule_gitlink_at, submodule_info, AfterTask, CommitHash, CommitTemplate, ConflictSide,
+        DiffOf, DiffWork, FilesSnapshot, GitCommand, GitTask, LocalChangeFile, LocalChangeStatus,
         LocalChanges, Operation, PatchDirection, Repository, Seen, WorkTree,
     },
     keybind::UserEvent,
@@ -573,7 +573,7 @@ impl<'a> LocalChangesState<'a> {
     #[cfg(test)]
     fn reload_repository(&mut self) {
         let sort = crate::git::SortCommit::Chronological;
-        let repository = Repository::load(self.repository.path(), sort, None, false).unwrap();
+        let repository = Repository::load(self.repository.path(), sort, None).unwrap();
         *self = Self::restore(
             Box::leak(Box::new(repository)),
             self.ctx.clone(),
@@ -680,7 +680,10 @@ impl<'a> LocalChangesState<'a> {
             }
         }
         let files = files.into_values().collect();
-        self.request = Some(Request::Dialog(GitDialog::stash(files)));
+        self.request = Some(Request::Dialog(GitDialog::stash(
+            files,
+            self.repository.hides_untracked(),
+        )));
         Ok(())
     }
 
@@ -2573,7 +2576,7 @@ mod tests {
         sub_repo.add(&["a.txt"]);
         sub_repo.commit("second", "2024-01-03");
 
-        let repository = Repository::load(&superproject, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(&superproject, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "sub");
         let submodule = state.submodule().expect("the submodule panel");
@@ -2641,7 +2644,7 @@ mod tests {
             .args(["merge", "feature"])
             .current_dir(repo_path)
             .output()?;
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, name);
         state.enter()?;
@@ -2675,7 +2678,7 @@ mod tests {
         fs::write(superproject.join("sub/a.txt"), "two\n")?;
         sub_repo.add(&["a.txt"]);
         sub_repo.commit("second", "2024-01-03");
-        let repository = Repository::load(&superproject, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(&superproject, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "sub");
         state.enter()?;
@@ -2722,7 +2725,7 @@ mod tests {
         sub_repo.add(&["a.txt"]);
         sub_repo.commit("second", "2024-01-03");
 
-        let repository = Repository::load(&superproject, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(&superproject, SortCommit::Chronological, None)?;
         let ec = crate::event::EventController::without_terminal();
         let mut state =
             LocalChangesState::restore(&repository, test_ctx(), None, Some(ec.sender()));
@@ -2762,7 +2765,7 @@ mod tests {
         sub_repo.commit("second", "2024-01-03");
         sub_repo.commit("third", "2024-01-04");
 
-        let repository = Repository::load(&superproject, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(&superproject, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "sub");
         state.enter()?;
@@ -2843,7 +2846,7 @@ mod tests {
         // the submodule is checked out before the commit the superproject records
         git(&superproject.join("sub"), &["checkout", "-q", &first]);
 
-        let repository = Repository::load(&superproject, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(&superproject, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "sub");
         let submodule = state.submodule().expect("the submodule panel");
@@ -2899,7 +2902,7 @@ mod tests {
         fs::write(sub.join("one.txt"), "one\n")?;
         fs::write(superproject.join("newfile.txt"), "new\n")?;
 
-        let repository = Repository::load(&superproject, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(&superproject, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "sub");
         let submodule = state.submodule().expect("the submodule panel");
@@ -2950,7 +2953,7 @@ mod tests {
         sub_repo.add(&["a.txt"]);
         sub_repo.commit("second", "2024-01-03");
 
-        let repository = Repository::load(&superproject, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(&superproject, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "sub");
         assert_eq!(
@@ -2981,7 +2984,7 @@ mod tests {
         for name in ["a.txt", "b.txt", "c.txt"] {
             fs::write(repo_path.join(name), format!("{name}\n"))?;
         }
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         let shown = diff(&state).raw.clone();
 
@@ -3012,7 +3015,7 @@ mod tests {
             repo_path.join("a.txt"),
             numbered_lines(20).replace("line 10\n", "line 10\nnew\n"),
         )?;
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         state.enter()?;
         assert!(state.is_diff_focused());
@@ -3038,7 +3041,7 @@ mod tests {
         git.commit("init", "2024-01-01");
         let changed = numbered_lines(20).replace("line 10\n", "line 10\nnew\n");
         fs::write(repo_path.join("a.txt"), changed)?;
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         // loading the diffs on another thread, as the app does
         let ec = crate::event::EventController::without_terminal();
         let mut state =
@@ -3064,7 +3067,7 @@ mod tests {
         for i in 0..30 {
             fs::write(repo_path.join(format!("u{i:02}.txt")), "x\n")?;
         }
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         // drawn once: the half page counts the rows the files are shown in
         let area = Rect::new(0, 0, 90, 20);
@@ -3093,7 +3096,7 @@ mod tests {
         let git = GitRepository::new(repo_path);
         git.init();
         git.commit("init", "2024-01-01");
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         let body: String = (1..=20)
             .map(|i| format!("line {i}"))
@@ -3145,7 +3148,7 @@ mod tests {
         for file in ["dir/a.txt", "dir/b.txt", "top.txt"] {
             fs::write(repo_path.join(file), "2\n")?;
         }
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         let theme = ColorTheme::default();
         let draw = |state: &mut LocalChangesState, focused: bool| {
@@ -3206,7 +3209,7 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap())?;
             fs::write(path, "x\n")?;
         }
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         let go = |state: &mut LocalChangesState, from: &str, toward| {
             select_row(state, from);
@@ -3255,7 +3258,7 @@ mod tests {
         fs::write(repo_path.join("dir/x.txt"), "x\n")?;
         fs::write(repo_path.join("dir/y.txt"), "y\n")?;
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         let files: Vec<String> = state
             .tree()
@@ -3306,7 +3309,7 @@ mod tests {
         fs::write(repo_path.join("a.txt"), "a\n")?;
         git.add(&["a.txt"]);
         git.commit("init", "2024-01-01");
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         let type_keys = |state: &mut LocalChangesState, codes: &[KeyCode]| {
             for code in codes {
@@ -3375,7 +3378,7 @@ mod tests {
         fs::write(repo_path.join("dir/x.txt"), "x\n")?;
         fs::write(repo_path.join("dir/y.txt"), "y\n")?;
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
 
         // stage the first hunk of a file, staying in the diff while hunks remain
@@ -3457,7 +3460,7 @@ mod tests {
             .replace("line 25\n", "line 25\nnew B\n");
         fs::write(repo_path.join("a.txt"), modified)?;
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "a.txt");
         state.enter()?;
@@ -3506,7 +3509,7 @@ mod tests {
         fs::write(repo_path.join("a.bin"), "x\ny\n")?;
         fs::write(repo_path.join("a.txt"), "x\ny\n")?;
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         // shown converted, without hunks to stage
         select_row(&mut state, "a.bin");
@@ -3534,7 +3537,7 @@ mod tests {
         git.commit("init", "2024-01-01");
         fs::write(repo_path.join("latin1.txt"), b"x\ncaf\xe9\n")?;
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "latin1.txt");
         state.enter()?;
@@ -3552,7 +3555,7 @@ mod tests {
         git_stdout(repo_path, &["add", "-A"]);
         git_stdout(repo_path, &["commit", "-qm", "two"]);
         fs::write(&name, b"x\n\xe0\n\xe8\n")?;
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, &crate::git::text_from_git(b"\xe9t\xe9.txt"));
         state.enter()?;
@@ -3582,7 +3585,7 @@ mod tests {
         let modified = numbered_lines(20).replace("line 10\n", "line 10\nnew\n");
         fs::write(repo_path.join("a.txt"), modified)?;
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "a.txt");
         state.enter()?;
@@ -3614,7 +3617,7 @@ mod tests {
         git.commit("init", "2024-01-01");
         fs::write(repo_path.join("a.txt"), "b\n")?;
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "a.txt");
         assert!(state.keys().takes(UserEvent::Blame));
@@ -3640,7 +3643,7 @@ mod tests {
         git.add(&["a.txt"]);
         git.commit("init", "2024-01-01");
         fs::write(repo_path.join("a.txt"), "b\n")?;
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         state.focus_commit();
         state.handle_text_key(KeyEvent::from(KeyCode::Esc));
@@ -3680,7 +3683,7 @@ mod tests {
         let modified = numbered_lines(10).replace("line 5\n", "line 5\nnew A\nnew B\nnew C\n");
         fs::write(repo_path.join("a.txt"), modified)?;
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "a.txt");
         state.enter()?;
@@ -3722,7 +3725,7 @@ mod tests {
         fs::write(repo_path.join("a.txt"), modified)?;
         fs::write(repo_path.join("u.txt"), "u1\nu2\nu3\n")?;
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         let staged_diff = |path| {
             repository.local_change_diff(
@@ -3846,7 +3849,7 @@ mod tests {
 
     // The repository loaded again, as the app does after a git command or a change made outside.
     fn reload(path: &std::path::Path) -> Repository {
-        Repository::load(path, SortCommit::Chronological, None, false).unwrap()
+        Repository::load(path, SortCommit::Chronological, None).unwrap()
     }
 
     // The amend checkbox looks as a click on it works: lit while typing the message, which the
@@ -3910,7 +3913,7 @@ mod tests {
         fs::write(repo_path.join("c.txt"), "c\n")?;
         git.add(&["c.txt"]);
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         state.draft.set_message("draft");
         assert_eq!(paths(&state.changes.staged), vec!["c.txt"]);
@@ -4022,7 +4025,7 @@ mod tests {
         git.add(&["a.txt"]);
         git.commit("second", "2024-01-02");
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         state.draft.set_message("draft");
         state.toggle_amend()?;
@@ -4054,7 +4057,7 @@ mod tests {
         git.add(&["a.txt"]);
         git.commit("first", "2024-01-01");
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         state.toggle_amend()?;
         fs::write(repo_path.join("a.txt"), "b\n")?;
@@ -4085,7 +4088,7 @@ mod tests {
         fs::write(repo_path.join("a.txt"), "a\n")?;
         git.add(&["a.txt"]);
         git.commit("second", "2024-01-02");
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         // amending the last commit, then a rebase stops to edit it: the stop's amend takes over
         state.toggle_amend()?;
@@ -4128,7 +4131,7 @@ mod tests {
         git.commit("c1", "2024-01-01");
         fs::write(repo_path.join("a.txt"), "A\n")?;
         fs::write(repo_path.join("b.txt"), "B\n")?;
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "a.txt");
         state.toggle_visual();
@@ -4152,7 +4155,7 @@ mod tests {
         git.add(&["a.txt"]);
         git.commit("root", "2024-01-01");
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         state.toggle_amend()?;
         assert_eq!(paths(&state.changes.staged), vec!["a.txt"]);
@@ -4182,7 +4185,7 @@ mod tests {
         git.commit("init", "2024-01-01");
         fs::write(repo_path.join("a.txt"), "a\n")?;
         git.add(&["a.txt"]);
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         let shown = |state: &LocalChangesState| -> Vec<String> {
             state.keys().hints().into_iter().map(|(_, s)| s).collect()
@@ -4238,7 +4241,7 @@ mod tests {
             git_stdout(repo_path, &["config", key, value]);
         }
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
 
         // nothing staged, then no message
@@ -4367,7 +4370,7 @@ mod tests {
         );
         assert_ne!(e9, e8);
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         let staged = || {
             crate::git::git_command()
@@ -4422,7 +4425,7 @@ mod tests {
         fs::create_dir(repo_path.join("dir"))?;
         fs::write(repo_path.join("dir/u.txt"), "u\n")?;
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
 
         // cancelling keeps the changes
@@ -4479,7 +4482,7 @@ mod tests {
         fs::create_dir(repo_path.join("dir"))?;
         fs::write(repo_path.join("dir/x.txt"), "x\n")?;
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
 
         // the root row is selected first, and shows the diff of everything
@@ -4528,7 +4531,7 @@ mod tests {
         fs::write(repo_path.join("src/b.rs"), "b\n")?;
         fs::write(repo_path.join("README"), "r\n")?;
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         let visible = |state: &LocalChangesState| -> Vec<String> {
             state.rows().iter().map(|r| r.path.to_string()).collect()
@@ -4604,7 +4607,7 @@ mod tests {
         fs::write(repo_path.join("u/b.txt"), "b\n")?;
         fs::write(repo_path.join("top.txt"), "t\n")?;
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         let visible = |state: &mut LocalChangesState, section| -> Vec<String> {
             state.focus_section(section);
@@ -4652,7 +4655,7 @@ mod tests {
         fs::write(repo_path.join("src/app.rs"), "a\n")?;
         fs::write(repo_path.join("docs/list.md"), "d\n")?;
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         let visible = |state: &LocalChangesState| -> Vec<String> {
             state.rows().iter().map(|r| r.path.to_string()).collect()
@@ -4723,7 +4726,7 @@ mod tests {
         for name in ["a.txt", "b.txt"] {
             fs::write(repo_path.join(name), "changed\n")?;
         }
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
 
         select_row(&mut state, "a.txt");
@@ -4754,7 +4757,7 @@ mod tests {
         fs::create_dir(repo_path.join("dir"))?;
         fs::write(repo_path.join("dir/u.txt"), "u\n")?;
         fs::write(repo_path.join("dir/v.txt"), "v\n")?;
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
 
         select_row(&mut state, "dir/u.txt");
@@ -4783,7 +4786,7 @@ mod tests {
         fs::write(repo_path.join("dir/u.txt"), "u\n")?;
         fs::write(repo_path.join("b.txt"), "b\n")?;
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "dir");
         state.toggle_visual();
@@ -4827,7 +4830,7 @@ mod tests {
             fs::write(repo_path.join(file), "1\n2\nthree\n")?;
         }
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "x.txt");
         state.toggle_visual();
@@ -4865,7 +4868,7 @@ mod tests {
         for file in ["a.txt", "b.txt"] {
             fs::write(repo_path.join(file), "x\n")?;
         }
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         for view in [TreeView::Tree, TreeView::List] {
             select_row(&mut state, ROOT_PATH);
@@ -4889,7 +4892,7 @@ mod tests {
         fs::write(repo_path.join("dir/u.txt"), "u\n")?;
         fs::write(repo_path.join("b.txt"), "b\n")?;
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         // the directory is closed, so the range picks it and the file, not the file under it
         select_row(&mut state, "dir");
@@ -4917,7 +4920,7 @@ mod tests {
         let git = GitRepository::new(repo_path);
         git.init();
         git.commit("init", "2024-01-01");
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         let picked = |state: &LocalChangesState| {
             state.picked().names().map(String::from).collect::<Vec<_>>()
@@ -4958,7 +4961,7 @@ mod tests {
         fs::create_dir(repo_path.join("dir"))?;
         fs::write(repo_path.join("dir/u.txt"), "u\n")?;
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
 
         // pick a file and a directory, then stage both at once
@@ -5059,7 +5062,7 @@ mod tests {
             git_stdout(repo_path, &["config", key, value]);
         }
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         assert!(state.start_stash().is_err());
 
@@ -5130,7 +5133,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let repo_path = dir.path();
         let _git = conflicting_rebase(repo_path);
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
 
         // skipping drops the commit it stopped at, after confirming, and the rebase goes on
@@ -5151,7 +5154,7 @@ mod tests {
         let repo_path = dir.path();
         let _git = conflicting_rebase(repo_path);
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         assert_eq!(
             state.repository.operation_in_progress(),
@@ -5198,7 +5201,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let repo_path = dir.path();
         let _git = conflicting_rebase(repo_path);
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         assert_eq!(
             state.draft.message(),
@@ -5269,7 +5272,7 @@ mod tests {
                 .unwrap()
         };
         run(&["rebase", "-q", "-i", "master"]);
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         assert_eq!(state.draft.message(), "first\n\nConflicts:\n  a.txt");
 
@@ -5302,7 +5305,7 @@ mod tests {
         fs::write(repo_path.join("a.txt"), "resolved\n")?;
         git_stdout(repo_path, &["add", "a.txt"]);
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         assert!(state.changes.unstaged.is_empty());
 
@@ -5321,7 +5324,7 @@ mod tests {
         let _git = conflicting_rebase(repo_path);
         let feature_before = git_stdout(repo_path, &["rev-parse", "feature"]);
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
 
         state.request_abort();
@@ -5399,7 +5402,7 @@ mod tests {
             numbered_lines(30).replace("line 2\n", "two\n"),
         )?;
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "a.txt");
         state.pane.scroll_state().scroll(3);
@@ -5440,7 +5443,7 @@ mod tests {
         GitRepository::new(&nested).init();
         fs::write(nested.join("n.txt"), "n\n")?;
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         // listed by git as `nested/`, a row named after it, not an empty name under it
         let rows: Vec<String> = state.rows().iter().map(|r| r.name.to_string()).collect();
@@ -5450,6 +5453,130 @@ mod tests {
         let err = state.request_discard().unwrap_err();
         assert!(err.contains("repository of its own"), "{err}");
         assert!(nested.join("n.txt").exists());
+        Ok(())
+    }
+
+    // `status.showUntrackedFiles`: "normal" lists a folder of untracked files as one, shown by what
+    // is in it, staged and discarded whole; "no" lists none, and stashing leaves them alone.
+    #[test]
+    fn test_untracked_files_follow_config() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let repo_path = dir.path();
+        let git = GitRepository::new(repo_path);
+        git.init();
+        fs::write(repo_path.join("a"), "a\n")?;
+        git.add(&["a"]);
+        git.commit("init", "2024-01-01");
+        fs::write(repo_path.join("a"), "b\n")?;
+        fs::create_dir(repo_path.join("new"))?;
+        fs::write(repo_path.join("new/x"), "x\n")?;
+        fs::write(repo_path.join("new/y"), "y\n")?;
+
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
+        let listed = |setting: Option<&str>| {
+            if let Some(setting) = setting {
+                git_stdout(repo_path, &["config", "status.showUntrackedFiles", setting]);
+            }
+            let changes = repository.local_changes();
+            let files = changes.unstaged.iter().map(|f| f.path.to_string());
+            files.collect::<Vec<_>>()
+        };
+        assert_eq!(listed(None), ["a", "new/x", "new/y"]);
+        assert_eq!(listed(Some("normal")), ["a", "new/"]);
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
+
+        let mut state = LocalChangesState::load(&repository);
+        select_row(&mut state, "new");
+        let diff = state.diff_work().run(&Cancel::default());
+        assert!(diff.ends_with("new/x\nnew/y\n"), "{diff}");
+        state.select()?;
+        assert_eq!(paths(&state.changes.staged), ["new/x", "new/y"]);
+        git_stdout(repo_path, &["reset", "-q"]);
+        for command in repository.discard_commands(&[], &["new/"], &[])? {
+            let args: Vec<&str> = std::iter::once("clean")
+                .chain(command.args.iter().map(String::as_str))
+                .collect();
+            git_stdout(repo_path, &args);
+        }
+        assert!(!repo_path.join("new").exists());
+
+        fs::write(repo_path.join("hidden"), "h\n")?;
+        assert_eq!(listed(Some("no")), ["a"]);
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
+        let mut state = LocalChangesState::load(&repository);
+        state.start_stash()?;
+        let Some(Request::Dialog(dialog)) = &state.request else {
+            panic!("no popup")
+        };
+        let task = dialog.command().unwrap()?;
+        crate::git::run_task(repo_path, &task)?;
+        assert!(repo_path.join("hidden").exists());
+        assert_eq!(fs::read_to_string(repo_path.join("a"))?, "a\n");
+        // stashed around a checkout too
+        fs::write(repo_path.join("a"), "b\n")?;
+        let task = GitTask {
+            commands: vec![GitCommand::Checkout.args(["--detach"])],
+            stash: true,
+            ..Default::default()
+        };
+        let before = fs::metadata(repo_path.join("hidden"))?.modified()?;
+        crate::git::run_task(repo_path, &task)?;
+        let after = fs::metadata(repo_path.join("hidden"))?.modified()?;
+        assert_eq!(before, after);
+        Ok(())
+    }
+
+    // The message starts from `commit.template`, which isn't committed as it is; its comment lines
+    // are left out, but not a line typed that starts like one.
+    #[test]
+    fn test_message_starts_from_the_template() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let repo_path = dir.path();
+        let git = GitRepository::new(repo_path);
+        git.init();
+        git.commit("init", "2024-01-01");
+        fs::write(repo_path.join("tpl"), "\n# Why, not how\nTicket: \n")?;
+        git_stdout(repo_path, &["config", "commit.template", "tpl"]);
+        git_stdout(repo_path, &["add", "tpl"]);
+
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
+        let mut state = LocalChangesState::load(&repository);
+        assert_eq!(state.draft.summary.text(), "");
+        assert_eq!(state.draft.description.text(), "# Why, not how\nTicket: ");
+        assert_eq!(state.draft.clone().typed_message(), None);
+        // types instead of committing it
+        state.commit()?;
+        assert!(matches!(state.focus(), Focus::Typing(CommitField::Summary)));
+        assert!(state.request.is_none());
+        for c in "#12 fix".chars() {
+            state.handle_text_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        state.handle_text_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(state.draft.message(), "#12 fix\n\nTicket:");
+        state.commit()?;
+        crate::git::run_task(repo_path, &state.commit_task()?)?;
+        let message = git_stdout(repo_path, &["log", "-1", "--format=%B"]);
+        assert_eq!(message.trim(), "#12 fix\n\nTicket:");
+        // the next one starts from it again
+        state.clear_draft();
+        state.reload();
+        assert_eq!(state.draft.description.text(), "# Why, not how\nTicket: ");
+        // one filling the summary isn't committed as it is either
+        fs::write(repo_path.join("tpl"), "Ticket: \n")?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
+        let mut state = LocalChangesState::load(&repository);
+        git_stdout(repo_path, &["add", "tpl"]);
+        state.reload();
+        assert_eq!(state.draft.summary.text(), "Ticket: ");
+        state.commit()?;
+        assert!(matches!(state.focus(), Focus::Typing(CommitField::Summary)));
+        assert!(state.request.is_none());
+        fs::write(repo_path.join("tpl"), "\n# Why, not how\nTicket: \n")?;
+        // git keeps the comments with this
+        git_stdout(repo_path, &["config", "commit.cleanup", "whitespace"]);
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
+        let state = LocalChangesState::load(&repository);
+        assert_eq!(state.draft.message(), "\n\n# Why, not how\nTicket:");
         Ok(())
     }
 
@@ -5464,7 +5591,7 @@ mod tests {
         git_stdout(repo_path, &["merge", "feature"]);
         fs::write(repo_path.join("c.txt"), "changed\n")?;
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         // all files: the conflicted a.txt goes back to HEAD, the others are discarded too
         state.request_discard()?;
@@ -5492,7 +5619,7 @@ mod tests {
         let status = || git_stdout(repo_path, &["status", "--porcelain", "a.txt"]);
         assert_eq!(status(), "DU a.txt");
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "a.txt");
         state.request_discard()?;
@@ -5509,7 +5636,7 @@ mod tests {
         let _git = diverged_branches(repo_path);
         git_stdout(repo_path, &["merge", "feature"]);
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         assert_eq!(
             state.repository.operation_in_progress(),
@@ -5521,7 +5648,7 @@ mod tests {
         assert_eq!(state.draft.description.text(), "Conflicts:\n  a.txt");
         assert!(state.toggle_amend().is_err());
         // also when the page opens from a snapshot; once cleared, it stays so
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let restored = LocalChangesState::restore(
             &repository,
             crate::test_support::ui::test_ctx(),
@@ -5530,7 +5657,7 @@ mod tests {
         );
         assert_eq!(restored.draft.summary.text(), "Merge branch 'feature'");
         state.draft.set_message("");
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let restored = LocalChangesState::restore(
             &repository,
             crate::test_support::ui::test_ctx(),
@@ -5586,7 +5713,7 @@ mod tests {
         // the first commit conflicts, the second follows once it is committed
         git_stdout(repo_path, &["cherry-pick", "feature~1", "feature"]);
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         assert_eq!(
             state.repository.operation_in_progress(),
@@ -5620,7 +5747,7 @@ mod tests {
         git.commit("feature again", "2024-01-05");
         git_stdout(repo_path, &["revert", "--no-edit", "HEAD~2"]);
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         assert_eq!(
             state.repository.operation_in_progress(),
@@ -5648,7 +5775,7 @@ mod tests {
         git_stdout(repo_path, &["checkout", "--quiet", "feature"]);
         git_stdout(repo_path, &["rebase", "master"]);
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "a.txt");
         let area = Rect::new(0, 0, 120, 30);
@@ -5680,7 +5807,7 @@ mod tests {
         git.commit("init", "2024-01-01");
         fs::write(repo_path.join("a.txt"), "2\n")?;
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         assert_eq!(state.change_count, 1);
         let index = repo_path.join(".git/index");
@@ -5706,7 +5833,7 @@ mod tests {
         let _git = diverged_branches(repo_path);
         git_stdout(repo_path, &["merge", "feature"]);
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "a.txt");
         state.enter()?;
@@ -5740,7 +5867,7 @@ mod tests {
             fs::write(repo_path.join(file), "2\n")?;
         }
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "a.txt");
         state.toggle_visual();
@@ -5802,7 +5929,7 @@ mod tests {
         let _git = diverged_branches(repo_path);
         git_stdout(repo_path, &["merge", "feature"]);
         fs::write(repo_path.join("new.txt"), "new\n")?;
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "a.txt");
         assert_eq!(
@@ -5836,7 +5963,7 @@ mod tests {
         let _git = diverged_branches(repo_path);
         git_stdout(repo_path, &["merge", "feature"]);
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "a.txt");
 
@@ -5951,7 +6078,7 @@ mod tests {
         git_stdout(repo_path, &["merge", "feature"]);
         fs::write(repo_path.join("new.txt"), "new\n")?;
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         let staged =
             |state: &LocalChangesState| state.changes.staged.iter().any(|f| f.path == "a.txt");
@@ -6052,7 +6179,7 @@ mod tests {
         git_stdout(repo_path, &["merge", "feature"]);
         fs::write(repo_path.join("new.txt"), "new\n")?;
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let ec = crate::event::EventController::without_terminal();
         let mut state =
             LocalChangesState::restore(&repository, test_ctx(), None, Some(ec.sender()));
@@ -6083,7 +6210,7 @@ mod tests {
         let repo_path = dir.path();
         let _git = diverged_branches(repo_path);
         fs::write(repo_path.join("new.txt"), "new\n")?;
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         git_stdout(repo_path, &["merge", "feature"]);
         assert!(!git_stdout(repo_path, &["ls-files", "-u"]).is_empty());
@@ -6125,7 +6252,7 @@ mod tests {
         git.commit("existing", "2024-01-03");
         git_stdout(&repo_path, &["merge", "incoming"]);
 
-        let repository = Repository::load(&repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(&repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "sub");
         // the conflict is shown, not the submodule's commits; enter goes into its sides
@@ -6174,7 +6301,7 @@ mod tests {
         git.commit("existing", "2024-01-03");
         git_stdout(repo_path, &["merge", "incoming"]);
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "link");
         let texts = |rows: &[crate::widget::conflict::ConflictRow]| {
@@ -6200,7 +6327,7 @@ mod tests {
         let _git = diverged_branches(repo_path);
         git_stdout(repo_path, &["merge", "feature"]);
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let ec = crate::event::EventController::without_terminal();
         let mut state =
             LocalChangesState::restore(&repository, test_ctx(), None, Some(ec.sender()));
@@ -6242,7 +6369,7 @@ mod tests {
         git_stdout(repo_path, &["merge", "feature"]);
         fs::write(repo_path.join("new.txt"), "new\n")?;
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let ec = crate::event::EventController::without_terminal();
         let mut state =
             LocalChangesState::restore(&repository, test_ctx(), None, Some(ec.sender()));
@@ -6275,7 +6402,7 @@ mod tests {
         fs::write(repo_path.join("new.txt"), "new\n")?;
         fs::write(repo_path.join("gone.txt"), "gone\n")?;
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let ec = crate::event::EventController::without_terminal();
         let mut state =
             LocalChangesState::restore(&repository, test_ctx(), None, Some(ec.sender()));
@@ -6307,7 +6434,7 @@ mod tests {
         git.commit("delete", "2024-01-05");
         git_stdout(repo_path, &["merge", "feature"]);
 
-        let repository = Repository::load(repo_path, SortCommit::Chronological, None, false)?;
+        let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         select_row(&mut state, "a.txt");
         let conflict = state.conflict().unwrap().view.sides().unwrap();

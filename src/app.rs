@@ -29,9 +29,10 @@ use crate::{
     event::{AppEvent, EventController, Sender},
     external::{copy_to_clipboard, exec_interactive},
     git::{
-        read_head_commit, refs_snapshot, run_task, AfterTask, CommitHash, FileBlameResult,
-        FileHistoryResult, FileRevision, FilesSnapshot, GitCommand, GitTask, Head, LoadOptions,
-        Loaded, NamedRef, PushRefusal, RemoteBranch, RemoteInfo, Repository, Rev, RunningTask,
+        read_head_commit, refs_snapshot, run_task, set_short_hash_len, AfterTask, CommitHash,
+        FileBlameResult, FileHistoryResult, FileRevision, FilesSnapshot, GitCommand, GitTask, Head,
+        LoadOptions, Loaded, NamedRef, PushRefusal, RemoteBranch, RemoteInfo, Repository, Rev,
+        RunningTask,
     },
     graph::{merges_hiding, Fold, GraphImageManager, GraphImages, GraphLayout},
     graph_commands::{
@@ -46,9 +47,9 @@ use crate::{
     ref_commands::{diff_refs, ref_command, ref_command_applies},
     search::{SearchKind, SearchOutcome},
     view::{
-        query_or_search_status, register_graph_commands, BlameView, DetailFocus, DetailQueries,
-        FileHistory, HelpView, LocalChangesSnapshot, RefreshViewContext, Reselect, TimelineView,
-        TreeViews, View, ViewKind,
+        query_or_search_status, register_graph_commands, BlameView, CopyForm, DetailFocus,
+        DetailQueries, FileHistory, HelpView, LocalChangesSnapshot, RefreshViewContext, Reselect,
+        TimelineView, TreeViews, View, ViewKind,
     },
     widget::{
         action_menu::{left_out_of_menu, ActionMenu, MenuEntry, MenuOutcome},
@@ -626,19 +627,32 @@ impl<'a> App<'a> {
         }
         let view = View::of_list(commit_list_state, repository, ctx.clone(), ec.sender());
 
+        set_short_hash_len(repository);
+        if shell.is_none() {
+            // git stages no hunk without a line around it, see `AppContext::adjust_diff_context`
+            let mut options = ctx.diff_options.get();
+            options.context = repository
+                .config_number("diff.context")
+                .map_or(options.context, |lines| lines.max(1));
+            ctx.diff_options.set(options);
+        }
         let refs = repository.all_refs();
         let loaded_refs = repository.refs_snapshot().map(String::from);
         let mut shell = match shell {
             Some(mut shell) => {
-                shell
-                    .sidebar
-                    .set_refs(&refs, repository.remotes(), repository.head());
+                shell.sidebar.set_refs(
+                    &refs,
+                    repository.remotes(),
+                    repository.ref_order(),
+                    repository.head(),
+                );
                 shell.refs_snapshot = loaded_refs;
                 shell
             }
             None => AppShell {
                 sidebar: {
-                    let mut sidebar = RefListState::new(&refs, repository.remotes());
+                    let mut sidebar =
+                        RefListState::new(&refs, repository.remotes(), repository.ref_order());
                     sidebar.set_head(repository.head());
                     sidebar
                 },
@@ -945,6 +959,19 @@ impl App<'_> {
             AppEvent::OpenDialog(dialog) => self.open_dialog(Ok(*dialog)),
             AppEvent::CopyToClipboard { name, value } => {
                 self.copy_to_clipboard(name, value);
+            }
+            AppEvent::CopyHashes { commits, form } => {
+                let hashes = match form {
+                    CopyForm::Short => self.repository.short_hashes(&commits),
+                    CopyForm::Full => commits.iter().map(|c| c.as_str().into()).collect(),
+                };
+                let name = match (form, &commits[..]) {
+                    (CopyForm::Short, [_]) => "Commit SHA (short)",
+                    (CopyForm::Short, _) => "Commit SHAs (short)",
+                    (CopyForm::Full, [_]) => "Commit SHA",
+                    (CopyForm::Full, _) => "Commit SHAs",
+                };
+                self.copy_to_clipboard(name.into(), hashes.join("\n"));
             }
             AppEvent::Link { target, action } => self.open_link(&target, action),
             AppEvent::Links { targets, action } => self.handle_links(&targets, action),

@@ -425,7 +425,7 @@ mod tests {
         let repo = GitRepository::new(path);
         repo.init();
         repo.commit("init", "2024-01-01");
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let services = FxHashMap::default();
         let refused = |target| links(&repository, &services, &target).unwrap_err();
         let head = repository.head_commit().unwrap();
@@ -453,7 +453,7 @@ mod tests {
             path,
             &["remote", "add", "origin", "https://git.sr.ht/~owner/repo"],
         );
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         // a host with no pull requests, like sourcehut
         let services = FxHashMap::from_iter([(
             "git.sr.ht".to_string(),

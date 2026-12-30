@@ -5,7 +5,7 @@ Compared spoon (da081a0) with `~/projects/rebased`, JetBrains' git client cut ou
 
 **Status:** 1-10, 12, 13, 15, 16, 19, 23-27 and of 28 the kept message, the prune checkbox, the stacked
 branches and the worktree marks are done. Decided: 14, 17, 18, `--signoff` and the tags containing a commit
-won't be done; 20-22 are in TODO.md; 11 is shown and waits for a go-ahead.
+won't be done; 20-22 are in TODO.md; 11 won't be built: git's config decides it (`commit.cleanup`, `core.commentChar`), which spoon respects.
 
 - 6 is (a), and a double press shows the popup when the names differ.
 - 9 is the warning only, not the branch checked out in another worktree.

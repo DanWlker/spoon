@@ -48,9 +48,25 @@ use task::{
 pub use task::{
     command_log, fits_a_command_line, git_arg, git_bytes, git_command, is_binary, is_kept_byte,
     pathspec_parts, pathspecs, run_task, stash_args, text_from_git, todo_action, work_path,
-    AfterTask, BranchStatus, GitArgs, GitCommand, GitTask, LoggedCommand, RunningTask,
-    RunningTasks, WorkTree,
+    AfterTask, BranchStatus, CommitTemplate, GitArgs, GitCommand, GitTask, LoggedCommand,
+    RunningTask, RunningTasks, WorkTree,
 };
+
+thread_local! {
+    static SHORT_HASH_LEN: std::cell::Cell<usize> = const { std::cell::Cell::new(7) };
+}
+
+// How many characters of a hash are shown, for the repository the app shows, see
+// `set_short_hash_len`; 7 on the other threads, whose errors only name a commit.
+pub fn short_hash_len() -> usize {
+    SHORT_HASH_LEN.get()
+}
+
+// Shows the hashes as long as git shows those of `repository`: by `core.abbrev`, else by how many
+// objects it has.
+pub fn set_short_hash_len(repository: &Repository) {
+    SHORT_HASH_LEN.set(repository.short_hash_len);
+}
 
 // One allocation for all the copies of a hash, which the maps of parents, children and the graph's
 // layout hold for each commit: a `String` each took about 80 bytes a copy.
@@ -58,9 +74,9 @@ pub use task::{
 pub struct CommitHash(std::sync::Arc<str>);
 
 impl CommitHash {
-    // Its first 7 characters, all of a shorter one.
+    // Its first characters, as many as git shows (`short_hash_len`), all of a shorter one.
     pub fn as_short_hash(&self) -> &str {
-        self.0.get(..7).unwrap_or(&self.0)
+        self.0.get(..short_hash_len()).unwrap_or(&self.0)
     }
 
     pub fn as_str(&self) -> &str {
@@ -319,12 +335,36 @@ pub struct Repository {
     textconv_drivers: Vec<String>,
     // the loaded commits on the history of HEAD, walked once asked for, see `head_history`
     head_history: std::sync::OnceLock<FxHashSet<CommitHash>>,
+    // the order of the config when loaded, see `RefOrder`
+    ref_order: RefOrder,
+    // how many characters of a hash git shows, see `short_hash_len`
+    short_hash_len: usize,
+    // the names mapped by `.mailmap` when loaded, see `load_mailmap`
+    mailmap: Option<Vec<u8>>,
+    // see `Repository::read_commit_template`
+    commit_template: Option<CommitTemplate>,
     // what a root commit is compared to, found when loaded, see `commit_base`; None for a
     // repository loaded for its graph only, see `load_graph`
     empty_tree: Option<String>,
 }
 
 impl Repository {
+    // The hashes of `commits` as git shortens each, longer where another object starts alike; cut to
+    // the same length when it can't, like for the commits of a submodule.
+    pub fn short_hashes(&self, commits: &[CommitHash]) -> Vec<String> {
+        let mut args = vec!["log", "--no-walk=unsorted", "--format=%h"];
+        args.extend(commits.iter().map(CommitHash::as_str));
+        let short = match fits_a_command_line(&args) {
+            true => git_output(&self.path, &args).unwrap_or_default(),
+            false => String::new(),
+        };
+        let short: Vec<String> = short.lines().map(String::from).collect();
+        match short.len() == commits.len() {
+            true => short,
+            false => commits.iter().map(|c| c.as_short_hash().into()).collect(),
+        }
+    }
+
     // The names of the remotes when the repository was loaded, without running git, see
     // `remote_info` for those of now.
     pub fn remotes(&self) -> &[String] {
@@ -562,6 +602,10 @@ impl Repository {
         &self.branches
     }
 
+    pub fn ref_order(&self) -> &RefOrder {
+        &self.ref_order
+    }
+
     // The commits each local branch with an upstream has that it lacks (ahead, to push) and the
     // other way round (behind, to pull), by branch name.
     pub fn branch_tracking(&self) -> &FxHashMap<String, Tracking> {
@@ -604,8 +648,9 @@ impl Repository {
     pub fn remote_info(&self) -> RemoteInfo {
         // the remotes and the settings of pulling, in one call, the booleans as git reads them
         let pattern = concat!(
-            r"^(remote\..*\.(url|prune)|fetch\.prune|",
-            r"(pull|branch\..*)\.rebase|(rebase|merge)\.autostash)$"
+            r"^(remote\..*\.(url|prune)|fetch\.prune|(pull|merge)\.ff|push\.default|",
+            r"remote\.pushdefault|branch\..*\.(pushremote|mergeoptions)|rebase\.rebasemerges|",
+            r"(pull|branch\..*)\.rebase|(rebase|merge|pull)\.autostash)$"
         );
         let args = [
             "config",
@@ -639,9 +684,37 @@ impl Repository {
 
         // the branch's own setting comes before the one for all
         let current_branch = self.current_branch();
-        let branch_rebase = current_branch
-            .as_ref()
-            .and_then(|branch| setting(&format!("branch.{branch}.rebase")));
+        let of_branch = |name: &str| {
+            let branch = current_branch.as_ref()?;
+            setting(&format!("branch.{branch}.{name}"))
+        };
+        // "merges" and "interactive" rebase too, the latter as git rebases without an editor
+        let rebase = of_branch("rebase")
+            .or(setting("pull.rebase"))
+            .filter(|v| parse_git_bool(v) != Some(false));
+        // it may say how as text, like "rebase-cousins"
+        let keeps_merges =
+            setting("rebase.rebasemerges").is_some_and(|v| parse_git_bool(v) != Some(false));
+        let options = MergeConfig::of(of_branch("mergeoptions"), setting("merge.ff"));
+        let pull_type = match (setting("pull.ff").and_then(FastForward::of_config), rebase) {
+            // before pull.rebase, for git too
+            (Some(FastForward::Only), _) => PullType::FastForwardOnly,
+            (_, Some("merges" | "m")) => PullType::RebaseMerges,
+            (_, Some(_)) if keeps_merges => PullType::RebaseMerges,
+            (_, Some(_)) => PullType::Rebase,
+            (ff, None) => match ff.unwrap_or(options.fast_forward) {
+                FastForward::Allowed => PullType::FastForward,
+                FastForward::Never => PullType::MergeCommit,
+                FastForward::Only => PullType::FastForwardOnly,
+            },
+        };
+        let push_remotes = settings
+            .iter()
+            .filter_map(|(key, remote)| {
+                let branch = key.strip_prefix("branch.")?.strip_suffix(".pushremote")?;
+                Some((branch.to_string(), remote.clone()))
+            })
+            .collect();
 
         // the branches of the remotes and the local ones with their upstreams, in one call
         let format = "--format=%(refname)%00%(upstream:remotename)%00%(upstream:remoteref)";
@@ -692,14 +765,40 @@ impl Repository {
             remote_branches,
             branches,
             upstreams,
-            // pull.rebase may also be "merges" or "interactive", which rebase too
-            pull_rebase: branch_rebase
-                .or(setting("pull.rebase"))
-                .is_some_and(|v| parse_git_bool(v) != Some(false)),
+            push_remotes,
+            push_default_remote: setting("remote.pushdefault").map(String::from),
+            pushes_same_name: setting("push.default") == Some("current"),
+            pull_type,
+            keeps_merges,
+            pull_auto_stash: setting("pull.autostash").and_then(parse_git_bool),
             // rebasing stashes unless told not to, like lazygit, which always does
             rebase_auto_stash: setting("rebase.autostash").and_then(parse_git_bool) != Some(false),
             merge_auto_stash: setting("merge.autostash").and_then(parse_git_bool) == Some(true),
         }
+    }
+
+    // The editor git opens, which the shell runs: `$GIT_EDITOR`, `core.editor`, `$VISUAL`,
+    // `$EDITOR`, else the one git was built with, vi.
+    pub fn editor(&self) -> String {
+        git_output(&self.path, &["var", "GIT_EDITOR"])
+            .map_or_else(|_| "vi".into(), |editor| editor.trim().to_string())
+    }
+
+    // How merging into the branch checked out merges by the config, see `MergeConfig`.
+    pub fn merge_config(&self) -> MergeConfig {
+        let options = self
+            .current_branch()
+            .and_then(|branch| self.config(&format!("branch.{branch}.mergeOptions")));
+        MergeConfig::of(options.as_deref(), self.config("merge.ff").as_deref())
+    }
+
+    // Whether git can merge `source` into HEAD without a merge commit: one is in the history of
+    // the other.
+    pub fn can_fast_forward(&self, source: &str) -> bool {
+        let is_ancestor = |of: &str, by: &str| {
+            git_output(&self.path, &["merge-base", "--is-ancestor", of, by]).is_ok()
+        };
+        is_ancestor("HEAD", source) || is_ancestor(source, "HEAD")
     }
 
     // A git config value of the repository, None when it is not set; a boolean as git reads it,
@@ -708,6 +807,12 @@ impl Repository {
         git_output(&self.path, &["config", "--type=bool-or-str", "--get", key])
             .ok()
             .map(|v| v.trim().to_string())
+    }
+
+    // A number of the git config, None when it is not set (or not a number).
+    pub fn config_number(&self, key: &str) -> Option<usize> {
+        let value = git_output(&self.path, &["config", "--type=int", "--get", key]).ok()?;
+        value.trim().parse().ok()
     }
 
     // Whether git signs the commits or tags it makes, which may ask for a passphrase in the
@@ -774,8 +879,18 @@ pub struct RemoteInfo {
     pub branches: Vec<String>,
     // local branch -> (remote, branch on the remote)
     pub upstreams: FxHashMap<String, RemoteBranch>,
-    pub pull_rebase: bool,
-    // whether pulling stashes local changes, when rebasing and when merging
+    // where branches are pushed by the config, when not to their upstream's remote
+    // (`branch.<name>.pushRemote`), and those without one of their own (`remote.pushDefault`)
+    pub push_remotes: FxHashMap<String, String>,
+    pub push_default_remote: Option<String>,
+    // whether they are pushed to a branch of their own name, not to their upstream (`push.default`)
+    pub pushes_same_name: bool,
+    // how pulling the branch checked out goes by the config
+    pub pull_type: PullType,
+    // whether every rebase keeps the merge commits (`rebase.rebaseMerges`)
+    pub keeps_merges: bool,
+    // whether pulling stashes local changes, else when rebasing and when merging
+    pub pull_auto_stash: Option<bool>,
     pub rebase_auto_stash: bool,
     pub merge_auto_stash: bool,
 }
@@ -791,14 +906,103 @@ impl RemoteInfo {
             .or_else(|| self.remotes.first())
     }
 
+    // Where `branch` is pushed by the config, else its `default_remote`.
+    // shortcut: a URL there, in place of a remote's name, is left out, as the popup lists remotes
+    pub fn push_remote(&self, branch: &str) -> Option<&String> {
+        self.push_remotes
+            .get(branch)
+            .or(self.push_default_remote.as_ref())
+            .filter(|remote| self.remotes.contains(remote))
+            .or_else(|| self.default_remote(Some(branch)))
+    }
+
     // Whether pulling stashes local changes by default, by the config of how it pulls.
-    pub fn auto_stash(&self, rebase: bool) -> bool {
-        if rebase {
-            self.rebase_auto_stash
-        } else {
-            self.merge_auto_stash
+    pub fn auto_stash(&self, pull: PullType) -> bool {
+        self.pull_auto_stash.unwrap_or(match pull.rebases() {
+            true => self.rebase_auto_stash,
+            false => self.merge_auto_stash,
+        })
+    }
+}
+
+// How a pull brings the commits of the remote branch in.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum PullType {
+    #[default]
+    FastForward,
+    MergeCommit,
+    FastForwardOnly,
+    Rebase,
+    RebaseMerges,
+}
+
+impl PullType {
+    pub fn rebases(self) -> bool {
+        matches!(self, PullType::Rebase | PullType::RebaseMerges)
+    }
+}
+
+// Whether a merge that needs no merge commit makes one.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum FastForward {
+    #[default]
+    Allowed,
+    Never,
+    // only merges needing none
+    Only,
+}
+
+impl FastForward {
+    // Of a value of `merge.ff` or `pull.ff`.
+    fn of_config(value: &str) -> Option<Self> {
+        match value {
+            "only" => Some(FastForward::Only),
+            value => parse_git_bool(value).map(|allowed| match allowed {
+                true => FastForward::Allowed,
+                false => FastForward::Never,
+            }),
         }
     }
+}
+
+// How merging into a branch goes by `branch.<name>.mergeOptions`, and `merge.ff` where they don't
+// say.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MergeConfig {
+    pub fast_forward: FastForward,
+    pub squash: bool,
+    pub no_commit: bool,
+}
+
+impl MergeConfig {
+    fn of(options: Option<&str>, merge_ff: Option<&str>) -> Self {
+        let mut config = MergeConfig {
+            fast_forward: merge_ff
+                .and_then(FastForward::of_config)
+                .unwrap_or_default(),
+            ..Default::default()
+        };
+        // the last of several wins
+        for option in options.unwrap_or_default().split_whitespace() {
+            match option {
+                "--ff" => config.fast_forward = FastForward::Allowed,
+                "--no-ff" => config.fast_forward = FastForward::Never,
+                "--ff-only" => config.fast_forward = FastForward::Only,
+                "--squash" | "--no-squash" => config.squash = option == "--squash",
+                "--no-commit" | "--commit" => config.no_commit = option == "--no-commit",
+                _ => {}
+            }
+        }
+        config
+    }
+}
+
+// The place of each ref, by its full name, in the order `branch.sort` and `tag.sort` give the
+// branches, the remote ones too, and the tags; None where it isn't set (or git refuses it).
+#[derive(Debug, Default, Clone)]
+pub struct RefOrder {
+    pub branches: Option<FxHashMap<String, usize>>,
+    pub tags: Option<FxHashMap<String, usize>>,
 }
 
 // What the sidebar shows of the local branches beside their names.
@@ -849,7 +1053,7 @@ mod tests {
         git.commit("fourth", "2024-01-04");
         git_output(path, &["update-ref", "refs/remotes/origin/pushed", "HEAD"]).unwrap();
         git.checkout("master");
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
 
         let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
         let unmerged = |n: &[&str]| repository.unmerged_branches(&names(n), &[]);
@@ -886,13 +1090,125 @@ mod tests {
         config(&["pull.rebase", "merges"]);
         config(&["merge.ff", "only"]);
         config(&["commit.gpgSign", "yes"]);
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let info = repository.remote_info();
-        assert!(info.merge_auto_stash && !info.rebase_auto_stash && info.pull_rebase);
+        assert!(info.merge_auto_stash && !info.rebase_auto_stash && info.pull_type.rebases());
         assert_eq!(repository.config("merge.ff").as_deref(), Some("only"));
         assert_eq!(repository.config_bool("commit.gpgSign"), Some(true));
         config(&["merge.ff", "No"]);
         assert_eq!(repository.config("merge.ff").as_deref(), Some("false"));
+    }
+
+    // How pulling, pushing and merging go by the config, as git picks among its settings.
+    #[test]
+    fn test_defaults_of_the_config() {
+        use FastForward::*;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let git = crate::test_support::git::GitRepository::new(path);
+        git.init();
+        git.commit("init", "2024-01-01");
+        git_output(path, &["checkout", "-q", "-B", "main"]).unwrap();
+        for remote in ["origin", "fork"] {
+            git_output(path, &["remote", "add", remote, "/nowhere"]).unwrap();
+        }
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
+        // the settings, on top of git's own, each time
+        let with = |settings: &[(&str, &str)]| {
+            for (key, value) in settings {
+                git_output(path, &["config", key, value]).unwrap();
+            }
+            let found = (repository.remote_info(), repository.merge_config());
+            for (key, _) in settings {
+                git_output(path, &["config", "--unset", key]).unwrap();
+            }
+            found
+        };
+        let pulls = |settings: &[(&str, &str)]| with(settings).0.pull_type;
+        assert_eq!(pulls(&[]), PullType::FastForward);
+        assert_eq!(pulls(&[("pull.ff", "only")]), PullType::FastForwardOnly);
+        assert_eq!(pulls(&[("pull.ff", "false")]), PullType::MergeCommit);
+        assert_eq!(pulls(&[("merge.ff", "false")]), PullType::MergeCommit);
+        let both = [("merge.ff", "false"), ("pull.ff", "true")];
+        assert_eq!(pulls(&both), PullType::FastForward);
+        assert_eq!(pulls(&[("pull.rebase", "true")]), PullType::Rebase);
+        assert_eq!(pulls(&[("pull.rebase", "interactive")]), PullType::Rebase);
+        assert_eq!(pulls(&[("pull.rebase", "merges")]), PullType::RebaseMerges);
+        let own = [("pull.rebase", "merges"), ("branch.main.rebase", "false")];
+        assert_eq!(pulls(&own), PullType::FastForward);
+        let both = [("pull.rebase", "true"), ("pull.ff", "only")];
+        assert_eq!(pulls(&both), PullType::FastForwardOnly);
+        let both = [("pull.rebase", "true"), ("rebase.rebaseMerges", "true")];
+        assert_eq!(pulls(&both), PullType::RebaseMerges);
+
+        let stashes = |settings: &[(&str, &str)]| {
+            let info = with(settings).0;
+            [PullType::Rebase, PullType::FastForward].map(|how| info.auto_stash(how))
+        };
+        assert_eq!(stashes(&[]), [true, false]);
+        assert_eq!(stashes(&[("pull.autoStash", "true")]), [true, true]);
+        let both = [("pull.autoStash", "false"), ("rebase.autoStash", "true")];
+        assert_eq!(stashes(&both), [false, false]);
+
+        let pushes = |settings: &[(&str, &str)]| {
+            let info = with(settings).0;
+            (info.push_remote("main").cloned(), info.pushes_same_name)
+        };
+        assert_eq!(pushes(&[]), (Some("origin".into()), false));
+        let fork = [("remote.pushDefault", "fork"), ("push.default", "current")];
+        assert_eq!(pushes(&fork), (Some("fork".into()), true));
+        let own = [
+            ("remote.pushDefault", "fork"),
+            ("branch.main.pushRemote", "origin"),
+        ];
+        assert_eq!(pushes(&own), (Some("origin".into()), false));
+
+        let merges = |settings: &[(&str, &str)]| with(settings).1;
+        assert_eq!(merges(&[]), MergeConfig::default());
+        assert_eq!(merges(&[("merge.ff", "only")]).fast_forward, Only);
+        let own = [
+            ("merge.ff", "only"),
+            ("branch.main.mergeOptions", "--log --no-ff --no-commit"),
+        ];
+        let expected = MergeConfig {
+            fast_forward: Never,
+            squash: false,
+            no_commit: true,
+        };
+        assert_eq!(merges(&own), expected);
+    }
+
+    // The short hashes are as long as git's, longer where git makes them so when copied.
+    #[test]
+    fn test_short_hashes_as_git_shortens_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let git = crate::test_support::git::GitRepository::new(path);
+        git.init();
+        git.commit("one", "2024-01-01");
+        git.commit("two", "2024-01-02");
+        git_output(path, &["config", "core.abbrev", "12"]).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
+        assert_eq!(repository.short_hash_len, 12);
+        let commits = repository.all_commits().iter();
+        let hashes: Vec<CommitHash> = commits.map(|c| c.commit_hash.clone()).collect();
+        // asked of git now
+        git_output(path, &["config", "core.abbrev", "9"]).unwrap();
+        let short: Vec<String> = hashes.iter().map(|h| h.as_str()[..9].into()).collect();
+        assert_eq!(repository.short_hashes(&hashes), short);
+        // one git doesn't have, like a submodule's
+        let missing = CommitHash::from("1234567890123456789012345678901234567890");
+        assert_eq!(repository.short_hashes(&[missing]), ["1234567"]);
+    }
+
+    #[test]
+    fn test_editor_as_git_picks_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        crate::test_support::git::GitRepository::new(path).init();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
+        git_output(path, &["config", "core.editor", "ed --wait"]).unwrap();
+        assert_eq!(repository.editor(), "ed --wait");
     }
 
     #[test]
@@ -927,7 +1243,7 @@ mod tests {
         run(GitCommand::Push, &push).unwrap();
         run(GitCommand::Fetch, &["--all"]).unwrap();
 
-        let repository = Repository::load(&work, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(&work, SortCommit::Chronological, None).unwrap();
         let info = repository.remote_info();
         assert_eq!(info.current_branch.as_deref(), Some("master"));
         assert_eq!(info.remotes, vec!["origin"]);

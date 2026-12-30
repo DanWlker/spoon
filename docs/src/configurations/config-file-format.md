@@ -12,7 +12,6 @@ graph_antialias = false
 initial_selection = "latest"
 
 [core.git]
-mailmap = false
 # merge_tool = "meld"
 
 [core.search]
@@ -194,15 +193,6 @@ The initial selection of commit when starting the application.
 
 The value specified in the command line argument takes precedence.
 
-### `core.git.mailmap`
-
-Whether to resolve author and committer identities through the repository's [`.mailmap`](https://git-scm.com/docs/gitmailmap) file.
-
-- type: `boolean`
-- default: `false`
-
-When enabled, names and emails are displayed as mapped by `.mailmap`, in the same way as `git log` and `git shortlog`. Repositories without a `.mailmap` file are unaffected.
-
 ### `core.git.merge_tool`
 
 The merge tool to resolve conflicts with from the local changes page, passed to `git mergetool --tool`.
@@ -234,7 +224,7 @@ The field to search when the application starts. The target can be toggled while
   - `body`: Search the rest of the commit messages, as they are written, never fuzzily
   - `author`: Search author names
   - `ref`: Search branch, remote branch, and tag names
-  - `hash`: Search commit hashes, any part of the full hash, though the list shows 7 characters
+  - `hash`: Search commit hashes, any part of the full hash, though the list shows as many characters as git (`core.abbrev`)
 
 ### `core.search.smart_case`
 

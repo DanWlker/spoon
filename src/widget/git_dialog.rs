@@ -19,10 +19,10 @@ use crate::{
     context::AppContext,
     event::{AppEvent, Sender},
     git::{
-        fits_a_command_line, parse_git_bool, stash_args, todo_action, AfterTask, BranchStatus,
-        CommitHash, Conflict, ConflictWork, FileChange, GitArgs, GitCommand, GitTask, Head,
-        LocalChangeFile, NamedRef, Operation, PushCommits, PushTo, RemoteBranch, RemoteInfo,
-        StagedRisks, Stash, FORCE, MAX_CONFLICT_STEPS, SHOWN_COMMITS,
+        fits_a_command_line, short_hash_len, stash_args, todo_action, AfterTask, BranchStatus,
+        CommitHash, Conflict, ConflictWork, FastForward, FileChange, GitArgs, GitCommand, GitTask,
+        Head, LocalChangeFile, MergeConfig, NamedRef, Operation, PullType, PushCommits, PushTo,
+        RemoteBranch, RemoteInfo, StagedRisks, Stash, FORCE, MAX_CONFLICT_STEPS, SHOWN_COMMITS,
     },
     keybind::UserEvent,
     keys::{register_moving_keys, KeyList, Keys},
@@ -212,6 +212,8 @@ enum DialogKind {
         source: String,
         description: String,
         merge_type: Choose<MergeType>,
+        config: MergeConfig,
+        can_fast_forward: bool,
     },
     Checkout {
         targets: Vec<CheckoutTarget>,
@@ -264,6 +266,7 @@ enum DialogKind {
         starts: Vec<StartPoint>,
         // the name on its remote of the first one, when it is a remote branch
         on_remote: Option<String>,
+        tracks: Tracks,
         name: Text,
         from: Pick,
         checkout: Check,
@@ -314,6 +317,7 @@ enum DialogKind {
         name: String,
         target: CommitHash,
         index: Check,
+        index_by_config: bool,
         pop: Check,
     },
     DropStashes {
@@ -350,6 +354,7 @@ enum DialogKind {
         files: Files,
         // by their index in the tree, see `RowKind::File`
         stashed: Vec<StashFile>,
+        hides_untracked: bool,
     },
 }
 
@@ -357,7 +362,7 @@ enum DialogKind {
 struct PullFields {
     remote: Pick,
     branch: Pick,
-    rebase: Check,
+    how: Choose<PullType>,
     auto_stash: Check,
 }
 
@@ -393,8 +398,8 @@ impl RemoteFields {
     }
 }
 
-// Whether stashing on pull follows rebase.autoStash and merge.autoStash as rebasing is checked, or
-// was chosen.
+// Whether stashing on pull follows the config of how it pulls, see `RemoteInfo::auto_stash`, or was
+// chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AutoStashFollows {
     Config,
@@ -544,7 +549,57 @@ impl Choice for MergeType {
     }
 }
 
+impl Choice for PullType {
+    const ALL: &'static [Self] = &[
+        PullType::FastForward,
+        PullType::MergeCommit,
+        PullType::FastForwardOnly,
+        PullType::Rebase,
+        PullType::RebaseMerges,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            PullType::FastForward => "Merge, fast-forward if possible",
+            PullType::MergeCommit => "Merge, always with a merge commit",
+            PullType::FastForwardOnly => "Fast-forward only",
+            PullType::Rebase => "Rebase",
+            PullType::RebaseMerges => "Rebase, keeping merge commits",
+        }
+    }
+}
+
+// Explicit, so what is chosen wins over the config.
+fn pull_args(how: PullType) -> &'static [&'static str] {
+    match how {
+        PullType::FastForward => &["--no-rebase", "--ff"],
+        PullType::MergeCommit => &["--no-rebase", "--no-ff"],
+        PullType::FastForwardOnly => &["--no-rebase", "--ff-only"],
+        PullType::Rebase => &["--rebase"],
+        PullType::RebaseMerges => &["--rebase=merges"],
+    }
+}
+
 impl MergeType {
+    // What the config picks.
+    fn of(config: MergeConfig) -> Self {
+        match config.fast_forward {
+            _ if config.squash => MergeType::Squash,
+            _ if config.no_commit => MergeType::NoCommit,
+            FastForward::Allowed => MergeType::FastForward,
+            FastForward::Never => MergeType::MergeCommit,
+            FastForward::Only => MergeType::FastForwardOnly,
+        }
+    }
+
+    // What takes back the options of `config` it goes without.
+    fn args_over(self, config: MergeConfig) -> impl Iterator<Item = &'static str> {
+        let squash = config.squash && self != MergeType::Squash;
+        let commit = config.no_commit && !self.leaves_changes();
+        let squash = squash.then_some("--no-squash");
+        squash.into_iter().chain(commit.then_some("--commit"))
+    }
+
     fn args(self) -> &'static [&'static str] {
         match self {
             MergeType::FastForward => &["--ff", "--no-edit"],
@@ -653,9 +708,18 @@ impl ResetMode {
 
 // Whether a text field must be filled before the command runs, see `GitDialog::missing_field`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Need {
+pub enum Need {
     Required,
     Optional,
+}
+
+// Which remote branch a new branch starting from it tracks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tracks {
+    // only one of the same name
+    SameName,
+    // what git picks by `branch.autoSetupMerge`, which is set
+    ByConfig,
 }
 
 // The fields of a popup as it is made, giving the handles its kind keeps.
@@ -967,7 +1031,8 @@ impl GitDialog {
     }
 
     // Stashes the changes of the files checked, shown as a list.
-    pub fn stash(stashed: Vec<StashFile>) -> Self {
+    // Those git doesn't track go too, unless the config `hides_untracked`.
+    pub fn stash(stashed: Vec<StashFile>, hides_untracked: bool) -> Self {
         let intro = vec!["Stash the changes of the checked files".to_string()];
         let mut form = Form::default();
         let message = form.text("Message", "", vec![], Need::Optional);
@@ -991,6 +1056,7 @@ impl GitDialog {
             message,
             files,
             stashed,
+            hides_untracked,
         };
         Self::with(" Stash ", "stash", intro, kind, form)
     }
@@ -1000,6 +1066,7 @@ impl GitDialog {
         message: Text,
         files: Files,
         stashed: &[StashFile],
+        hides_untracked: bool,
     ) -> Result<GitTask, String> {
         let Field::Files(field) = &self.fields[files.0].1 else {
             unreachable!("the handle of a files field")
@@ -1036,7 +1103,7 @@ impl GitDialog {
             ));
         }
         Ok(GitTask {
-            commands: vec![stash_args(&paths, &self.text(message))],
+            commands: vec![stash_args(&paths, &self.text(message), hides_untracked)],
             running: format!("Stashing {target}"),
             done: format!("Stashed {target}"),
             ..Default::default()
@@ -1258,15 +1325,15 @@ impl GitDialog {
                 }
                 let remote = form.pick("Remote", remotes, &default_remote);
                 let branch = form.pick("Branch", vec![], "");
-                let rebase = form.check("Rebase instead of merge", info.pull_rebase);
-                let auto_stash = info.auto_stash(info.pull_rebase);
+                let how = form.choose("How", info.pull_type);
+                let auto_stash = info.auto_stash(info.pull_type);
                 let auto_stash = form.check("Stash and reapply local changes", auto_stash);
                 let kind = DialogKind::Pull {
                     info: Box::new(info),
                     fields: PullFields {
                         remote,
                         branch,
-                        rebase,
+                        how,
                         auto_stash,
                     },
                     auto_stash_follows: AutoStashFollows::Config,
@@ -1491,14 +1558,9 @@ impl GitDialog {
         }
         // in full: a tag of the same name on the remote would be pulled instead
         let branch_ref = format!("refs/heads/{branch}");
-        let args = [
-            // explicit, so the checkbox wins over pull.rebase
-            if self.checked(fields.rebase) {
-                "--rebase"
-            } else {
-                "--no-rebase"
-            },
-            // explicit too, so the checkbox wins over rebase.autoStash and merge.autoStash
+        let mut args = pull_args(self.chosen(fields.how)).to_vec();
+        args.extend([
+            // explicit too, so the checkbox wins over the config
             if self.checked(fields.auto_stash) {
                 "--autostash"
             } else {
@@ -1506,7 +1568,7 @@ impl GitDialog {
             },
             &remote,
             &branch_ref,
-        ];
+        ]);
         Ok(GitTask {
             // pulling merges into the checked-out branch
             branch_status: info.current_branch.clone().map(|branch| BranchStatus {
@@ -1638,21 +1700,24 @@ impl GitDialog {
         ))
     }
 
-    // `merge_ff` is the merge.ff config, which picks the default type.
-    pub fn merge(branch: &str, source: String, source_label: &str, merge_ff: Option<&str>) -> Self {
+    // `config` picks the default type; `can_fast_forward` as `Repository::can_fast_forward` says.
+    pub fn merge(
+        branch: &str,
+        source: String,
+        source_label: &str,
+        config: MergeConfig,
+        can_fast_forward: bool,
+    ) -> Self {
         let description = format!("Merged {source_label} into {branch}");
         let intro = vec![format!("Merge {source_label} into {branch}")];
-        let default = match merge_ff {
-            Some("only") => MergeType::FastForwardOnly,
-            Some(value) if parse_git_bool(value) == Some(false) => MergeType::MergeCommit,
-            _ => MergeType::FastForward,
-        };
         let mut form = Form::default();
-        let merge_type = form.choose("Type", default);
+        let merge_type = form.choose("Type", MergeType::of(config));
         let kind = DialogKind::Merge {
             source,
             description,
             merge_type,
+            config,
+            can_fast_forward,
         };
         Self::with(" Merge ", "merge", intro, kind, form)
     }
@@ -1662,9 +1727,13 @@ impl GitDialog {
         source: &str,
         description: &str,
         merge_type: Choose<MergeType>,
+        config: MergeConfig,
     ) -> Result<GitTask, String> {
         let merge_type = self.chosen(merge_type);
-        let mut args = merge_type.args().to_vec();
+        let mut args: Vec<&str> = merge_type.args().to_vec();
+        for arg in merge_type.args_over(config) {
+            args.push(arg);
+        }
         args.push(source);
         let leaves_changes = merge_type.leaves_changes();
         let done = if leaves_changes {
@@ -1957,12 +2026,18 @@ impl GitDialog {
     pub fn create_branch_at(commit: CommitHash) -> Self {
         let from = StartPoint::Commit(commit);
         let field = Field::Fixed(from.label());
-        Self::create_branch(vec![from], field, None)
+        Self::create_branch(vec![from], field, None, Tracks::SameName)
     }
 
     // A branch from a ref of the sidebar, or one of the local `branches` chosen instead.
     // `remotes` are the names of the remotes.
-    pub fn create_branch_from(from: NamedRef, branches: Vec<String>, remotes: &[String]) -> Self {
+    // `tracks` is which remote branch it starts from it tracks.
+    pub fn create_branch_from(
+        from: NamedRef,
+        branches: Vec<String>,
+        remotes: &[String],
+        tracks: Tracks,
+    ) -> Self {
         let on_remote = match &from {
             NamedRef::RemoteBranch(name) => RemoteBranch::parse(remotes, name).map(|r| r.branch),
             _ => None,
@@ -1981,12 +2056,17 @@ impl GitDialog {
             options,
             index: Some(0),
         };
-        Self::create_branch(starts, field, on_remote)
+        Self::create_branch(starts, field, on_remote, tracks)
     }
 
     // `from` is the field choosing among `starts`, `on_remote` the name on its remote of the first
     // one, a remote branch.
-    fn create_branch(starts: Vec<StartPoint>, from: Field, on_remote: Option<String>) -> Self {
+    fn create_branch(
+        starts: Vec<StartPoint>,
+        from: Field,
+        on_remote: Option<String>,
+        tracks: Tracks,
+    ) -> Self {
         let mut form = Form::default();
         let name = form.text("Name", "", vec![], Need::Required);
         let from = Pick(form.push("From", from));
@@ -1994,6 +2074,7 @@ impl GitDialog {
         let kind = DialogKind::CreateBranch {
             starts,
             on_remote,
+            tracks,
             name,
             from,
             checkout,
@@ -2005,6 +2086,7 @@ impl GitDialog {
         &self,
         starts: &[StartPoint],
         on_remote: &Option<String>,
+        tracks: Tracks,
         name: Text,
         from: Pick,
         checkout: Check,
@@ -2020,7 +2102,8 @@ impl GitDialog {
         };
         // git tracks a remote branch it starts from: one of another name, like main, would be
         // pushed to
-        if matches!(start, StartPoint::Ref(NamedRef::RemoteBranch(_)))
+        if tracks == Tracks::SameName
+            && matches!(start, StartPoint::Ref(NamedRef::RemoteBranch(_)))
             && on_remote.as_ref() != Some(&name)
         {
             args.insert(0, "--no-track");
@@ -2252,11 +2335,12 @@ impl GitDialog {
         Ok(RemoteValues { name, url })
     }
 
-    // A tag at `at`, annotated when it has a message.
-    pub fn create_tag(at: StartPoint) -> Self {
+    // A tag at `at`, annotated when it has a message; one is required where git signs every tag
+    // (`tag.gpgSign`), as it only signs those with a message.
+    pub fn create_tag(at: StartPoint, message: Need) -> Self {
         let mut form = Form::default();
         let name = form.text("Name", "", vec![], Need::Required);
-        let message = form.text("Message", "", vec![], Need::Optional);
+        let message = form.text("Message", "", vec![], message);
         // where the cursor is, nothing else to choose
         form.fixed("At", at.label());
         let kind = DialogKind::CreateTag { at, name, message };
@@ -2271,11 +2355,20 @@ impl GitDialog {
     ) -> Result<GitTask, String> {
         // `-d` would delete the tag it is made at
         let name = self.typed_name(name, "tag")?;
+        let required = matches!(
+            self.fields[message.0].1,
+            Field::Text {
+                need: Need::Required,
+                ..
+            }
+        );
         let message = self.text(message);
         let (label, at) = (at.label(), at.revision());
-        // without a message there is nothing to sign, which tag.gpgSign would ask for
         let mut args = match message.as_str() {
-            "" => vec!["--no-sign"],
+            "" if required => {
+                return Err("tag.gpgSign is set, and git signs only tags with a message.".into())
+            }
+            "" => vec![],
             message => vec!["-a", "-m", message],
         };
         args.extend([name.as_str(), &at]);
@@ -2336,15 +2429,22 @@ impl GitDialog {
 
     // `name` is like "stash@{0}", `message` what it says.
     // `target` is its commit as loaded, which `name` must still be, see `GitTask::verify`.
-    pub fn apply_stash(name: &str, message: &str, target: CommitHash) -> Self {
+    // `index_by_config` is whether git restores what was staged so by itself (`stash.index`).
+    pub fn apply_stash(
+        name: &str,
+        message: &str,
+        target: CommitHash,
+        index_by_config: bool,
+    ) -> Self {
         let intro = vec![format!("Apply {name}"), format!("  {message}")];
         let mut form = Form::default();
-        let index = form.check("Restore what was staged as staged", false);
+        let index = form.check("Restore what was staged as staged", index_by_config);
         let pop = form.check("Drop it once applied (pop)", false);
         let kind = DialogKind::ApplyStash {
             name: name.to_string(),
             target,
             index,
+            index_by_config,
             pop,
         };
         Self::with(" Apply stash ", "apply", intro, kind, form)
@@ -2355,13 +2455,17 @@ impl GitDialog {
         name: &str,
         target: &CommitHash,
         index: Check,
+        index_by_config: bool,
         pop: Check,
     ) -> Result<GitTask, String> {
         // popping drops it once applied, git keeps it when it stops on conflicts
         let pop = self.checked(pop);
         let mut args = vec![if pop { "pop" } else { "apply" }];
-        if self.checked(index) {
-            args.push("--index");
+        // said where the checkbox isn't what the config does anyway
+        match (self.checked(index), index_by_config) {
+            (true, false) => args.push("--index"),
+            (false, true) => args.push("--no-index"),
+            _ => {}
         }
         args.push(name);
         let (running, done) = if pop {
@@ -2672,8 +2776,7 @@ impl GitDialog {
         self.fields[prune.0].1 = Field::Check(checked);
     }
 
-    // Stashing follows rebase.autoStash when rebasing and merge.autoStash when merging,
-    // until it is changed.
+    // Stashing follows the config of how it pulls, until it is changed.
     fn update_pull_auto_stash(&mut self) {
         let DialogKind::Pull {
             info,
@@ -2683,7 +2786,7 @@ impl GitDialog {
         else {
             return;
         };
-        let default = info.auto_stash(self.checked(fields.rebase));
+        let default = info.auto_stash(self.chosen(fields.how));
         let auto_stash = fields.auto_stash;
         self.fields[auto_stash.0].1 = Field::Check(default);
     }
@@ -2694,17 +2797,15 @@ impl GitDialog {
             return;
         };
         let branch = self.pick_value(fields.local_branch);
-        let remote = info
-            .default_remote(Some(&branch))
-            .cloned()
-            .unwrap_or_default();
+        let remote = info.push_remote(&branch).cloned().unwrap_or_default();
         if let Field::Choice { options, index } = &mut self.fields[fields.remote.0].1 {
             *index = options.iter().position(|o| *o == remote).or(Some(0));
         }
         self.update_push_remote_branch();
     }
 
-    // The upstream branch when pushing to the upstream remote, else the same name.
+    // The upstream branch when pushing to the upstream remote, unless `push.default` is "current",
+    // else the same name.
     fn update_push_remote_branch(&mut self) {
         let DialogKind::Push { info, fields } = &self.kind else {
             return;
@@ -2714,7 +2815,7 @@ impl GitDialog {
         let value = info
             .upstreams
             .get(&branch)
-            .filter(|upstream| upstream.remote == remote)
+            .filter(|upstream| upstream.remote == remote && !info.pushes_same_name)
             .map(|upstream| upstream.branch.clone())
             .unwrap_or_else(|| branch.clone());
         let options = info
@@ -3085,7 +3186,7 @@ impl GitDialog {
             DialogKind::Pull { fields, .. } if selected == fields.remote.0 => {
                 self.update_pull_branch(previous_branch);
             }
-            DialogKind::Pull { fields, .. } if selected == fields.rebase.0 => {
+            DialogKind::Pull { fields, .. } if selected == fields.how.0 => {
                 self.update_pull_auto_stash();
             }
             DialogKind::Pull {
@@ -3103,10 +3204,37 @@ impl GitDialog {
         }
     }
 
+    // The field whose chosen option git can't do here, and why: shown crossed out, as the config can
+    // pick it.
+    fn impossible(&self) -> Option<(usize, &'static str)> {
+        match &self.kind {
+            DialogKind::Merge {
+                merge_type,
+                can_fast_forward: false,
+                ..
+            } if self.chosen(*merge_type) == MergeType::FastForwardOnly => Some((
+                merge_type.0,
+                "Both have commits the other hasn't, which can't fast-forward.",
+            )),
+            DialogKind::Pull { info, fields, .. }
+                if info.keeps_merges && self.chosen(fields.how) == PullType::Rebase =>
+            {
+                Some((
+                    fields.how.0,
+                    "rebase.rebaseMerges is set, so git keeps the merge commits.",
+                ))
+            }
+            _ => None,
+        }
+    }
+
     // The git commands of the popup, built by the command of each kind next to its constructor;
     // None for a link or a commit, which is opened instead, see `run`.
     pub fn command(&self) -> Option<Result<GitTask, String>> {
         use DialogKind as K;
+        if let Some((_, why)) = self.impossible() {
+            return Some(Err(why.into()));
+        }
         Some(match &self.kind {
             K::OpenLink { .. } | K::GoTo { .. } => return None,
             K::Fetch {
@@ -3134,7 +3262,9 @@ impl GitDialog {
                 source,
                 description,
                 merge_type,
-            } => self.merge_command(source, description, *merge_type),
+                config,
+                ..
+            } => self.merge_command(source, description, *merge_type, *config),
             K::Checkout {
                 targets,
                 target,
@@ -3165,10 +3295,11 @@ impl GitDialog {
             K::CreateBranch {
                 starts,
                 on_remote,
+                tracks,
                 name,
                 from,
                 checkout,
-            } => self.create_branch_command(starts, on_remote, *name, *from, *checkout),
+            } => self.create_branch_command(starts, on_remote, *tracks, *name, *from, *checkout),
             K::DeleteBranches {
                 branches,
                 upstreams,
@@ -3212,13 +3343,15 @@ impl GitDialog {
                 message,
                 files,
                 stashed,
-            } => self.stash_command(*message, *files, stashed),
+                hides_untracked,
+            } => self.stash_command(*message, *files, stashed, *hides_untracked),
             K::ApplyStash {
                 name,
                 target,
                 index,
+                index_by_config,
                 pop,
-            } => self.apply_stash_command(name, target, *index, *pop),
+            } => self.apply_stash_command(name, target, *index, *index_by_config, *pop),
             K::DropStashes { stashes } => self.drop_stashes_command(stashes),
             K::Revert { commits, commit } => self.revert_command(commits, *commit),
             K::Reset {
@@ -3547,7 +3680,7 @@ fn shorten_hash(arg: &str) -> std::borrow::Cow<'_, str> {
     let is_hash = |hash: &str| hash.len() == 40 && hash.chars().all(|c| c.is_ascii_hexdigit());
     match arg.get(..40) {
         Some(hash) if is_hash(hash) && !arg[40..].starts_with(|c: char| c.is_ascii_hexdigit()) => {
-            format!("{}{}", &arg[..7], &arg[40..]).into()
+            format!("{}{}", &arg[..short_hash_len().min(40)], &arg[40..]).into()
         }
         _ => arg.into(),
     }
@@ -3613,6 +3746,7 @@ impl Widget for GitDialogWidget<'_> {
             lines.push(Line::raw(""));
         }
         let mut cursor = None;
+        let impossible = dialog.impossible().map(|(field, _)| field);
         let mut checks_started = false;
         // the lines of each files field, its border around them, drawn once the popup is
         let mut files_boxes = vec![];
@@ -3649,7 +3783,10 @@ impl Widget for GitDialogWidget<'_> {
                         bar.clone(),
                         Span::styled(format!("{label:<LABEL_WIDTH$}  "), label_style),
                         left,
-                        Span::raw(value).fg(theme.fg).bold(),
+                        match impossible == Some(i) {
+                            true => Span::raw(value).fg(theme.muted_fg).crossed_out(),
+                            false => Span::raw(value).fg(theme.fg).bold(),
+                        },
                         right,
                         note,
                     ])
@@ -3878,7 +4015,7 @@ mod tests {
         // all but one, else no paths are needed
         let mut files = files(1000);
         files[0].checked = false;
-        let dialog = GitDialog::stash(files);
+        let dialog = GitDialog::stash(files, false);
         let summary = dialog.summary();
         assert!(summary.contains("more)"), "{summary}");
         assert!(summary.len() < 400, "{summary}");
@@ -3898,7 +4035,13 @@ mod tests {
             "Rebasing Rebased onto Rebased-2"
         );
         assert_eq!(
-            running(GitDialog::merge("Merged", "x".into(), "Merged-2", None)),
+            running(GitDialog::merge(
+                "Merged",
+                "x".into(),
+                "Merged-2",
+                MergeConfig::default(),
+                true
+            )),
             "Merging Merged-2 into Merged"
         );
     }
@@ -3907,12 +4050,17 @@ mod tests {
     fn test_typing_popups_open_typing_into_text() {
         let hash = CommitHash::from("0123456789abcdef0123456789abcdef01234567");
         let dialogs = [
-            GitDialog::stash(files(1)),
-            GitDialog::create_branch_from(NamedRef::Branch("main".into()), vec![], &[]),
+            GitDialog::stash(files(1), false),
+            GitDialog::create_branch_from(
+                NamedRef::Branch("main".into()),
+                vec![],
+                &[],
+                Tracks::SameName,
+            ),
             GitDialog::edit_branch("main", None, vec![]),
             GitDialog::edit_remote("origin", "url"),
             GitDialog::add_remote(),
-            GitDialog::create_tag(StartPoint::Commit(hash)),
+            GitDialog::create_tag(StartPoint::Commit(hash), Need::Optional),
         ];
         for dialog in dialogs {
             assert!(dialog.is_editing() && dialog.can_edit(), "{}", dialog.title);
@@ -3950,8 +4098,14 @@ mod tests {
         };
         let dialogs = [
             GitDialog::abort(Operation::Rebase),
-            GitDialog::stash(files(15)),
-            GitDialog::merge("main", "feature".into(), "feature", None),
+            GitDialog::stash(files(15), false),
+            GitDialog::merge(
+                "main",
+                "feature".into(),
+                "feature",
+                MergeConfig::default(),
+                true,
+            ),
             GitDialog::delete_branches(
                 vec![
                     ("a".into(), commit('a').hash),
@@ -3965,7 +4119,10 @@ mod tests {
             ),
             GitDialog::commit(preview, GitTask::default()),
             GitDialog::remote(RemoteAction::Push, info()).unwrap(),
-            GitDialog::create_tag(StartPoint::Ref(NamedRef::Branch("main".into()))),
+            GitDialog::create_tag(
+                StartPoint::Ref(NamedRef::Branch("main".into())),
+                Need::Optional,
+            ),
             GitDialog::open_link(
                 vec![PageLink {
                     remote: "origin".into(),
@@ -4020,9 +4177,10 @@ mod tests {
             remote_branches,
             branches: vec!["main".into(), "topic".into()],
             upstreams,
-            pull_rebase: true,
+            pull_type: PullType::Rebase,
             rebase_auto_stash: false,
             merge_auto_stash: false,
+            ..Default::default()
         }
     }
 
@@ -4256,7 +4414,7 @@ mod tests {
             file("c", true, false),
             file("d", false, false),
         ];
-        let mut dialog = GitDialog::stash(files);
+        let mut dialog = GitDialog::stash(files, false);
         // it opens typing the message
         dialog.editing = false;
         dialog.selected = 1;
@@ -4311,7 +4469,7 @@ mod tests {
             })
             .collect();
         files[0].checked = false;
-        let dialog = GitDialog::stash(files);
+        let dialog = GitDialog::stash(files, false);
         let err = dialog.command().unwrap().unwrap_err();
         assert!(err.contains("more than git can stash by name"), "{err}");
         assert!(!dialog.can_run());
@@ -4321,8 +4479,10 @@ mod tests {
     // its row `nested`.
     #[test]
     fn test_stash_nested_repository() {
-        let mut dialog =
-            GitDialog::stash(vec![file("a", true, false), file("nested/", true, false)]);
+        let mut dialog = GitDialog::stash(
+            vec![file("a", true, false), file("nested/", true, false)],
+            false,
+        );
         dialog.editing = false;
         dialog.selected = 1;
         assert_eq!(&*files_of(&mut dialog).tree.rows()[1].path, "nested");
@@ -4343,7 +4503,8 @@ mod tests {
     fn test_stash_files_filter() {
         let ctx = crate::test_support::ui::test_ctx();
         let paths = ["dir/a", "dir/b", "f00", "fa"];
-        let mut dialog = GitDialog::stash(paths.iter().map(|p| file(p, true, false)).collect());
+        let mut dialog =
+            GitDialog::stash(paths.iter().map(|p| file(p, true, false)).collect(), false);
         dialog.editing = false;
         press(&mut dialog, UserEvent::NavigateDown);
         press(&mut dialog, UserEvent::Search);
@@ -4398,7 +4559,7 @@ mod tests {
                 .join("\n");
             (text, popup_rect(&buf))
         };
-        let mut dialog = GitDialog::stash(files(15));
+        let mut dialog = GitDialog::stash(files(15), false);
         // the first files, in a border of their own
         let (shown, popup) = draw(&dialog);
         assert!(shown.contains("Files  15 of 15 checked"), "{shown}");
@@ -4442,7 +4603,7 @@ mod tests {
     #[test]
     fn test_stash_files_move_as_every_file_tree() {
         use UserEvent::*;
-        let mut dialog = GitDialog::stash(files(15));
+        let mut dialog = GitDialog::stash(files(15), false);
         dialog.editing = false;
         // as drawn
         files_of(&mut dialog).tree.scroll(FILES_HEIGHT, 0);
@@ -4492,7 +4653,10 @@ mod tests {
         let commit = || "a".repeat(40).as_str().into();
         for (dialog, label) in [
             (GitDialog::create_branch_at(commit()), "From"),
-            (GitDialog::create_tag(StartPoint::Commit(commit())), "At"),
+            (
+                GitDialog::create_tag(StartPoint::Commit(commit()), Need::Optional),
+                "At",
+            ),
         ] {
             let buf = draw(&dialog);
             let row = row_text(&buf, find_row(&buf, label));
@@ -4505,19 +4669,24 @@ mod tests {
             main(),
             vec!["dev".into()],
             &[],
+            Tracks::SameName,
         ));
         assert!(row_text(&buf, find_row(&buf, "From")).contains("‹ main ›"));
         let buf = draw(&GitDialog::create_branch_from(
             main(),
             vec!["main".into()],
             &[],
+            Tracks::SameName,
         ));
         assert!(row_text(&buf, find_row(&buf, "From")).contains("‹ main ›"));
     }
 
     #[test]
     fn test_enter_goes_to_empty_required_fields() {
-        let mut dialog = GitDialog::create_tag(StartPoint::Ref(NamedRef::Branch("main".into())));
+        let mut dialog = GitDialog::create_tag(
+            StartPoint::Ref(NamedRef::Branch("main".into())),
+            Need::Optional,
+        );
         let enter = key(KeyCode::Enter);
         // the name, still empty, stays typed into
         dialog.handle_key(Some(UserEvent::Confirm), enter);
@@ -4526,7 +4695,7 @@ mod tests {
         // the message is optional, so typing is done
         dialog.handle_key(Some(UserEvent::Confirm), enter);
         assert_eq!((dialog.selected, dialog.editing), (0, false));
-        assert_eq!(args(&dialog), "tag --no-sign v refs/heads/main");
+        assert_eq!(args(&dialog), "tag v refs/heads/main");
 
         // enter on the popup goes to the empty URL instead of failing
         let mut dialog = GitDialog::add_remote();
@@ -4620,8 +4789,12 @@ mod tests {
         };
 
         // a new branch: the name git takes, as it is typed
-        let mut dialog =
-            GitDialog::create_branch_from(NamedRef::Branch("main".into()), vec![], &[]);
+        let mut dialog = GitDialog::create_branch_from(
+            NamedRef::Branch("main".into()),
+            vec![],
+            &[],
+            Tracks::SameName,
+        );
         typed(&mut dialog, "my new branch");
         assert_eq!(args(&dialog), "checkout -b my-new-branch refs/heads/main");
 
@@ -4652,7 +4825,10 @@ mod tests {
         );
 
         // other text keeps its spaces, like the message of a tag
-        let mut dialog = GitDialog::create_tag(StartPoint::Commit("a".repeat(40).as_str().into()));
+        let mut dialog = GitDialog::create_tag(
+            StartPoint::Commit("a".repeat(40).as_str().into()),
+            Need::Optional,
+        );
         typed(&mut dialog, "v1");
         press(&mut dialog, UserEvent::NavigateDown);
         press(&mut dialog, UserEvent::DialogEdit);
@@ -4664,8 +4840,12 @@ mod tests {
     #[test]
     fn test_bad_names_and_upstreams_are_refused() {
         // `git branch -D feature` would delete feature
-        let mut dialog =
-            GitDialog::create_branch_from(NamedRef::Branch("feature".into()), vec![], &[]);
+        let mut dialog = GitDialog::create_branch_from(
+            NamedRef::Branch("feature".into()),
+            vec![],
+            &[],
+            Tracks::SameName,
+        );
         dialog.handle_key(None, key(KeyCode::Char('-')));
         dialog.handle_key(None, key(KeyCode::Char('D')));
         assert!(dialog.command().unwrap().is_err());
@@ -4702,15 +4882,19 @@ mod tests {
         // from a commit, or a tag at it, where the cursor is
         let dialog = GitDialog::create_branch_at("a".repeat(40).as_str().into());
         assert!(matches!(&dialog.fields[1].1, Field::Fixed(_)));
-        let dialog = GitDialog::create_tag(StartPoint::Commit("a".repeat(40).as_str().into()));
+        let dialog = GitDialog::create_tag(
+            StartPoint::Commit("a".repeat(40).as_str().into()),
+            Need::Optional,
+        );
         assert!(matches!(&dialog.fields[2].1, Field::Fixed(_)));
-        let mut dialog = GitDialog::create_tag(StartPoint::Ref(NamedRef::Tag("v1".into())));
+        let mut dialog =
+            GitDialog::create_tag(StartPoint::Ref(NamedRef::Tag("v1".into())), Need::Optional);
         dialog.handle_key(None, key(KeyCode::Char('-')));
         dialog.handle_key(None, key(KeyCode::Char('d')));
         assert!(dialog.command().unwrap().is_err());
         dialog.handle_key(None, key(KeyCode::Home));
         dialog.handle_key(None, key(KeyCode::Delete));
-        assert_eq!(args(&dialog), "tag --no-sign d refs/tags/v1");
+        assert_eq!(args(&dialog), "tag d refs/tags/v1");
     }
 
     // From the sidebar: the remote fetched, the branch pushed with its remote following.
@@ -4770,35 +4954,57 @@ mod tests {
         // merging follows merge.autoStash, which is not set
         press(&mut dialog, UserEvent::NavigateDown);
         press(&mut dialog, UserEvent::NavigateDown);
-        press(&mut dialog, UserEvent::Select);
+        press(&mut dialog, UserEvent::NavigateLeft);
         assert_eq!(
             args(&dialog),
-            "pull --no-rebase --no-autostash origin refs/heads/main"
+            "pull --no-rebase --ff-only --no-autostash origin refs/heads/main"
         );
 
         // once changed, the choice stays
         press(&mut dialog, UserEvent::NavigateDown);
         press(&mut dialog, UserEvent::Select);
         press(&mut dialog, UserEvent::NavigateUp);
-        press(&mut dialog, UserEvent::Select);
+        press(&mut dialog, UserEvent::NavigateRight);
         assert_eq!(
             args(&dialog),
             "pull --rebase --autostash origin refs/heads/main"
         );
-        press(&mut dialog, UserEvent::Select);
+        press(&mut dialog, UserEvent::NavigateLeft);
         assert_eq!(
             args(&dialog),
-            "pull --no-rebase --autostash origin refs/heads/main"
+            "pull --no-rebase --ff-only --autostash origin refs/heads/main"
         );
     }
 
     #[test]
     fn test_merge_type_follows_config() {
-        // as git reads merge.ff, see `Repository::config`
-        let dialog = GitDialog::merge("main", "feature".into(), "feature", Some("false"));
+        let merge = |config| GitDialog::merge("main", "feature".into(), "feature", config, true);
+        let of = |fast_forward| MergeConfig {
+            fast_forward,
+            ..Default::default()
+        };
+        let dialog = merge(of(FastForward::Never));
         assert_eq!(args(&dialog), "merge --no-ff --no-edit feature");
-        let dialog = GitDialog::merge("main", "feature".into(), "feature", Some("only"));
+        let dialog = merge(of(FastForward::Only));
         assert_eq!(args(&dialog), "merge --ff-only feature");
+        // what mergeOptions say is taken back by choosing otherwise
+        let mut dialog = merge(MergeConfig {
+            squash: true,
+            ..Default::default()
+        });
+        assert_eq!(args(&dialog), "merge --ff --squash feature");
+        dialog.change(Toward::Next);
+        assert_eq!(
+            args(&dialog),
+            "merge --no-ff --no-commit --no-squash feature"
+        );
+        let mut dialog = merge(MergeConfig {
+            no_commit: true,
+            ..Default::default()
+        });
+        assert_eq!(args(&dialog), "merge --no-ff --no-commit feature");
+        dialog.change(Toward::Next);
+        assert_eq!(args(&dialog), "merge --ff --no-edit --commit feature");
         let dialog = GitDialog::rebase(
             "main",
             "feature".into(),
@@ -4911,7 +5117,7 @@ mod tests {
         press(&mut dialog, UserEvent::Select);
         assert_eq!(
             args(&dialog),
-            "pull --no-rebase --no-autostash fork refs/heads/topic"
+            "pull --rebase=merges --no-autostash fork refs/heads/topic"
         );
         press(&mut dialog, UserEvent::NavigateUp);
         press(&mut dialog, UserEvent::NavigateUp);
@@ -4921,13 +5127,13 @@ mod tests {
         press(&mut dialog, UserEvent::Select);
         assert_eq!(
             args(&dialog),
-            "pull --no-rebase --no-autostash origin refs/heads/dev"
+            "pull --rebase=merges --no-autostash origin refs/heads/dev"
         );
         assert!(!dialog.editing);
         press(&mut dialog, UserEvent::Select);
         assert_eq!(
             args(&dialog),
-            "pull --no-rebase --no-autostash origin refs/heads/main"
+            "pull --rebase=merges --no-autostash origin refs/heads/main"
         );
         // a branch to pull is chosen, not typed
         press(&mut dialog, UserEvent::DialogEdit);
@@ -4942,6 +5148,100 @@ mod tests {
         dialog.handle_key(Some(UserEvent::Push), typed);
         assert!(dialog.editing);
         assert!(args(&dialog).ends_with("mainP"), "{}", args(&dialog));
+    }
+
+    // The push popup starts where the config pushes: the branch's own remote, else the one of all
+    // branches, else the upstream's; and at the branch of the same name by `push.default`.
+    #[test]
+    fn test_push_follows_config() {
+        let fork = || Some("fork".to_string());
+        let pushes = |info| args(&GitDialog::remote(RemoteAction::Push, info).unwrap());
+        assert_eq!(
+            pushes(info()),
+            "push origin refs/heads/main:refs/heads/main"
+        );
+        let to_fork = "push fork refs/heads/main:refs/heads/main";
+        let of_all = RemoteInfo {
+            push_default_remote: fork(),
+            ..info()
+        };
+        assert_eq!(pushes(of_all), to_fork);
+        let mut own = info();
+        own.push_default_remote = Some("origin".into());
+        own.push_remotes.insert("main".into(), "fork".into());
+        assert_eq!(pushes(own), to_fork);
+        // gone, or a URL
+        let mut gone = info();
+        gone.push_default_remote = Some("gone".into());
+        assert_eq!(pushes(gone), "push origin refs/heads/main:refs/heads/main");
+
+        let mut other_name = info();
+        other_name.upstreams.get_mut("main").unwrap().branch = "trunk".into();
+        let upstream = "push origin refs/heads/main:refs/heads/trunk";
+        assert_eq!(pushes(other_name.clone()), upstream);
+        other_name.pushes_same_name = true;
+        let same = "push origin refs/heads/main:refs/heads/main";
+        assert_eq!(pushes(other_name), same);
+    }
+
+    // An option git can't do here can be picked by the config: it is crossed out, says why, and
+    // doesn't run, until another is chosen.
+    #[test]
+    fn test_impossible_options_crossed_out() {
+        let config = MergeConfig {
+            fast_forward: FastForward::Only,
+            ..Default::default()
+        };
+        let merge = GitDialog::merge("main", "side".into(), "side", config, false);
+        let pull = RemoteInfo {
+            pull_type: PullType::Rebase,
+            keeps_merges: true,
+            ..info()
+        };
+        let mut pull = GitDialog::remote(RemoteAction::Pull, pull).unwrap();
+        pull.selected = 2;
+        for (mut dialog, option) in [(merge, "Fast-forward only"), (pull, "Rebase")] {
+            let crossed_out = |dialog: &GitDialog| {
+                let ctx = crate::test_support::ui::test_ctx();
+                let area = Rect::new(0, 0, 100, 30);
+                let mut buf = Buffer::empty(area);
+                GitDialogWidget::new(dialog, &ctx).render(area, &mut buf);
+                let cells = buf.content().iter();
+                let crossed =
+                    cells.filter(|c| c.modifier.contains(ratatui::style::Modifier::CROSSED_OUT));
+                crossed.map(|c| c.symbol()).collect::<String>()
+            };
+            assert_eq!(crossed_out(&dialog), option);
+            assert!(!dialog.can_run());
+            let outcome = press(&mut dialog, UserEvent::Confirm);
+            assert!(matches!(outcome, DialogOutcome::Error(_)), "{outcome:?}");
+            press(&mut dialog, UserEvent::NavigateRight);
+            assert_eq!(crossed_out(&dialog), "");
+            assert!(dialog.can_run());
+        }
+    }
+
+    // What was staged is restored by `stash.index`, unless unchecked.
+    #[test]
+    fn test_apply_stash_index_follows_config() {
+        for (by_config, starts, toggled) in [
+            (
+                false,
+                "stash apply stash@{0}",
+                "stash apply --index stash@{0}",
+            ),
+            (
+                true,
+                "stash apply stash@{0}",
+                "stash apply --no-index stash@{0}",
+            ),
+        ] {
+            let mut dialog = GitDialog::apply_stash("stash@{0}", "m", "abc".into(), by_config);
+            assert!(matches!(dialog.fields[0].1, Field::Check(checked) if checked == by_config));
+            assert_eq!(args(&dialog), starts);
+            press(&mut dialog, UserEvent::Select);
+            assert_eq!(args(&dialog), toggled);
+        }
     }
 
     #[test]
@@ -4983,7 +5283,7 @@ mod tests {
         press(&mut dialog, UserEvent::Select);
         assert_eq!(
             args(&dialog),
-            "pull --no-rebase --autostash origin refs/heads/dev"
+            "pull --rebase=merges --autostash origin refs/heads/dev"
         );
 
         let outcome = press(&mut dialog, UserEvent::Confirm);
@@ -5032,12 +5332,22 @@ mod tests {
         git(path, &["config", "tag.gpgSign", "true"]);
         git(path, &["config", "merge.ff", "false"]);
 
-        let mut dialog = GitDialog::create_tag(StartPoint::Ref(NamedRef::Branch("master".into())));
+        let mut dialog = GitDialog::create_tag(
+            StartPoint::Ref(NamedRef::Branch("master".into())),
+            Need::Optional,
+        );
+        git(path, &["config", "tag.gpgSign", "false"]);
         dialog.handle_key(None, key(KeyCode::Char('v')));
         let run = |dialog: &GitDialog| run_task(path, &dialog.command().unwrap().unwrap());
         assert_eq!(run(&dialog), Ok(()));
 
-        let mut dialog = GitDialog::merge("master", "side".into(), "side", None);
+        let mut dialog = GitDialog::merge(
+            "master",
+            "side".into(),
+            "side",
+            MergeConfig::default(),
+            true,
+        );
         for _ in 0..3 {
             press(&mut dialog, UserEvent::NavigateRight);
         }
@@ -5052,7 +5362,8 @@ mod tests {
         let remotes = ["origin".to_string()];
         let on = |name: &str, typed: &str| {
             let from = NamedRef::RemoteBranch(name.into());
-            let mut dialog = GitDialog::create_branch_from(from, vec!["dev".into()], &remotes);
+            let mut dialog =
+                GitDialog::create_branch_from(from, vec!["dev".into()], &remotes, Tracks::SameName);
             for c in typed.chars() {
                 dialog.handle_key(None, key(KeyCode::Char(c)));
             }
@@ -5149,7 +5460,13 @@ mod tests {
         press(&mut dialog, UserEvent::Select);
         assert_eq!(args(&dialog), "rebase --no-autostash feature");
 
-        let mut dialog = GitDialog::merge("main", "feature".into(), "feature", None);
+        let mut dialog = GitDialog::merge(
+            "main",
+            "feature".into(),
+            "feature",
+            MergeConfig::default(),
+            true,
+        );
         assert_eq!(args(&dialog), "merge --ff --no-edit feature");
         for _ in 0..4 {
             press(&mut dialog, UserEvent::NavigateRight);
@@ -5333,7 +5650,7 @@ mod tests {
         std::fs::write(path.join("f"), "mine\n").unwrap();
         git(path, &["stash", "-q", "-m", "mine"]);
         let target = git(path, &["rev-parse", "stash@{0}"]);
-        let dialog = GitDialog::apply_stash("stash@{0}", "mine", target.trim().into());
+        let dialog = GitDialog::apply_stash("stash@{0}", "mine", target.trim().into(), false);
         std::fs::write(path.join("f"), "other\n").unwrap();
         git(path, &["stash", "-q", "-m", "other"]);
         let err = crate::git::run_task(path, &dialog.command().unwrap().unwrap()).unwrap_err();
@@ -5354,7 +5671,8 @@ mod tests {
         git(path, &["commit", "-qam", "c5"]);
 
         let target = git(path, &["rev-parse", "stash@{0}"]);
-        let mut dialog = GitDialog::apply_stash("stash@{0}", "On main: c4", target.trim().into());
+        let mut dialog =
+            GitDialog::apply_stash("stash@{0}", "On main: c4", target.trim().into(), false);
         // the second check: pop
         dialog.handle_key(Some(UserEvent::NavigateDown), key(KeyCode::Null));
         dialog.handle_key(Some(UserEvent::NavigateRight), key(KeyCode::Null));
@@ -5410,13 +5728,9 @@ mod tests {
         git(path, &["push", "-q", "-u", "origin", "main"]);
         let remote_head = || git(&remote, &["rev-parse", "main"]).trim().to_string();
         let force_push = || {
-            let repository = crate::git::Repository::load(
-                path,
-                crate::git::SortCommit::Chronological,
-                None,
-                false,
-            )
-            .unwrap();
+            let repository =
+                crate::git::Repository::load(path, crate::git::SortCommit::Chronological, None)
+                    .unwrap();
             let mut dialog =
                 GitDialog::remote(RemoteAction::Push, repository.remote_info()).unwrap();
             // the branch, the remote, the branch on it, the tags, then force
@@ -5469,8 +5783,7 @@ mod tests {
         git(path, &["remote", "add", "origin", remote_arg]);
         git(path, &["push", "-q", "-u", "origin", "main"]);
         let load = || {
-            crate::git::Repository::load(path, crate::git::SortCommit::Chronological, None, false)
-                .unwrap()
+            crate::git::Repository::load(path, crate::git::SortCommit::Chronological, None).unwrap()
         };
         let rev = |dir: &std::path::Path, r: &str| git(dir, &["rev-parse", r]).trim().to_string();
 

@@ -386,7 +386,10 @@ impl<'a> LocalChangesView<'a> {
     // Runs the editor or merge tool the state asked for, in place of the app.
     fn run_external(&self, request: ExternalRequest) {
         let command = match request {
-            ExternalRequest::Editor(paths, line) => editor_command(&paths, line),
+            ExternalRequest::Editor(paths, line) => {
+                let editor = self.local_changes_state.repository().editor();
+                editor_command(&editor, &paths, line)
+            }
             ExternalRequest::MergeTool(path) => {
                 let tool = self.ctx.core_config.git.merge_tool.as_deref();
                 merge_tool_command(self.local_changes_state.toplevel(), &path, tool)

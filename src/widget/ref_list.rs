@@ -14,7 +14,9 @@ use unicode_width::UnicodeWidthStr;
 use crate::widget::tree_query::Toward;
 use crate::{
     context::AppContext,
-    git::{CommitHash, Head, LocalBranches, NamedRef, Ref, RemoteBranch, Stash, TrackState},
+    git::{
+        CommitHash, Head, LocalBranches, NamedRef, Ref, RefOrder, RemoteBranch, Stash, TrackState,
+    },
     keybind::UserEvent,
     layout::{RowMap, Target},
     pointer::OnPicks,
@@ -220,12 +222,13 @@ pub struct RefListState {
 }
 
 impl RefListState {
-    // `remotes` are the names of the remotes, the folders of their branches.
-    pub fn new(refs: &[&Ref], remotes: &[String]) -> Self {
+    // `remotes` are the names of the remotes, the folders of their branches; `order` is the one of
+    // the config.
+    pub fn new(refs: &[&Ref], remotes: &[String], order: &RefOrder) -> Self {
         let selected = vec![NodeId::Section(RefSection::Branches)];
         let opened = HashSet::from([selected.clone()]);
         let mut state = Self {
-            roots: build_ref_tree_nodes(refs, remotes),
+            roots: build_ref_tree_nodes(refs, remotes, order),
             visible_rows: Vec::new(),
             guides: Vec::new(),
             selected,
@@ -516,7 +519,7 @@ impl RefListState {
 
     // Shows the refs of the reloaded repository, keeping the selection, the opened nodes and the
     // picked refs still there.
-    pub fn set_refs(&mut self, refs: &[&Ref], remotes: &[String], head: &Head) {
+    pub fn set_refs(&mut self, refs: &[&Ref], remotes: &[String], order: &RefOrder, head: &Head) {
         let (selected, opened) = self.current_tree_status();
         let mut cursor = self.cursor;
         let mut picked = std::mem::take(&mut self.picked);
@@ -535,7 +538,7 @@ impl RefListState {
                 .collect();
             picked = RefPicks::new(RefSection::Stashes, names);
         }
-        *self = Self::new(refs, remotes);
+        *self = Self::new(refs, remotes, order);
         cursor.cancel_visual();
         // the row of a detached HEAD, before the selection looks for it
         self.set_head(head);
@@ -945,7 +948,7 @@ impl StatefulWidget for RefList {
     }
 }
 
-fn build_ref_tree_nodes(refs: &[&Ref], remotes: &[String]) -> Vec<RefTreeNode> {
+fn build_ref_tree_nodes(refs: &[&Ref], remotes: &[String], order: &RefOrder) -> Vec<RefTreeNode> {
     let mut branch_refs = Vec::new();
     let mut remote_refs = Vec::new();
     let mut tag_refs = Vec::new();
@@ -968,14 +971,14 @@ fn build_ref_tree_nodes(refs: &[&Ref], remotes: &[String]) -> Vec<RefTreeNode> {
         }
     }
 
-    let mut branch_nodes = refs_to_ref_tree_nodes(branch_refs);
-    let remote_nodes = remotes_to_ref_tree_nodes(remote_refs, remotes);
-    let mut tag_nodes = refs_to_ref_tree_nodes(tag_refs);
+    let branches = order.branches.as_ref();
+    let branch_nodes =
+        ordered_ref_tree_nodes(branch_refs, "refs/heads/", branches, sort_branch_tree_nodes);
+    let remote_nodes = remotes_to_ref_tree_nodes(remote_refs, remotes, branches);
+    let tags = order.tags.as_ref();
+    let tag_nodes = ordered_ref_tree_nodes(tag_refs, "refs/tags/", tags, sort_tag_tree_nodes);
     sort_stashes(&mut stash_refs);
     let stash_nodes = refs_to_stash_ref_tree_nodes(stash_refs);
-
-    sort_branch_tree_nodes(&mut branch_nodes);
-    sort_tag_tree_nodes(&mut tag_nodes);
 
     let section = |section, text: &str, children| {
         RefTreeNode::new(NodeId::Section(section), text.into(), children)
@@ -1025,7 +1028,11 @@ fn refs_to_stash_ref_tree_nodes(stashes: Vec<Stash>) -> Vec<RefTreeNode> {
 // A folder for each remote, named in full even with a '/' in its name, with its branches in
 // folders by the '/' in their names; then the branches of no remote known, like those of a
 // removed one, in folders by every '/'.
-fn remotes_to_ref_tree_nodes(ref_names: Vec<String>, remotes: &[String]) -> Vec<RefTreeNode> {
+fn remotes_to_ref_tree_nodes(
+    ref_names: Vec<String>,
+    remotes: &[String],
+    order: Option<&FxHashMap<String, usize>>,
+) -> Vec<RefTreeNode> {
     let mut by_remote: Vec<(String, Vec<String>)> =
         remotes.iter().map(|r| (r.clone(), vec![])).collect();
     let mut unknown = vec![];
@@ -1042,8 +1049,9 @@ fn remotes_to_ref_tree_nodes(ref_names: Vec<String>, remotes: &[String]) -> Vec<
     let mut nodes: Vec<RefTreeNode> = by_remote
         .into_iter()
         .map(|(remote, branches)| {
-            let mut children = refs_to_ref_tree_nodes(branches);
-            sort_branch_tree_nodes(&mut children);
+            let prefix = format!("refs/remotes/{remote}/");
+            let mut children =
+                ordered_ref_tree_nodes(branches, &prefix, order, sort_branch_tree_nodes);
             prefix_identifiers(&mut children, &remote);
             RefTreeNode {
                 folder: true,
@@ -1051,8 +1059,7 @@ fn remotes_to_ref_tree_nodes(ref_names: Vec<String>, remotes: &[String]) -> Vec<
             }
         })
         .collect();
-    let mut unknown = refs_to_ref_tree_nodes(unknown);
-    sort_branch_tree_nodes(&mut unknown);
+    let unknown = ordered_ref_tree_nodes(unknown, "refs/remotes/", order, sort_branch_tree_nodes);
     nodes.extend(unknown);
     nodes
 }
@@ -1065,6 +1072,27 @@ fn prefix_identifiers(nodes: &mut [RefTreeNode], prefix: &str) {
         }
         prefix_identifiers(&mut node.children, prefix);
     }
+}
+
+// In the `order` of the config, a folder where its first ref goes, else by `sort`; `prefix` makes
+// the full names of the refs.
+fn ordered_ref_tree_nodes(
+    mut ref_names: Vec<String>,
+    prefix: &str,
+    order: Option<&FxHashMap<String, usize>>,
+    sort: fn(&mut [RefTreeNode]),
+) -> Vec<RefTreeNode> {
+    let Some(order) = order else {
+        let mut nodes = refs_to_ref_tree_nodes(ref_names);
+        sort(&mut nodes);
+        return nodes;
+    };
+    // one made since they were listed goes last
+    ref_names.sort_by_cached_key(|name| {
+        let place = order.get(&format!("{prefix}{name}"));
+        (place.copied().unwrap_or(usize::MAX), name.clone())
+    });
+    refs_to_ref_tree_nodes(ref_names)
 }
 
 fn refs_to_ref_tree_nodes(ref_names: Vec<String>) -> Vec<RefTreeNode> {
@@ -1182,7 +1210,7 @@ mod tests {
             target: "a".repeat(40).as_str().into(),
         };
         let (one, two, main) = (branch("feature/one"), branch("feature/two"), branch("main"));
-        let mut state = RefListState::new(&[&one, &two, &main], &[]);
+        let mut state = RefListState::new(&[&one, &two, &main], &[], &RefOrder::default());
         select(&mut state, "feature");
         state.open_node();
         let theme = ColorTheme::default();
@@ -1219,7 +1247,7 @@ mod tests {
         };
         let branches: Vec<Ref> = ["a", "b", "c", "d", "e"].map(branch).into();
         let refs: Vec<&Ref> = branches.iter().collect();
-        let mut state = RefListState::new(&refs, &[]);
+        let mut state = RefListState::new(&refs, &[], &RefOrder::default());
         // e picked on its own first, kept by the selection after it
         select(&mut state, "e");
         state.toggle_visual().unwrap();
@@ -1247,7 +1275,7 @@ mod tests {
         };
         let (a, b) = (branch("a"), branch("b"));
         let refs = [&a, &b, &tag];
-        let mut state = RefListState::new(&refs, &[]);
+        let mut state = RefListState::new(&refs, &[], &RefOrder::default());
         state.handle_move(UserEvent::NavigateDown);
         state.toggle_visual().unwrap();
         state.handle_move(UserEvent::NavigateDown);
@@ -1272,7 +1300,7 @@ mod tests {
         );
         assert!(state.toggle_visual().unwrap_err().contains("Only branches"));
         // the picks stay through a reload, without those gone
-        state.set_refs(&[&a, &tag], &[], &Head::None);
+        state.set_refs(&[&a, &tag], &[], &RefOrder::default(), &Head::None);
         assert_eq!(state.picked().names(), ["a"]);
         state.clear_picks();
         state.toggle_visual().unwrap();
@@ -1286,7 +1314,7 @@ mod tests {
             name: "main".into(),
             target: "a".repeat(40).as_str().into(),
         };
-        let mut state = RefListState::new(&[&main], &[]);
+        let mut state = RefListState::new(&[&main], &[], &RefOrder::default());
         // an orphan branch: git lists main alone, the checked-out one goes first and is marked
         let head = Head::Unborn {
             name: "fresh".into(),
@@ -1299,7 +1327,7 @@ mod tests {
         assert_eq!(state.selection(), RefSelection::Unborn);
         assert_eq!(state.selected_git_name(), None);
         // and stays selected through a reload
-        state.set_refs(&[&main], &[], &head);
+        state.set_refs(&[&main], &[], &RefOrder::default(), &head);
         assert_eq!(state.selection(), RefSelection::Unborn);
     }
 
@@ -1310,7 +1338,7 @@ mod tests {
             name: "main".into(),
             target: target.clone(),
         };
-        let mut state = RefListState::new(&[&branch], &[]);
+        let mut state = RefListState::new(&[&branch], &[], &RefOrder::default());
         state.set_head(&Head::Branch {
             name: "main".into(),
             target: "a".repeat(40).as_str().into(),
@@ -1328,7 +1356,7 @@ mod tests {
         assert_eq!(state.selected_git_name().as_deref(), Some("HEAD"));
         assert_eq!(state.selection(), selection);
         // and stays selected through a reload
-        state.set_refs(&[&branch], &[], &head);
+        state.set_refs(&[&branch], &[], &RefOrder::default(), &head);
         assert_eq!(state.selection(), selection);
     }
 
@@ -1340,7 +1368,7 @@ mod tests {
             message: "On main: a\tb".into(),
             target: "a".repeat(40).as_str().into(),
         };
-        let mut state = RefListState::new(&[&stash], &[]);
+        let mut state = RefListState::new(&[&stash], &[], &RefOrder::default());
         state.reset_tree_status(
             vec![
                 NodeId::Section(RefSection::Stashes),
@@ -1359,7 +1387,7 @@ mod tests {
             message: String::new(),
             target: c.to_string().repeat(40).as_str().into(),
         };
-        let mut state = RefListState::new(&[&stash(0, 'a')], &[]);
+        let mut state = RefListState::new(&[&stash(0, 'a')], &[], &RefOrder::default());
         state.reset_tree_status(
             vec![
                 NodeId::Section(RefSection::Stashes),
@@ -1370,7 +1398,12 @@ mod tests {
         state.toggle_visual().unwrap();
         state.toggle_visual().unwrap();
         // a new stash takes stash@{0}, the picked one is stash@{1} now
-        state.set_refs(&[&stash(0, 'b'), &stash(1, 'a')], &[], &Head::None);
+        state.set_refs(
+            &[&stash(0, 'b'), &stash(1, 'a')],
+            &[],
+            &RefOrder::default(),
+            &Head::None,
+        );
         assert_eq!(state.picked().names(), ["stash@{1}"]);
     }
 
@@ -1391,6 +1424,7 @@ mod tests {
         let nodes = remotes_to_ref_tree_nodes(
             refs.iter().map(|r| r.name().to_string()).collect(),
             &remotes,
+            None,
         );
         let tree = |nodes: &[RefTreeNode]| -> Vec<(String, String)> {
             nodes
@@ -1421,7 +1455,7 @@ mod tests {
         );
 
         // a remote not fetched yet is still a folder, to edit or remove it
-        let mut state = RefListState::new(&[], &["new".to_string()]);
+        let mut state = RefListState::new(&[], &["new".to_string()], &RefOrder::default());
         while !matches!(
             state.selection(),
             RefSelection::Section(RefSection::Remotes)
@@ -1438,7 +1472,7 @@ mod tests {
 
     #[test]
     fn test_select_section() {
-        let mut state = RefListState::new(&[], &["origin".to_string()]);
+        let mut state = RefListState::new(&[], &["origin".to_string()], &RefOrder::default());
         let section = |state: &RefListState| match state.selection() {
             RefSelection::Section(section) => Some(section),
             _ => None,
@@ -1477,6 +1511,60 @@ mod tests {
         assert_eq!(release, ["v10.0.0", "v3.0.0", "v2.0.0", "v1.0.0"]);
     }
 
+    // `branch.sort` and `tag.sort` order the refs like git does, a folder where its first ref goes;
+    // each unset, or one git refuses, leaves the order of the sidebar.
+    #[test]
+    fn test_order_follows_config() {
+        use crate::{git::Repository, test_support::git::git};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let repo = crate::test_support::git::GitRepository::new(path);
+        repo.init();
+        repo.commit("one", "2024-01-01");
+        let current = git(path, &["branch", "--show-current"]);
+        git(path, &["branch", "-m", current.trim(), "main"]);
+        git(path, &["config", "remote.origin.url", "/nowhere"]);
+        for name in ["old", "x/a", "x/new"] {
+            git(path, &["branch", name]);
+        }
+        repo.commit("two", "2024-01-02");
+        git(path, &["branch", "-f", "x/new"]);
+        for name in ["b1.9", "b1.10"] {
+            git(
+                path,
+                &["update-ref", &format!("refs/remotes/origin/{name}"), "HEAD"],
+            );
+            git(path, &["tag", name]);
+        }
+        let names = || {
+            let repository = Repository::load(path, Default::default(), None).unwrap();
+            let refs = repository.all_refs();
+            let nodes = build_ref_tree_nodes(&refs, repository.remotes(), repository.ref_order());
+            fn leaves(node: &RefTreeNode) -> Vec<String> {
+                match &node.identifier {
+                    NodeId::Name(name) if node.children.is_empty() => vec![name.clone()],
+                    _ => node.children.iter().flat_map(leaves).collect(),
+                }
+            }
+            [0, 1, 2].map(|section: usize| leaves(&nodes[section]).join(" "))
+        };
+        let unset = names();
+        assert_eq!(unset[0], "x/a x/new main old");
+        assert_eq!(unset[1..], ["origin/b1.10 origin/b1.9", "b1.10 b1.9"]);
+        git(path, &["config", "branch.sort", "version:refname"]);
+        let sorted = names();
+        assert_eq!(sorted[0], "main old x/a x/new");
+        assert_eq!(sorted[1..], ["origin/b1.9 origin/b1.10", "b1.10 b1.9"]);
+        // the newest commit first, x where its newest branch is
+        git(path, &["config", "branch.sort", "-committerdate"]);
+        assert_eq!(names()[0], "main x/new x/a old");
+        git(path, &["config", "tag.sort", "version:refname"]);
+        assert_eq!(names()[2], "b1.9 b1.10");
+        git(path, &["config", "tag.sort", "nonsense"]);
+        assert_eq!(names()[2], unset[2]);
+    }
+
     // The wheel scrolls the rows alone, the selection staying, even off them, as in every list:
     // the sidebar scrolled back to its selection, so it couldn't scroll past it.
     #[test]
@@ -1489,7 +1577,7 @@ mod tests {
             })
             .collect();
         let refs: Vec<&Ref> = refs.iter().collect();
-        let mut state = RefListState::new(&refs, &[]);
+        let mut state = RefListState::new(&refs, &[], &RefOrder::default());
         select(&mut state, "b00");
         state.fit(Rect::new(0, 0, 20, 12), 0);
         let selected = state.selected.clone();
@@ -1525,7 +1613,7 @@ mod tests {
             target: target(),
         }));
         let refs: Vec<&Ref> = refs.iter().collect();
-        let mut state = RefListState::new(&refs, &[]);
+        let mut state = RefListState::new(&refs, &[], &RefOrder::default());
         select(&mut state, "feature");
         state.open_node();
         select(&mut state, "zz");
@@ -1559,7 +1647,7 @@ mod tests {
             target: "a".repeat(40).as_str().into(),
         });
         let refs: Vec<&Ref> = refs.iter().collect();
-        let mut state = RefListState::new(&refs, &[]);
+        let mut state = RefListState::new(&refs, &[], &RefOrder::default());
         select(&mut state, "feature");
         state.open_node();
         select(&mut state, "feature/f19");

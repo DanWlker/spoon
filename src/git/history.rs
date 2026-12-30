@@ -404,7 +404,7 @@ mod tests {
         std::fs::write(path.join("f"), "resolved\n").unwrap();
         git(path, &["commit", "-qam", "merge"]);
 
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let head = repository.head_commit().unwrap();
         let (history, index) = repository.file_history(&head, "f").unwrap();
         // the merge, though the walk leaves merges out, before the change it follows
@@ -433,7 +433,7 @@ mod tests {
         std::fs::write(path.join("f"), "base\n").unwrap();
         repo.add(&["f"]);
         repo.commit("base", "2024-01-01");
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let head = repository.head_commit().unwrap();
         let (history, index) = repository.file_history(&head, "f").unwrap();
         assert_eq!((index, history.len()), (0, 1));
@@ -456,7 +456,7 @@ mod tests {
         repo.add(&["a.txt"]);
         repo.commit("pattern match", "2024-01-02");
 
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let head = repository.head_commit().unwrap();
         let (history, _) = repository.file_history(&head, "[ab].txt").unwrap();
         let subjects: Vec<&str> = history.iter().map(|r| r.subject.as_str()).collect();
@@ -482,7 +482,7 @@ mod tests {
         }
         let name = crate::git::text_from_git(b"\xe9.txt");
 
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let head = repository.head_commit().unwrap();
         let (history, _) = repository.file_history(&head, &name).unwrap();
         assert_eq!(history.len(), 2);
@@ -519,7 +519,7 @@ mod tests {
         repo.add(&["b"]);
         repo.commit("c4", "2024-01-04");
 
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let shown = |history: &[FileRevision]| -> Vec<String> {
             history
                 .iter()
@@ -583,7 +583,7 @@ mod tests {
             repo.commit(subject, "2024-01-01");
         }
 
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let head = repository.head_commit().unwrap();
         let (history, index) = repository.file_history(&head, "f").unwrap();
         let subjects: Vec<&str> = history.iter().map(|r| r.subject.as_str()).collect();

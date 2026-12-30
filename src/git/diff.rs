@@ -10,7 +10,7 @@ use crate::background::Cancel;
 
 use super::{
     check_attr, fits_a_command_line, git_output, git_output_bytes_until, git_run_until,
-    parse_name_status, pathspecs, submodule::gitlinks_at, text_from_git, CommitHash,
+    parse_name_status, pathspecs, submodule::gitlinks_at, text_from_git, work_path, CommitHash,
     LocalChangeStatus, Repository, WorkTree,
 };
 
@@ -434,8 +434,25 @@ fn local_change_diff_work(
         }
     }
     let path = path.to_path_buf();
+    // git lists a folder of untracked files as one where `status.showUntrackedFiles` is "normal":
+    // it can't diff it against nothing; one with a repository of its own stays without a diff
+    let folder = match (of, targets) {
+        (DiffOf::Untracked, [folder]) => Some(folder.to_string()).filter(|folder| {
+            let folder = work_path(&path, folder);
+            folder.is_dir() && !folder.is_symlink() && !folder.join(".git").exists()
+        }),
+        _ => None,
+    };
     // `--no-index` exits with 1 when the files differ
     move |cancel| {
+        if let Some(folder) = folder {
+            let args = ["ls-files", "--others", "--exclude-standard", "-z", "--"];
+            let specs = pathspecs(&[&folder]);
+            let args = [&args[..], &[specs[0].as_str()]].concat();
+            let files = git_output_bytes_until(&path, &args, cancel).unwrap_or_default();
+            let files = text_from_git(&files).replace('\0', "\n");
+            return format!("An untracked folder, with these files:\n\n{files}");
+        }
         git_run_until(&path, &args, cancel)
             .map_or_else(String::new, |out| text_from_git(&out.stdout))
     }
@@ -468,7 +485,7 @@ mod tests {
         std::fs::write(path.join("a"), "a\n").unwrap();
         repo.add(&["a"]);
         repo.commit("c1", "2024-01-01");
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let names: Vec<String> = (0..60_000)
             .map(|i| format!("a/directory/with/a/longer/name/f{i:05}"))
             .collect();
@@ -504,7 +521,7 @@ mod tests {
             .set_modified(touched)
             .unwrap();
         std::fs::write(path.join("d/b"), "changed\n").unwrap();
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let index = path.join(".git/index");
         let written = || std::fs::metadata(&index).unwrap().modified().unwrap();
         let before = written();
@@ -527,7 +544,7 @@ mod tests {
         std::fs::write(path.join("a"), "a\n").unwrap();
         repo.add(&["a"]);
         repo.commit("c1", "2024-01-01");
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let head = repository.head_commit().unwrap();
         let changes = |cancel| repository.changes_work(None, &head)(&cancel).changes;
         assert_eq!(changes(Cancel::default()).len(), 1);
@@ -553,7 +570,7 @@ mod tests {
         repo.add(&["café.txt", "a\tb.txt"]);
         repo.commit("second", "2024-01-02");
 
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let hashes: Vec<CommitHash> = repository
             .all_commits()
             .iter()
@@ -589,7 +606,7 @@ mod tests {
         std::fs::write(path.join("é.txt"), "a\nb\n").unwrap();
         repo.add(&["é.txt"]);
 
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let diff = parse_diff(&repository.local_change_diff(
             &["é.txt"],
             DiffOf::Staged { base: None },
@@ -624,7 +641,7 @@ mod tests {
             .replace("\n15\n", "\nfifteen\n");
         std::fs::write(path.join("new.txt"), &edited).unwrap();
         repo.add(&["new.txt"]);
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
 
         // unstaging a hunk of a staged rename keeps the rename and the other hunk staged
         let staged = parse_diff(&repository.local_change_diff(

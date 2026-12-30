@@ -10,7 +10,9 @@ use crate::{
         Repository, Rev, TrackState,
     },
     keybind::UserEvent,
-    widget::git_dialog::{Between, CheckoutTarget, DialogCommit, GitDialog, StartPoint},
+    widget::git_dialog::{
+        Between, CheckoutTarget, DialogCommit, GitDialog, Need, StartPoint, Tracks,
+    },
 };
 
 pub enum GraphCommand {
@@ -115,10 +117,8 @@ pub fn graph_command(
                 Ok(rebase(repository, &branch, arg, &label))
             }),
         UserEvent::Merge => not_head(repository, &selected, "merge").map(|_| {
-            let merge_ff = repository.config("merge.ff");
             let Onto { arg, label } = onto_target(repository, Rev::Commit(selected.clone()));
-            let conflict = merge_conflict(repository, &arg);
-            GitDialog::merge(&branch_label, arg, &label, merge_ff.as_deref()).conflicting(conflict)
+            merge(repository, &branch_label, arg, &label)
         }),
         UserEvent::Checkout => Ok(GitDialog::checkout(checkout_targets(repository, &selected))),
         UserEvent::CherryPick => {
@@ -157,7 +157,7 @@ pub fn graph_command(
             repository.head_commit(),
         )),
         UserEvent::DropCommit => drop_commits(repository, &branch_label, targets),
-        UserEvent::CreateTag => Ok(GitDialog::create_tag(StartPoint::Commit(selected))),
+        UserEvent::CreateTag => Ok(create_tag(repository, StartPoint::Commit(selected))),
         UserEvent::CreateBranch => Ok(GitDialog::create_branch_at(selected)),
         _ => return None,
     };
@@ -259,9 +259,7 @@ pub fn ref_graph_command(
         }),
         UserEvent::Merge => checked_out().map(|_| {
             let branch_label = branch.clone().unwrap_or_else(|| "HEAD".into());
-            let merge_ff = repository.config("merge.ff");
-            let conflict = merge_conflict(repository, &onto);
-            GitDialog::merge(&branch_label, onto, name, merge_ff.as_deref()).conflicting(conflict)
+            merge(repository, &branch_label, onto, name)
         }),
         UserEvent::Checkout => checked_out().map(|_| {
             let mut targets = checkout_targets(repository, &target);
@@ -298,7 +296,7 @@ pub fn ref_graph_command(
         }),
         // from the name, so a branch made from a remote branch tracks it
         UserEvent::CreateBranch => Ok(create_branch(repository, selected.clone())),
-        UserEvent::CreateTag => Ok(GitDialog::create_tag(StartPoint::Ref(selected.clone()))),
+        UserEvent::CreateTag => Ok(create_tag(repository, StartPoint::Ref(selected.clone()))),
         _ => return graph_command(repository, event, target, vec![]),
     };
     Some(dialog.map(|dialog| GraphCommand::Dialog(Box::new(dialog))))
@@ -321,7 +319,19 @@ fn create_branch(repository: &Repository, from: NamedRef) -> GitDialog {
         .map(|r| r.name().to_string())
         .collect();
     branches.sort();
-    GitDialog::create_branch_from(from, branches, repository.remotes())
+    let tracks = match repository.config("branch.autoSetupMerge") {
+        Some(_) => Tracks::ByConfig,
+        None => Tracks::SameName,
+    };
+    GitDialog::create_branch_from(from, branches, repository.remotes(), tracks)
+}
+
+fn create_tag(repository: &Repository, at: StartPoint) -> GitDialog {
+    let message = match repository.config_bool("tag.gpgSign") {
+        Some(true) => Need::Required,
+        _ => Need::Optional,
+    };
+    GitDialog::create_tag(at, message)
 }
 
 // The commit as a line in a popup: its short hash and subject.
@@ -423,9 +433,12 @@ fn rebase_conflict(repository: &Repository, onto: &str) -> ConflictWork {
     repository.replay_conflict_work(onto, &["--right-only", "--cherry-pick", &range], &[])
 }
 
-// The conflicts merging `source` into HEAD runs into.
-fn merge_conflict(repository: &Repository, source: &str) -> ConflictWork {
-    repository.first_conflict_work("HEAD", vec![(None, source.to_string())])
+// Merging `source`, shown as `label`, into the checked-out branch, shown as `branch`.
+fn merge(repository: &Repository, branch: &str, source: String, label: &str) -> GitDialog {
+    let conflict = repository.first_conflict_work("HEAD", vec![(None, source.clone())]);
+    let can_fast_forward = repository.can_fast_forward(&source);
+    let config = repository.merge_config();
+    GitDialog::merge(branch, source, label, config, can_fast_forward).conflicting(conflict)
 }
 
 // What checks out the commit: its branches, the commit itself, then its tags (detached). A remote
@@ -699,7 +712,7 @@ mod tests {
         git.checkout("master");
         commit("f", "master\n", "m1");
         commit("h", "h\n", "m2");
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let rev = |r: &str| {
             crate::test_support::git::git(path, &["rev-parse", r])
                 .trim()
@@ -708,7 +721,9 @@ mod tests {
 
         // on master: merging feature, or rebasing onto it, conflicts in f, at f1 when rebasing
         assert_eq!(
-            merge_conflict(&repository, "feature")(&Cancel::default()),
+            repository.first_conflict_work("HEAD", vec![(None, "feature".into())])(
+                &Cancel::default()
+            ),
             Some(Conflict::At("feature".into(), vec!["f".into()]))
         );
         assert_eq!(
@@ -750,7 +765,7 @@ mod tests {
         git.commit("side", "2024-01-02");
         git.checkout("master");
         git.merge(&["side"], "2024-01-03");
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let merge = repository.head_commit().unwrap();
         for (event, what) in [
             (UserEvent::CherryPick, "cherry-picked"),
@@ -779,7 +794,7 @@ mod tests {
             git.add(&["f"]);
             git.commit(&format!("c{}", i + 1), date);
         }
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let hashes: Vec<CommitHash> = repository
             .all_commits()
             .iter()
@@ -833,7 +848,7 @@ mod tests {
                 .status()
                 .unwrap();
             assert!(status.success());
-            Repository::load(path, SortCommit::Chronological, None, false).unwrap()
+            Repository::load(path, SortCommit::Chronological, None).unwrap()
         };
         let reloaded = git_in(&["branch", "topic", c1.as_str()]);
         let merge = args(command(&reloaded, UserEvent::Merge, c1, &[]));
@@ -882,7 +897,7 @@ mod tests {
                 .unwrap();
             String::from_utf8(out.stdout).unwrap()
         };
-        let load = || Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let load = || Repository::load(path, SortCommit::Chronological, None).unwrap();
         let repository = load();
         let hashes: Vec<CommitHash> = repository
             .all_commits()
@@ -950,7 +965,7 @@ mod tests {
     }
 
     fn load(path: &std::path::Path) -> (Repository, Vec<CommitHash>) {
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let hashes = repository
             .all_commits()
             .iter()
@@ -1349,8 +1364,49 @@ mod tests {
         let tag = ref_graph_command(&repository, UserEvent::CreateTag, &named, hashes[1].clone());
         assert_eq!(
             run(path, tag.unwrap(), "t2").commands,
-            [GitCommand::Tag.args(["--no-sign", "t2", "refs/heads/topic"])]
+            [GitCommand::Tag.args(["t2", "refs/heads/topic"])]
         );
+
+        // one git signs needs a message
+        use ratatui::crossterm::event::{KeyCode, KeyEvent};
+        git(&["config", "tag.gpgSign", "true"]);
+        let tag = command(&repository, UserEvent::CreateTag, &hashes[1], &[]);
+        let Ok(GraphCommand::Dialog(mut tag)) = tag else {
+            panic!("no popup")
+        };
+        let type_t = |tag: &mut GitDialog| {
+            tag.handle_key(None, KeyEvent::from(KeyCode::Char('t')));
+        };
+        let enter = |tag: &mut GitDialog| {
+            let key = KeyEvent::from(KeyCode::Enter);
+            tag.handle_key(Some(UserEvent::Confirm), key)
+        };
+        type_t(&mut tag);
+        enter(&mut tag);
+        let err = tag.command().unwrap().unwrap_err();
+        assert!(err.contains("tag.gpgSign"), "{err}");
+        type_t(&mut tag);
+        let args = &tag.command().unwrap().unwrap().commands[0].args;
+        assert_eq!(args[..3], ["-a", "-m", "t"]);
+        git(&["config", "tag.gpgSign", "false"]);
+
+        // a branch from a remote one of another name tracks it only by the config
+        git(&["remote", "add", "origin", "https://example.com/repo.git"]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let repository = Repository::load(path, Default::default(), None).unwrap();
+        let from = || NamedRef::RemoteBranch("origin/main".into());
+        for (setting, tracks) in [(None, false), (Some("true"), true), (Some("simple"), false)] {
+            if let Some(setting) = setting {
+                git(&["config", "branch.autoSetupMerge", setting]);
+            }
+            let name = format!("from-{}", setting.unwrap_or("unset"));
+            let dialog = create_branch(&repository, from());
+            let dialog = Ok(GraphCommand::Dialog(Box::new(dialog)));
+            run(path, dialog, &name);
+            let key = format!("branch.{name}.merge");
+            assert_eq!(repository.config(&key).is_some(), tracks, "{name}");
+        }
+        git(&["checkout", "-q", "master"]);
 
         // a branch at a commit of the graph, checked out
         let branch = command(&repository, UserEvent::CreateBranch, &hashes[2], &[]);

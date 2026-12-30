@@ -14,7 +14,7 @@ use crate::{
     background::{Job, Loads},
     context::AppContext,
     event::{AppEvent, Sender},
-    git::{Blame, CommitHash, Repository},
+    git::{short_hash_len, Blame, CommitHash, Repository},
     keybind::UserEvent,
     keys::{register_moving_keys, KeyList, Keys},
     layout::{fit_size, Direction, Edge, Panel, RowMap, Target},
@@ -23,7 +23,6 @@ use crate::{
     view::{
         commit_event, copy_paths, copy_selection, edit_files, file_link, query_or_search_status,
         register_commit_keys, register_file_text_keys, revision_spans, CopyForm, FileHistory,
-        SHORT_HASH_WIDTH,
     },
     widget::tree_query::{type_query, typing_keys},
     widget::{
@@ -689,7 +688,7 @@ impl BlameView {
         let author_width = self.author_width;
         // the commits with the line after them, a space each side of it, resizable; both keep
         // some room
-        let default = (SHORT_HASH_WIDTH + 1 + author_width + 1 + self.date_width + 3) as u16;
+        let default = (short_hash_len() + 1 + author_width + 1 + self.date_width + 3) as u16;
         let width = ctx.layout.borrow().size(Panel::BlameCommits, default);
         let width = fit_size(width, inner.width, 8, 10);
         let [commits_area, text_area] =
@@ -751,7 +750,7 @@ impl BlameView {
             let text = |text: &str, shown: usize, fg| {
                 highlighted_text(text, shown, Style::default().fg(fg), search, options, theme)
             };
-            let mut spans = text(commit.as_str(), SHORT_HASH_WIDTH, theme.list_hash_fg);
+            let mut spans = text(commit.as_str(), short_hash_len(), theme.list_hash_fg);
             spans.push(Span::raw(" "));
             // cut and padded to the width, as the commit list cuts names
             let style = Style::default().fg(theme.list_name_fg);
@@ -803,7 +802,7 @@ mod tests {
         repo.add(&["a"]);
         repo.commit("c2", "2024-01-02");
         let c2 = CommitHash::from(repo.rev_parse_head().as_str());
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let ec = EventController::without_terminal();
         let mut view =
             BlameView::new(&repository, &c2, "a", None, test_ctx(), ec.sender()).unwrap();
@@ -842,7 +841,7 @@ mod tests {
             repo.commit(name, date);
         }
         let start = CommitHash::from(git(path, &["rev-parse", "HEAD~1"]).trim());
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let ec = EventController::without_terminal();
         let open = |fails: bool| {
             let cancel = crate::background::Cancel::default();
@@ -914,7 +913,7 @@ mod tests {
         git(path, &["mv", "a", "b"]);
         repo.commit("c3", "2024-01-03");
         let c3 = CommitHash::from(repo.rev_parse_head().as_str());
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let ec = EventController::without_terminal();
         let mut view =
             BlameView::new(&repository, &c3, "b", Some(1), test_ctx(), ec.sender()).unwrap();
@@ -949,7 +948,9 @@ mod tests {
         // e opens the file under its newest name, not the one before the rename
         while ec.try_recv().is_some() {}
         press(&mut view, UserEvent::Edit);
-        match ec.try_recv() {
+        // past the threads of before saying they are done
+        let mut events = std::iter::from_fn(|| ec.try_recv());
+        match events.find(|event| !matches!(event, AppEvent::Loaded)) {
             Some(AppEvent::RunExternal(command)) => {
                 assert_eq!(command.last(), Some(&path.join("b").into_os_string()))
             }
@@ -1085,7 +1086,7 @@ mod tests {
             repo.commit("c", date);
         }
         let head = CommitHash::from(repo.rev_parse_head().as_str());
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let ec = EventController::without_terminal();
         let ctx = test_ctx();
         let (lit, muted) = (ctx.color_theme.highlight_fg, ctx.color_theme.muted_fg);
@@ -1152,7 +1153,7 @@ mod tests {
             repo.commit("c", date);
         }
         let head = CommitHash::from(repo.rev_parse_head().as_str());
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let ec = EventController::without_terminal();
         let mut view =
             BlameView::new(&repository, &head, "a", None, test_ctx(), ec.sender()).unwrap();
@@ -1206,7 +1207,7 @@ mod tests {
         commit("Ann\tLee", "one\n", "2024-01-01");
         commit("Bob", "one\ntwo\n", "2024-01-02");
         let head = CommitHash::from(repo.rev_parse_head().as_str());
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let ec = EventController::without_terminal();
         let mut view =
             BlameView::new(&repository, &head, "a", None, test_ctx(), ec.sender()).unwrap();
@@ -1241,7 +1242,7 @@ mod tests {
         repo.add(&["a"]);
         repo.commit("fix the thing", "2024-01-01");
         let head = CommitHash::from(repo.rev_parse_head().as_str());
-        let repository = Repository::load(path, SortCommit::Chronological, None, false).unwrap();
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let ec = EventController::without_terminal();
         let ctx = test_ctx();
         let theme = &ctx.color_theme;
