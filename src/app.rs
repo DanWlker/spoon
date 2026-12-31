@@ -49,9 +49,9 @@ use crate::{
     ref_commands::{diff_refs, ref_command, ref_command_applies},
     search::{SearchKind, SearchOutcome},
     view::{
-        query_or_search_status, register_graph_commands, BlameView, CopyForm, DetailFocus,
-        DetailQueries, FileHistory, HelpView, LocalChangesSnapshot, RefreshViewContext, Reselect,
-        TimelineView, TreeViews, View, ViewKind,
+        is_counted, query_or_search_status, register_graph_commands, BlameView, CopyForm,
+        DetailFocus, DetailQueries, FileHistory, HelpView, LocalChangesSnapshot,
+        RefreshViewContext, Reselect, TimelineView, TreeViews, View, ViewKind,
     },
     widget::{
         action_menu::{left_out_of_menu, ActionMenu, MenuEntry, MenuOutcome},
@@ -847,8 +847,9 @@ impl<'a> App<'a> {
 }
 
 impl App<'_> {
-    // Keeps the message typed and not committed for the next start, as the app quits.
-    pub fn keep_message(&self) -> io::Result<()> {
+    // Keeps the message typed and not committed, and how often each action ran, for the next start,
+    // as the app quits.
+    pub fn keep_state(&self) -> io::Result<()> {
         let Some(state_dir) = &self.ctx.state_dir else {
             return Ok(());
         };
@@ -857,7 +858,8 @@ impl App<'_> {
             _ => self.shell.parked_local_changes.clone(),
         };
         let message = snapshot.and_then(|page| page.commit_draft.typed_message());
-        kept_message::keep(state_dir, self.repository.path(), message.as_deref())
+        kept_message::keep(state_dir, self.repository.path(), message.as_deref())?;
+        self.ctx.usage.borrow().keep(state_dir)
     }
 
     // What is kept of the app when the repository is reloaded.
@@ -1817,6 +1819,12 @@ impl App<'_> {
         if self.shell.dialog.is_some() {
             self.handle_dialog_event(Some(event), key);
             return;
+        }
+        // on the pages, whose keys the list has
+        if is_counted(event) && self.shell.menu.is_none() && self.shell.overlay.is_none() {
+            if let Some(action) = self.focused_keys().sentence(event) {
+                self.ctx.usage.borrow_mut().count(action);
+            }
         }
         if let Some(menu) = self.shell.menu.as_mut() {
             let outcome = menu.handle_key(event);

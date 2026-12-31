@@ -2,7 +2,7 @@
 // going on with an operation in progress, like a rebase or a merge.
 
 use super::*;
-use crate::color::ColorTheme;
+use crate::{color::ColorTheme, git::Progress};
 
 // The commit section's contents, kept across refreshes.
 #[derive(Debug, Default, Clone)]
@@ -568,13 +568,22 @@ impl LocalChangesPanel<'_> {
             .repository
             .operation_in_progress()
             .map(|operation| match operation {
-                Operation::Rebase => "rebasing",
-                Operation::Merge => "merging",
-                Operation::CherryPick => "cherry-picking",
-                Operation::Revert => "reverting",
+                Operation::Rebase => match state.repository.rebase_progress() {
+                    Some(Progress { step, steps }) => format!("rebasing {step} of {steps}"),
+                    None => "rebasing".into(),
+                },
+                Operation::Merge => "merging".into(),
+                Operation::CherryPick => "cherry-picking".into(),
+                Operation::Revert => "reverting".into(),
             });
-        let warnings: Vec<&str> = amending.into_iter().chain(doing).collect();
-        let title = warned_panel_title("[3] Commit", &warnings, [], focused, theme);
+        let warnings: Vec<&str> = amending.into_iter().chain(doing.as_deref()).collect();
+        let title = |label: &str| warned_panel_title(label, &warnings, [], focused, theme);
+        // where the commit goes, when it fits whole between the corners; on no branch, as in a
+        // rebase, nowhere to name
+        let title = (state.repository.current_branch())
+            .map(|branch| title(&format!("[3] Commit to {branch}")))
+            .filter(|title| title.width() + 2 <= area.width.into())
+            .unwrap_or_else(|| title("[3] Commit"));
         let text_area = render_panel(buf, area, title, focused, theme);
         // a click anywhere on the panel types in it: in the summary down to its row, else in the
         // description, when it shows

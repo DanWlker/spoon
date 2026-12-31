@@ -19,6 +19,7 @@ use crate::{
     layout::PanelLayout,
     protocol::ImageProtocol,
     search::SearchOptions,
+    usage::Usage,
     widget::diff::DiffLayout,
 };
 
@@ -44,7 +45,10 @@ pub struct AppContext {
     pub diff_layout: Cell<DiffLayout>,
     // the lines around each change and the whitespace the diffs show, see `UserEvent::ToggleWhitespace`
     pub diff_options: Cell<DiffOptions>,
-    // where the message typed is kept over quitting, none in the tests, see `kept_message`
+    // how often each action ran, for the keys list
+    pub usage: RefCell<Usage>,
+    // where the message typed and `usage` are kept over quitting, none in the tests, see
+    // `kept_message`
     pub state_dir: Option<PathBuf>,
     // the options of every search, toggled while typing any of them, shared with the commit list
     pub search_options: Rc<Cell<SearchOptions>>,

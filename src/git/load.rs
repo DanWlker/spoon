@@ -22,7 +22,7 @@ use super::{
     work_path, ChildrenMap, Commit, CommitHash, Head, LocalBranches, Operation, Ref, RefMap,
     RefOrder, Repository, SortCommit, TrackState, Tracking, WorkTree,
 };
-use crate::git::{diff::empty_tree, text_from_git, FilesSnapshot, LoadedFiles, Seen};
+use crate::git::{diff::empty_tree, text_from_git, FilesSnapshot, LoadedFiles, Progress, Seen};
 
 // Run once the commits are listed while a repository loads on this thread, for a test to change
 // the repository then.
@@ -66,7 +66,7 @@ impl Repository {
             let local_changes = scope.spawn(move || work_tree.load_files());
             let remotes = scope.spawn(|| load_remotes(path));
             let textconv_drivers = scope.spawn(|| load_textconv_drivers(path));
-            let operation = scope.spawn(|| files.operation());
+            let operation = scope.spawn(|| (files.operation(), files.rebase_progress()));
             let branches = scope.spawn(|| load_branches(path));
             let ref_order = scope.spawn(|| load_ref_order(path));
             let submodules = scope.spawn(|| load_submodules(path));
@@ -99,7 +99,7 @@ impl Repository {
             });
             repository.local_changes_started = Mutex::new(local_changes_started);
             repository.refs_snapshot = refs_snapshot;
-            repository.operation = joined(operation);
+            (repository.operation, repository.rebase_progress) = joined(operation);
             repository.branches = joined(branches);
             repository.ref_order = joined(ref_order);
             repository.submodules = joined(submodules);
@@ -168,6 +168,7 @@ impl Repository {
             local_changes_started: Mutex::new(Instant::now()),
             refs_snapshot: None,
             operation: None,
+            rebase_progress: None,
             branches: Default::default(),
             submodules: Default::default(),
             submodule_repositories: Default::default(),
@@ -321,6 +322,11 @@ pub enum GitFile {
     Sequencer,
     // a rebase stopped to edit a commit, rather than on conflicts
     RebaseAmend,
+    // the step a rebase is at and how many it has, by the backend it runs with
+    RebaseMergeStep,
+    RebaseMergeSteps,
+    RebaseApplyStep,
+    RebaseApplySteps,
     MergeMsg,
     SquashMsg,
     Index,
@@ -328,7 +334,7 @@ pub enum GitFile {
 
 impl GitFile {
     // In the order of the variants, see `GitFiles`.
-    const ALL: [GitFile; 10] = [
+    const ALL: [GitFile; 14] = [
         GitFile::RebaseMerge,
         GitFile::RebaseApplying,
         GitFile::MergeHead,
@@ -336,6 +342,10 @@ impl GitFile {
         GitFile::RevertHead,
         GitFile::Sequencer,
         GitFile::RebaseAmend,
+        GitFile::RebaseMergeStep,
+        GitFile::RebaseMergeSteps,
+        GitFile::RebaseApplyStep,
+        GitFile::RebaseApplySteps,
         GitFile::MergeMsg,
         GitFile::SquashMsg,
         GitFile::Index,
@@ -351,6 +361,10 @@ impl GitFile {
             GitFile::RevertHead => "REVERT_HEAD",
             GitFile::Sequencer => "sequencer",
             GitFile::RebaseAmend => "rebase-merge/amend",
+            GitFile::RebaseMergeStep => "rebase-merge/msgnum",
+            GitFile::RebaseMergeSteps => "rebase-merge/end",
+            GitFile::RebaseApplyStep => "rebase-apply/next",
+            GitFile::RebaseApplySteps => "rebase-apply/last",
             GitFile::MergeMsg => "MERGE_MSG",
             GitFile::SquashMsg => "SQUASH_MSG",
             GitFile::Index => "index",
@@ -384,6 +398,25 @@ impl GitFiles {
     // Its bytes, None when there is none.
     pub fn read(&self, file: GitFile) -> Option<Vec<u8>> {
         std::fs::read(self.path(file)).ok()
+    }
+
+    // The step the rebase stopped now is at, see `Repository::rebase_progress`.
+    fn rebase_progress(&self) -> Option<Progress> {
+        let files = match self.exists(GitFile::RebaseMerge) {
+            true => [GitFile::RebaseMergeStep, GitFile::RebaseMergeSteps],
+            false if self.exists(GitFile::RebaseApplying) => {
+                [GitFile::RebaseApplyStep, GitFile::RebaseApplySteps]
+            }
+            false => return None,
+        };
+        let [step, steps] = files.map(|file| {
+            let number = String::from_utf8(self.read(file)?).ok()?;
+            number.trim().parse().ok()
+        });
+        Some(Progress {
+            step: step?,
+            steps: steps?,
+        })
     }
 
     // The operation stopped now, see `Repository::operation_in_progress` for the one loaded.
@@ -1003,7 +1036,7 @@ pub fn refs_snapshot(path: &Path, files: &GitFiles) -> std::result::Result<Strin
         .unwrap_or_default();
     // older stashes are only in the reflog of refs/stash, which for-each-ref doesn't see
     let stashes = git_output(path, &["stash", "list", "--format=%H"]).unwrap_or_default();
-    let operation = format!("{:?}", files.operation());
+    let operation = format!("{:?}", (files.operation(), files.rebase_progress()));
     Ok(refs + &head + &stashes + &operation)
 }
 

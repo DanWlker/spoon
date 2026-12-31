@@ -198,6 +198,13 @@ impl KeyList {
             .map_or(event, |key| key.events[0])
     }
 
+    // The sentence of the key working with the event here, which the keys list shows it by.
+    pub fn sentence(&self, event: UserEvent) -> Option<&'static str> {
+        let mut keys = self.0.iter();
+        keys.find(|key| key.active && key.events.contains(&event))
+            .map(|key| key.long)
+    }
+
     // What the event does here, for a key finishing a sequence: its short text, else its sentence;
     // None when it doesn't work here.
     pub fn describe(&self, event: UserEvent) -> Option<&str> {

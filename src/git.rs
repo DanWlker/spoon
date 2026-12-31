@@ -315,6 +315,7 @@ pub struct Repository {
     refs_snapshot: Option<String>,
     // the operation stopped and waiting when loaded, see `operation_in_progress`
     operation: Option<Operation>,
+    rebase_progress: Option<Progress>,
     // of the local branches when loaded, see `branch_tracking` and `branches_elsewhere`
     branches: LocalBranches,
     // the paths of the submodules tracked in the index when loaded (mode 160000)
@@ -608,6 +609,11 @@ impl Repository {
         self.operation
     }
 
+    // The step the rebase waiting is at; None without one, or stopped before its first.
+    pub fn rebase_progress(&self) -> Option<Progress> {
+        self.rebase_progress
+    }
+
     pub fn local_branches(&self) -> &LocalBranches {
         &self.branches
     }
@@ -851,6 +857,13 @@ pub fn parse_git_bool(value: &str) -> Option<bool> {
         "false" => Some(false),
         _ => None,
     }
+}
+
+// The step a rebase is at, from 1, of how many: its commits, and the commands between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    pub step: usize,
+    pub steps: usize,
 }
 
 // An operation that can stop on conflicts, leaving the repository in the middle of it.

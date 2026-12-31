@@ -42,6 +42,7 @@ pub fn test_ctx_of(color_theme: ColorTheme, ui_config: UiConfig) -> Rc<AppContex
         wrap: Default::default(),
         diff_layout: Default::default(),
         diff_options: Default::default(),
+        usage: Default::default(),
         state_dir: None,
         pasting: Default::default(),
         now: crate::test_support::clock::now,

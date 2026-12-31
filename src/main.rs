@@ -21,6 +21,7 @@ mod protocol;
 mod ref_commands;
 mod refresher;
 mod search;
+mod usage;
 mod view;
 mod widget;
 
@@ -205,6 +206,7 @@ fn run() -> Result<()> {
         wrap: Default::default(),
         diff_layout: Default::default(),
         diff_options: Default::default(),
+        usage: RefCell::new(usage::Usage::read(config::state_dir().as_deref())),
         state_dir: config::state_dir(),
         search_options,
         pasting: Default::default(),
@@ -260,7 +262,7 @@ fn run() -> Result<()> {
         let ran = loader.with_app(&repository, size, &ctx, &ec, restart, |mut app| {
             app.run(&mut terminal).map(|ret| match ret {
                 Ret::Quit => {
-                    kept = app.keep_message();
+                    kept = app.keep_state();
                     None
                 }
                 Ret::Reload {

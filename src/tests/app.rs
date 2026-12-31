@@ -274,7 +274,7 @@ impl Harness {
                     if let Some(ret) = settle(&mut app, ec, ctx, loads, regraphs) {
                         return match ret {
                             Ret::Quit => {
-                                app.keep_message().unwrap();
+                                app.keep_state().unwrap();
                                 *quit = true;
                                 None
                             }
@@ -933,6 +933,93 @@ fn test_continue_key_on_the_page_goes_on_with_the_rebase() {
     harness.run(vec![
         keys("m c"),
         wait_for(|path| !path.join(".git/rebase-merge").exists()),
+    ]);
+}
+
+// The commit box names the branch the commit goes to, where it fits, and a rebase the step it is at,
+// following it, with either backend.
+#[test]
+fn test_commit_box_names_the_branch_and_the_step_of_a_rebase() {
+    let local_changes = || Launch {
+        page: StartPage::LocalChanges,
+        ..launch()
+    };
+    let shows = |title: &'static str| screen(move |s| assert!(s.contains(title), "{title}\n{s}"));
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path());
+    git(&path, &["commit", "-q", "--allow-empty", "-m", "c3"]);
+    Harness::new(&path, local_changes()).run(vec![shows(" [3] Commit to master ─")]);
+    git(
+        &path,
+        &[
+            "-c",
+            "sequence.editor=sed -i -e 's/^pick/edit/'",
+            "rebase",
+            "-q",
+            "-i",
+            "HEAD~2",
+        ],
+    );
+    Harness::new(&path, local_changes()).run(vec![
+        shows(" [3] Commit  amending · rebasing 1 of 2 "),
+        keys("m c"),
+        shows(" [3] Commit  amending · rebasing 2 of 2 "),
+        keys("m c"),
+        shows(" [3] Commit to master ─"),
+    ]);
+
+    // a name longer than the box, and conflicts
+    let long: &'static str = "long".repeat(40).leak();
+    git(&path, &["branch", "-m", long]);
+    Harness::new(&path, local_changes()).run(vec![shows(" [3] Commit ─")]);
+    let rebase = crate::git::git_command()
+        .args(["rebase", "-q", "--apply", "feat"])
+        .current_dir(&path)
+        .output()
+        .unwrap();
+    assert!(!rebase.status.success(), "{rebase:?}");
+    let steps = git(&path, &["rev-list", "--count", "feat..ORIG_HEAD"]);
+    let title: &'static str = format!(" [3] Commit  rebasing 1 of {} ", steps.trim()).leak();
+    Harness::new(&path, local_changes()).run(vec![shows(title)]);
+}
+
+// The actions run three times or more come first in the keys list, the most used first, over
+// quitting too; moving about isn't one, and each is listed once.
+#[test]
+fn test_keys_list_starts_with_the_actions_used_most() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path());
+    let state = dir.path().join("state");
+    let start = || {
+        let mut harness = Harness::new(&path, launch());
+        let ctx = Rc::get_mut(&mut harness.ctx).unwrap();
+        ctx.usage = crate::usage::Usage::read(Some(&state)).into();
+        ctx.state_dir = Some(state.clone());
+        harness
+    };
+    let rows = |expected: &'static [&'static str]| {
+        screen(move |s| {
+            let rows: Vec<&str> = s.lines().skip(2).take(expected.len()).collect();
+            for (row, text) in rows.iter().zip(expected) {
+                assert!(row.contains(text), "{text}\n{s}");
+            }
+            for text in expected {
+                assert_eq!(s.matches(text).count(), 1, "{text}\n{s}");
+            }
+        })
+    };
+    start().run(vec![
+        keys("2 b esc esc b esc esc t esc esc t esc esc t esc esc j k j k j k"),
+        keys("?"),
+        rows(&["Most used", "New tag at the commit", "Selection"]),
+        keys("esc b esc esc b esc esc q"),
+    ]);
+    start().run(vec![
+        keys("2 ?"),
+        rows(&["Most used", "New branch at", "New tag at", "Selection"]),
+        // run from there, it counts too
+        keys("enter"),
+        check(|app| assert!(app.shell.dialog.is_some())),
     ]);
 }
 

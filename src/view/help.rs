@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::{cmp::Reverse, rc::Rc};
 
 use ratatui::{
     crossterm::event::KeyEvent,
@@ -14,7 +14,7 @@ use crate::{
     app::App,
     context::AppContext,
     event::{AppEvent, Sender},
-    keybind::{KeyBind, Scope, UserEvent},
+    keybind::{Scope, UserEvent},
     keys::{register_moving_keys, KeyList, Keys},
     layout::{RowMap, Target},
     search::SearchKind,
@@ -67,8 +67,8 @@ struct HelpRow {
 // Where an action of the list works.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
-    // in the focused panel, run by this event
-    Here(UserEvent),
+    // in the focused panel, run by this event, under the heading of the kind
+    Here(Kind, UserEvent),
     // in another part of the app, named so
     Elsewhere(&'static str),
 }
@@ -76,7 +76,7 @@ enum Place {
 impl HelpRow {
     fn heading(&self) -> String {
         match self.place {
-            Place::Here(event) => kind(event).title().into(),
+            Place::Here(kind, _) => kind.title().into(),
             Place::Elsewhere(place) => format!("Elsewhere: {place}"),
         }
     }
@@ -85,6 +85,8 @@ impl HelpRow {
 // The kinds of the actions of the focused panel, in the order of the list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
+    // whatever they do, see `Usage`
+    MostUsed,
     Selection,
     Commit,
     Branch,
@@ -98,6 +100,7 @@ enum Kind {
 impl Kind {
     fn title(self) -> &'static str {
         match self {
+            Kind::MostUsed => "Most used",
             Kind::Selection => "Selection",
             Kind::Commit => "Commits",
             Kind::Branch => "Branches, tags and remotes",
@@ -108,6 +111,16 @@ impl Kind {
             Kind::App => "App",
         }
     }
+}
+
+// The most actions listed as used most, and the fewest times one ran to be.
+const MOST_USED: usize = 5;
+const OFTEN: usize = 3;
+
+// Whether the action is counted to be listed first when used most: not those moving about or
+// stepping back, which run all the time.
+pub fn is_counted(event: UserEvent) -> bool {
+    event != UserEvent::Cancel && !matches!(kind(event), Kind::Move | Kind::App)
 }
 
 fn kind(event: UserEvent) -> Kind {
@@ -138,7 +151,7 @@ fn kind(event: UserEvent) -> Kind {
 impl HelpView {
     // The list for the focused panel, whose keys are `here`, named as they are bound in `scope`.
     pub fn new(ctx: Rc<AppContext>, tx: Sender, here: &KeyList, scope: Scope) -> HelpView {
-        let rows = build_rows(&ctx.keybind, here, scope);
+        let rows = build_rows(&ctx, here, scope);
         let mut help = HelpView {
             rows,
             shown: vec![],
@@ -244,7 +257,7 @@ impl HelpView {
             return None;
         };
         match self.rows[*row].place {
-            Place::Here(event) => Some(event),
+            Place::Here(_, event) => Some(event),
             Place::Elsewhere(_) => None,
         }
     }
@@ -326,7 +339,7 @@ impl HelpView {
                 }
             };
             let style = Style::default().fg(match row.place {
-                Place::Here(_) => theme.fg,
+                Place::Here(..) => theme.fg,
                 Place::Elsewhere(_) => theme.muted_fg,
             });
             // keys are ASCII names, cut to the column
@@ -350,7 +363,8 @@ impl HelpView {
 
 // The actions of the focused panel (its keys `here`, with those of the whole app), then those of
 // the other parts of the app, each once.
-fn build_rows(keybind: &KeyBind, here: &KeyList, scope: Scope) -> Vec<HelpRow> {
+fn build_rows(ctx: &AppContext, here: &KeyList, scope: Scope) -> Vec<HelpRow> {
+    let (keybind, usage) = (&ctx.keybind, ctx.usage.borrow());
     let mut rows: Vec<HelpRow> = here
         .working()
         .help()
@@ -360,13 +374,23 @@ fn build_rows(keybind: &KeyBind, here: &KeyList, scope: Scope) -> Vec<HelpRow> {
         .map(|(events, text)| HelpRow {
             keys: keybind.short_keys(scope, &events),
             text,
-            place: Place::Here(events[0]),
+            place: Place::Here(kind(events[0]), events[0]),
         })
         .collect();
+    let mut often: Vec<&mut HelpRow> = (rows.iter_mut())
+        .filter(|row| usage.of(row.text) >= OFTEN)
+        .collect();
+    often.sort_by_key(|row| Reverse(usage.of(row.text)));
+    for row in often.into_iter().take(MOST_USED) {
+        if let Place::Here(kind, _) = &mut row.place {
+            *kind = Kind::MostUsed;
+        }
+    }
     // each kind in the order the panel registers its keys, the most useful first
     rows.sort_by_key(|row| match row.place {
-        Place::Here(event) => kind(event),
-        Place::Elsewhere(_) => Kind::App,
+        Place::Here(Kind::MostUsed, _) => (Kind::MostUsed, Reverse(usage.of(row.text))),
+        Place::Here(kind, _) => (kind, Reverse(0)),
+        Place::Elsewhere(_) => (Kind::App, Reverse(0)),
     });
     for (title, scopes, helps) in sections() {
         for (events, text) in helps {
@@ -486,7 +510,10 @@ mod tests {
         let mut help = list(&ec);
         // the panel's first, with their keys as bound there
         assert_eq!(help.rows[0].keys, "r");
-        assert_eq!(help.rows[0].place, Place::Here(UserEvent::Rebase));
+        assert_eq!(
+            help.rows[0].place,
+            Place::Here(Kind::Branch, UserEvent::Rebase)
+        );
         // under the heading of their kind, which isn't selected
         let heading = Shown::Heading("Branches, tags and remotes".into());
         assert_eq!(help.shown[..2], [heading, Shown::Action(0)]);
@@ -584,7 +611,7 @@ mod tests {
             .into_iter()
             .flat_map(|(_, _, helps)| helps.into_iter().flat_map(|(events, _)| events))
             .collect();
-        for event in KeyBind::new(None).bound_events() {
+        for event in crate::keybind::KeyBind::new(None).bound_events() {
             assert!(
                 registered.contains(&event),
                 "{event:?} is registered nowhere"
