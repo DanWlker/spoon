@@ -1612,6 +1612,37 @@ mod tests {
         assert_eq!(shown(&state), on(&["v1"], tag("v1")));
     }
 
+    // The checked-out branch is selected first, in its folders opened; a reload keeps the row
+    // selected and the folders closed since.
+    #[test]
+    fn test_checked_out_branch_is_selected_first() {
+        let branch = |name: &str| Ref::Branch {
+            name: name.into(),
+            target: "a".repeat(40).as_str().into(),
+        };
+        let refs = [branch("feat/deep/x"), branch("fix/y"), branch("main")];
+        let refs: Vec<&Ref> = refs.iter().collect();
+        let head = Head::Branch {
+            name: "feat/deep/x".into(),
+            target: "a".repeat(40).as_str().into(),
+        };
+        let mut state = RefListState::new(&refs, &[], &RefOrder::default());
+        state.set_head(&head);
+        let names = |state: &RefListState| -> Vec<String> {
+            state.visible_rows.iter().map(|r| r.name.clone()).collect()
+        };
+        let x = RefSelection::Ref(NamedRef::Branch("feat/deep/x".into()));
+        assert_eq!(state.selection(), x);
+        assert_eq!(names(&state), ["feat", "deep", "x", "fix", "main"]);
+        state.handle_move(UserEvent::GoToTop);
+        state.close_node();
+        state.handle_move(UserEvent::GoToBottom);
+        state.set_refs(&refs, &[], &RefOrder::default(), &head);
+        let main = RefSelection::Ref(NamedRef::Branch("main".into()));
+        assert_eq!(state.selection(), main);
+        assert_eq!(names(&state), ["feat", "fix", "main"]);
+    }
+
     // Folders and remotes look like the folders of the file trees, unlike the refs.
     #[test]
     fn test_folders_look_like_the_file_trees() {

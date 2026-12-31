@@ -712,7 +712,7 @@ fn test_wheel_scrolls_the_sidebar_past_its_selection() {
             assert_eq!(screen.contains(&row), expected, "{branch}\n{screen}");
         })
     };
-    let mut steps = vec![keys("1"), shown("b00", true), shown("b59", false)];
+    let mut steps = vec![keys("1 g"), shown("b00", true), shown("b59", false)];
     for _ in 0..30 {
         steps.push(mouse_at("[1] Branches", (2, 5), TestGesture::WheelDown));
     }
@@ -1294,7 +1294,7 @@ fn test_diff_of_three_refs_picked_is_refused() {
     git(&path, &["branch", "third"]);
     let mut harness = Harness::new(&path, launch());
     harness.run(vec![
-        keys("1 v j j v shift-d"),
+        keys("1 g v j j v shift-d"),
         check(|app| assert_notice(app, "Diff compares two refs, 3 are picked")),
     ]);
 }
@@ -2187,7 +2187,7 @@ fn test_q_quits_from_the_menu_and_popups() {
 
 // Diffs feat with HEAD from the sidebar.
 fn compare_feat() -> Vec<Step> {
-    let mut steps = keys("1 shift-d");
+    let mut steps = keys("1 g shift-d");
     steps.extend(check(|app| {
         assert_eq!(graph_note(app).as_deref(), Some("master ↔ feat"));
         assert_eq!(compared(app), Some(vec!["f.txt".to_string()]));
@@ -2216,7 +2216,7 @@ fn test_sidebar_branch_shows_its_commit_not_its_tags() {
     harness.run(vec![
         // from c2, the first row; enter shows the branch on the graph, which doesn't follow the
         // sidebar by default
-        keys("1 enter"),
+        keys("1 g enter"),
         check(move |app| {
             let state = app.view.as_list_state().unwrap();
             assert_eq!(state.selected_commit_hash().as_str(), feat);
@@ -2612,7 +2612,7 @@ fn test_branch_only_of_the_sidebar_branch() {
     let this = || vec![Step::Act(Box::new(|app| app.run_event(ThisBranchOnly)))];
     harness.run(vec![
         // feat, above master: L the current branch's, this branch only feat's
-        keys("1 shift-l"),
+        keys("1 g shift-l"),
         check(|app| assert_eq!(graph_note(app).as_deref(), Some("master only"))),
         this(),
         check(|app| assert_eq!(graph_note(app).as_deref(), Some("feat only"))),
@@ -2663,7 +2663,7 @@ fn test_space_in_the_sidebar_checks_out_and_applies() {
     };
     harness.run(vec![
         // a branch is checked out, as on the graph
-        keys("1 space"),
+        keys("1 g space"),
         check(move |app| assert_eq!(command(app), "checkout feat")),
         keys("esc"),
         // a stash is applied
@@ -2745,7 +2745,7 @@ fn test_sidebar_search_opens_folders_and_steps_through_matches() {
     let tag = |name: &str| RefSelection::Ref(NamedRef::Tag(name.into()));
     harness.run(vec![
         // in the closed fix folder: opened to select it
-        keys("1 /"),
+        keys("1 g /"),
         typing("deep"),
         selected(branch("fix/deep")),
         keys("enter"),
@@ -3555,7 +3555,7 @@ fn test_enter_on_a_ref_unfolds_the_merge_hiding_it() {
         keys("h"),
         shown(3, 1),
         // feat, first in the sidebar, leaves the merge folded
-        keys("1"),
+        keys("1 g"),
         check(|app| {
             assert_eq!(
                 app.shell.sidebar.selected_git_name().as_deref(),
@@ -5218,7 +5218,7 @@ fn test_right_click_off_the_rows_clears_the_picks() {
         mouse_at("c1", (0, 3), TestGesture::RightClick),
         keys("esc"),
         picks(false),
-        keys("1 v j v"),
+        keys("1 g v j v"),
         picks(true),
         mouse_at("Branches", (0, 5), TestGesture::RightClick),
         keys("esc"),
@@ -6964,7 +6964,7 @@ fn test_edit_branch_upstream_only_chosen() {
     let dir = tempfile::tempdir().unwrap();
     let path = with_remote(dir.path());
     let mut harness = Harness::new(&path, launch());
-    let mut steps = vec![keys("1 e")];
+    let mut steps = vec![keys("1 g e")];
     // renamed; e doesn't type into the upstream, l chooses a remote branch
     steps.push(typing("x"));
     steps.push(keys("esc j e l enter"));
