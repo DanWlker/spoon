@@ -928,6 +928,9 @@
         "toggle_whitespace": {
           "$ref": "#/definitions/keybindArray"
         },
+        "toggle_zoom": {
+          "$ref": "#/definitions/keybindArray"
+        },
         "global": {
           "$ref": "#/definitions/keybindScope"
         },
@@ -1267,6 +1270,9 @@
           "$ref": "#/definitions/keybindArray"
         },
         "toggle_whitespace": {
+          "$ref": "#/definitions/keybindArray"
+        },
+        "toggle_zoom": {
           "$ref": "#/definitions/keybindArray"
         }
       },

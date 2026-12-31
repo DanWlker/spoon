@@ -475,6 +475,8 @@ pub enum UserEvent {
     DismissNotifications,
     ToggleWrap,
     ToggleWhitespace,
+    // the focused panel fills the window, or all the panels show again
+    ToggleZoom,
     OpenInBrowser,
     CopyLink,
     NextSection,

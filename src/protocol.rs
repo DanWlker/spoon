@@ -611,6 +611,14 @@ impl ImageProtocol {
     }
 }
 
+// Whether the cell is part of a graph image, whose style isn't to be changed: a placeholder's color
+// is the number of its image.
+pub fn is_image_cell(cell: &ratatui::buffer::Cell) -> bool {
+    cell.diff_option == CellDiffOption::Skip
+        || cell.symbol().starts_with(KITTY_PLACEHOLDER)
+        || image_width(cell.symbol()).is_some()
+}
+
 // The width in cells of the image a kitty or iTerm2 escape sequence displays, from the erase in
 // front of it (see `prepare_image`); None for other text.
 fn image_width(symbol: &str) -> Option<u16> {

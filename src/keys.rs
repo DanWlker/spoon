@@ -218,6 +218,15 @@ impl KeyList {
         KeyList(self.0.iter().filter(|key| key.active).cloned().collect())
     }
 
+    // The keys but those of `event`, which something else takes first.
+    pub fn without(mut self, event: UserEvent) -> KeyList {
+        for key in &mut self.0 {
+            key.events.retain(|e| *e != event);
+        }
+        self.0.retain(|key| !key.events.is_empty());
+        self
+    }
+
     pub fn extend(&mut self, other: KeyList) {
         self.0.extend(other.0);
     }

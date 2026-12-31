@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Rect},
-    style::{Color, Style, Stylize},
+    style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
     widgets::{Block, BorderType, Clear, Padding, Paragraph, Widget},
 };
@@ -19,6 +19,7 @@ use crate::{
     git::is_kept_byte,
     keybind::UserEvent,
     layout::{RowMap, Thumb},
+    protocol::is_image_cell,
 };
 
 // How often the spinner of a running task turns, see `spinner`.
@@ -183,6 +184,10 @@ pub fn focused_title<'a>(
         bg => span.bg(bg),
     }
 }
+
+// The rounded ends of a label on a colored background (Nerd Font), in that color.
+pub const LEFT_CAP: &str = "\u{e0b6}";
+pub const RIGHT_CAP: &str = "\u{e0b4}";
 
 // Text on a colored background, like an error.
 pub fn badge<'a>(
@@ -770,6 +775,26 @@ impl ListCursor {
 
     fn row_range(&self) -> Range<usize> {
         self.selected..self.selected + 1
+    }
+}
+
+// Dims what is drawn in `area`, a popup going over it: all its text in the quiet color, only the
+// selected row, which the popup is mostly about, still marked. The graph images can't be dimmed.
+pub fn dim(buf: &mut Buffer, area: Rect, theme: &ColorTheme) {
+    for position in area.intersection(buf.area).positions() {
+        let cell = &mut buf[position];
+        if is_image_cell(cell) {
+            continue;
+        }
+        // the ends of a label go with its background
+        if [LEFT_CAP, RIGHT_CAP].contains(&cell.symbol()) {
+            cell.set_symbol(" ");
+        }
+        cell.fg = theme.muted_fg;
+        if cell.bg != theme.list_selected_bg {
+            cell.bg = theme.bg;
+        }
+        cell.modifier = Modifier::empty();
     }
 }
 

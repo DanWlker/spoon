@@ -172,6 +172,8 @@ dismiss_notifications = [","]
 toggle_wrap = ["w"]
 # leave the changes of whitespace only out of the diffs and the blame, or show them
 toggle_whitespace = ["shift-w"]
+# fill the window with the focused panel, or show all the panels again
+toggle_zoom = ["z"]
 # show who last changed each line of the selected file, in a window over everything
 blame = ["shift-b"]
 # show the commits changing the selected file, with its changes in each, in a window over everything

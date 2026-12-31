@@ -171,6 +171,20 @@ pub enum Panel {
     TimelineCommits,
 }
 
+// A panel of the pages, with a border of its own, which can fill the window, see
+// `UserEvent::ToggleZoom`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoomPanel {
+    Sidebar,
+    Commits,
+    Details,
+    Unstaged,
+    Staged,
+    // the diff, conflict or submodule beside the files
+    ChangesSide,
+    Commit,
+}
+
 // A panel's `size` within `total`, at least `min`, leaving `keep` for the panel beside it when
 // there is room for both.
 pub fn fit_size(size: u16, total: u16, min: u16, keep: u16) -> u16 {
@@ -252,6 +266,8 @@ pub struct PanelLayout {
     // the borders drawn in the last frame, with the size of their panel then
     borders: Vec<(Border, u16)>,
     dragging: Option<Border>,
+    // the panel filling the window, the others not drawn
+    pub zoomed: Option<ZoomPanel>,
     // counts the changes of the sizes, for what was drawn at the old ones to be cleared
     version: u64,
     // where each target was drawn in the last frame, see `hit`
@@ -271,6 +287,19 @@ impl PanelLayout {
     fn set_size(&mut self, panel: Panel, size: u16) {
         if self.sizes.insert(panel, size) != Some(size) {
             self.version += 1;
+        }
+    }
+
+    // Whether `panel` is drawn: another one doesn't fill the window.
+    pub fn shows(&self, panel: ZoomPanel) -> bool {
+        self.zoomed.is_none_or(|zoomed| zoomed == panel)
+    }
+
+    // Where `panel` goes: `window` while it fills it, else its `own` place.
+    pub fn zoom(&self, panel: ZoomPanel, window: Rect, own: Rect) -> Rect {
+        match self.zoomed == Some(panel) {
+            true => window,
+            false => own,
         }
     }
 

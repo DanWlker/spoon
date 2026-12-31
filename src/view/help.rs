@@ -4,7 +4,7 @@ use ratatui::{
     crossterm::event::KeyEvent,
     layout::Rect,
     style::{Style, Stylize},
-    text::{Line, Span},
+    text::Line,
     widgets::Widget,
     Frame,
 };
@@ -33,12 +33,12 @@ use crate::{
 };
 
 // The keys list, over the page, like lazygit's: the actions of the focused panel first, which
-// enter runs, then those of the other panels, to read; / filters them by what they do.
+// enter runs, under a heading for each kind, then those of the other panels, to read; / filters them by what they do.
 #[derive(Debug)]
 pub struct HelpView {
     rows: Vec<HelpRow>,
-    // the indexes of the rows the filter keeps
-    shown: Vec<usize>,
+    // the rows the filter keeps under their headings
+    shown: Vec<Shown>,
     cursor: ListCursor,
     query: TreeQuery,
     // the filter applied, which the query has only while typed
@@ -46,6 +46,15 @@ pub struct HelpView {
 
     ctx: Rc<AppContext>,
     tx: Sender,
+}
+
+// A line of the list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Shown {
+    // never selected
+    Heading(String),
+    // the index of its row
+    Action(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,20 +73,83 @@ enum Place {
     Elsewhere(&'static str),
 }
 
+impl HelpRow {
+    fn heading(&self) -> String {
+        match self.place {
+            Place::Here(event) => kind(event).title().into(),
+            Place::Elsewhere(place) => format!("Elsewhere: {place}"),
+        }
+    }
+}
+
+// The kinds of the actions of the focused panel, in the order of the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Selection,
+    Commit,
+    Branch,
+    File,
+    Copy,
+    View,
+    Move,
+    App,
+}
+
+impl Kind {
+    fn title(self) -> &'static str {
+        match self {
+            Kind::Selection => "Selection",
+            Kind::Commit => "Commits",
+            Kind::Branch => "Branches, tags and remotes",
+            Kind::File => "Files",
+            Kind::Copy => "Copy and open",
+            Kind::View => "View",
+            Kind::Move => "Move and search",
+            Kind::App => "App",
+        }
+    }
+}
+
+fn kind(event: UserEvent) -> Kind {
+    use UserEvent::*;
+    match event {
+        Confirm | Select | ToggleSelect | Cancel | DialogEdit => Kind::Selection,
+        Commit | ToggleAmend | Continue | Abort | Skip | CherryPick | Squash | Revert | Reset
+        | AmendCommit | DropCommit => Kind::Commit,
+        Checkout | Merge | Rebase | CreateTag | CreateBranch | CreateRef | DeleteRef | EditRef
+        | Fetch | FetchAll | Pull | Push => Kind::Branch,
+        Stash | Discard | Ignore | Edit | ResetFile | Blame | Timeline => Kind::File,
+        ShortCopy | FullCopy | CopyLink | OpenInBrowser => Kind::Copy,
+        Diff | ActiveBranchOnly | ThisBranchOnly | ToggleTreeView | IncreaseDiffContext
+        | DecreaseDiffContext | ToggleWrap | ToggleWhitespace | ToggleZoom | ResizeLeft
+        | ResizeRight | ResizeUp | ResizeDown => Kind::View,
+        NavigateUp | NavigateDown | NavigateRight | NavigateLeft | SelectUp | SelectDown
+        | GoToTop | GoToBottom | ScrollUp | ScrollDown | Wheel(_) | PageUp | PageDown
+        | HalfPageUp | HalfPageDown | GoToNext | GoToPrevious | Search | SearchTargetToggle
+        | SmartCaseToggle | FuzzyToggle | FocusPanel(_) | FocusLeft | FocusRight | FocusUp
+        | FocusDown | NextFile | PreviousFile | NextFolder | PreviousFolder | NextTab
+        | PreviousTab | NextSection | PreviousSection | OlderCommit | NewerCommit | GoToParent
+        | GoToChild => Kind::Move,
+        ForceQuit | Quit | HelpToggle | KeysToggle | SwitchPage | CommandLog | Refresh
+        | DismissNotifications | Unknown => Kind::App,
+    }
+}
+
 impl HelpView {
     // The list for the focused panel, whose keys are `here`, named as they are bound in `scope`.
     pub fn new(ctx: Rc<AppContext>, tx: Sender, here: &KeyList, scope: Scope) -> HelpView {
         let rows = build_rows(&ctx.keybind, here, scope);
-        let shown = (0..rows.len()).collect();
-        HelpView {
+        let mut help = HelpView {
             rows,
-            shown,
+            shown: vec![],
             cursor: ListCursor::default(),
             query: TreeQuery::default(),
             filter: None,
             ctx,
             tx,
-        }
+        };
+        help.apply_filter();
+        help
     }
 
     // The keys of the list, see `Keys`.
@@ -138,7 +210,9 @@ impl HelpView {
             }
             UserEvent::HelpToggle | UserEvent::Cancel => self.tx.send(AppEvent::CloseOverlay),
             event => {
+                let from = self.cursor.selected();
                 self.cursor.navigate(event, self.shown.len());
+                self.leave_heading(from);
             }
         }
     }
@@ -154,10 +228,22 @@ impl HelpView {
         true
     }
 
+    // The selection moved from the line `from`: past a heading, the way it moved, but the first
+    // one, which has nothing above it.
+    fn leave_heading(&mut self, from: usize) {
+        let to = self.cursor.selected();
+        if let Some(Shown::Heading(_)) = self.shown.get(to) {
+            let past = if to < from && to > 0 { to - 1 } else { to + 1 };
+            self.cursor.select(past, self.shown.len());
+        }
+    }
+
     // The event the selected row runs, None on an action of another panel.
     fn selected_event(&self) -> Option<UserEvent> {
-        let row = &self.rows[*self.shown.get(self.cursor.selected())?];
-        match row.place {
+        let Shown::Action(row) = self.shown.get(self.cursor.selected())? else {
+            return None;
+        };
+        match self.rows[*row].place {
             Place::Here(event) => Some(event),
             Place::Elsewhere(_) => None,
         }
@@ -166,17 +252,31 @@ impl HelpView {
     fn apply_filter(&mut self) {
         let options = self.ctx.search_options.get();
         let filter = self.filter.as_deref();
-        self.shown = (0..self.rows.len())
-            .filter(|&i| filter.is_none_or(|f| name_matches(self.rows[i].text, f, options)))
-            .collect();
+        self.shown.clear();
+        let mut heading = String::new();
+        for (i, row) in self.rows.iter().enumerate() {
+            if filter.is_some_and(|f| !name_matches(row.text, f, options)) {
+                continue;
+            }
+            if row.heading() != heading {
+                heading = row.heading();
+                self.shown.push(Shown::Heading(heading.clone()));
+            }
+            self.shown.push(Shown::Action(i));
+        }
         self.cursor.select(0, self.shown.len());
+        self.leave_heading(0);
     }
 
     pub fn render(&mut self, f: &mut Frame, area: Rect) {
         // one panel, like the command log's
         let ctx = self.ctx.clone();
         let theme = &ctx.color_theme;
-        let notes = [self.shown.len().to_string()]
+        let actions = self.shown.iter().filter_map(|line| match line {
+            Shown::Action(row) => Some(&self.rows[*row]),
+            Shown::Heading(_) => None,
+        });
+        let notes = [actions.clone().count().to_string()]
             .into_iter()
             .chain(self.query.indicator(self.filter.as_deref()));
         let title = panel_title("Keys", notes, true, theme);
@@ -194,31 +294,41 @@ impl HelpView {
         ctx.layout
             .borrow_mut()
             .record_thumb(Target::KeysList, thumb);
-        let shown = RowMap::Rows {
-            first: offset,
-            count: total,
-        };
+        // a click on a heading hits no row
+        let lines = self.shown.iter().enumerate().skip(offset).take(height);
+        let shown = RowMap::Lines(
+            lines
+                .clone()
+                .map(|(n, line)| matches!(line, Shown::Action(_)).then_some(n))
+                .collect(),
+        );
         ctx.layout
             .borrow_mut()
             .record(Target::KeysList, inner, shown);
 
         // at most a third of the width, for the text
-        let key_width = self
-            .shown
-            .iter()
-            .map(|&i| self.rows[i].keys.width())
+        let key_width = actions
+            .map(|row| row.keys.width())
             .max()
             .unwrap_or(0)
             .min(inner.width as usize / 3);
         let filter = self.filter.as_deref();
         let options = ctx.search_options.get();
-        for (n, &i) in self.shown.iter().enumerate().skip(offset).take(height) {
-            let row = &self.rows[i];
+        for (n, line) in lines {
             let y = inner.y + (n - offset) as u16;
-            let (style, place) = match row.place {
-                Place::Here(_) => (Style::default().fg(theme.fg), None),
-                Place::Elsewhere(place) => (Style::default().fg(theme.muted_fg), Some(place)),
+            let area = Rect::new(inner.x, y, inner.width, 1);
+            let row = match line {
+                Shown::Action(row) => &self.rows[*row],
+                Shown::Heading(heading) => {
+                    let heading = Line::raw(heading.as_str()).fg(theme.fg).bold();
+                    heading.render(area, f.buffer_mut());
+                    continue;
+                }
             };
+            let style = Style::default().fg(match row.place {
+                Place::Here(_) => theme.fg,
+                Place::Elsewhere(_) => theme.muted_fg,
+            });
             // keys are ASCII names, cut to the column
             let keys: String = row.keys.chars().take(key_width).collect();
             let mut spans = vec![key_span(format!(" {keys:>key_width$}  "), theme)];
@@ -230,10 +340,7 @@ impl HelpView {
                 options,
                 theme,
             ));
-            if let Some(place) = place {
-                spans.push(Span::raw(format!("  {place}")).fg(theme.muted_fg).italic());
-            }
-            Line::from(spans).render(Rect::new(inner.x, y, inner.width, 1), f.buffer_mut());
+            Line::from(spans).render(area, f.buffer_mut());
             if n == self.cursor.selected() {
                 mark_selected_row(f.buffer_mut(), inner, y, true, theme);
             }
@@ -256,6 +363,11 @@ fn build_rows(keybind: &KeyBind, here: &KeyList, scope: Scope) -> Vec<HelpRow> {
             place: Place::Here(events[0]),
         })
         .collect();
+    // each kind in the order the panel registers its keys, the most useful first
+    rows.sort_by_key(|row| match row.place {
+        Place::Here(event) => kind(event),
+        Place::Elsewhere(_) => Kind::App,
+    });
     for (title, scopes, helps) in sections() {
         for (events, text) in helps {
             if rows.iter().any(|row| row.text == text) {
@@ -375,6 +487,9 @@ mod tests {
         // the panel's first, with their keys as bound there
         assert_eq!(help.rows[0].keys, "r");
         assert_eq!(help.rows[0].place, Place::Here(UserEvent::Rebase));
+        // under the heading of their kind, which isn't selected
+        let heading = Shown::Heading("Branches, tags and remotes".into());
+        assert_eq!(help.shown[..2], [heading, Shown::Action(0)]);
         help.handle_event(UserEvent::Confirm);
         assert_eq!(runs(&ec), [UserEvent::Rebase]);
 
@@ -385,17 +500,22 @@ mod tests {
         type_text(&mut help, "Check out the commit");
         assert!(!help.is_typing());
         // once: the other panels checking out a commit say the same
-        assert_eq!(help.shown.len(), 1);
+        assert_eq!(help.shown.len(), 2);
         help.handle_event(UserEvent::Confirm);
         assert_eq!(runs(&ec), [UserEvent::Checkout]);
 
         // the other panels' actions are listed, not run
         help.handle_event(UserEvent::Cancel);
-        assert_eq!(help.shown.len(), help.rows.len());
         help.handle_event(UserEvent::Search);
         type_text(&mut help, "Squash the picked");
-        assert_eq!(help.shown.len(), 1);
-        let row = &help.rows[help.shown[0]];
+        assert_eq!(
+            help.shown[0],
+            Shown::Heading("Elsewhere: commit list".into())
+        );
+        let [_, Shown::Action(row)] = help.shown[..] else {
+            panic!("{:?}", help.shown);
+        };
+        let row = &help.rows[row];
         assert_eq!(row.place, Place::Elsewhere("commit list"));
         assert_eq!(row.keys, "s");
         assert!(!help.keys().takes(UserEvent::Confirm));
@@ -407,6 +527,42 @@ mod tests {
         assert!(help.filter.is_none());
         help.handle_event(UserEvent::Cancel);
         assert!(matches!(ec.try_recv(), Some(AppEvent::CloseOverlay)));
+    }
+
+    // Every way of moving lands on an action, never on a heading, and reaches them all.
+    #[test]
+    fn test_moving_skips_the_headings() {
+        use UserEvent::*;
+        let ec = EventController::without_terminal();
+        let mut help = list(&ec);
+        let backend = ratatui::backend::TestBackend::new(60, 12);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let mut press = |help: &mut HelpView, event| {
+            terminal.draw(|f| help.render(f, f.area())).unwrap();
+            help.handle_event(event);
+            let line = &help.shown[help.cursor.selected()];
+            assert!(matches!(line, Shown::Action(_)), "{event:?}: {line:?}");
+            help.cursor.selected()
+        };
+        let last = help.shown.len() - 1;
+        for [forth, back] in [
+            [NavigateDown, NavigateUp],
+            [HalfPageDown, HalfPageUp],
+            [PageDown, PageUp],
+            [ScrollDown, ScrollUp],
+            [GoToBottom, GoToTop],
+        ] {
+            let mut furthest = 0;
+            (0..=last).for_each(|_| furthest = press(&mut help, forth));
+            assert!(furthest >= last - 10, "{forth:?} stops at {furthest}");
+            (0..=last).for_each(|_| furthest = press(&mut help, back));
+            assert!(furthest <= 10, "{back:?} stops at {furthest}");
+        }
+        press(&mut help, GoToTop);
+        let mut selected = vec![help.cursor.selected()];
+        (1..help.rows.len()).for_each(|_| selected.push(press(&mut help, NavigateDown)));
+        selected.dedup();
+        assert_eq!(selected.len(), help.rows.len());
     }
 
     #[test]
@@ -447,7 +603,7 @@ mod tests {
         let frame = terminal.draw(|f| help.render(f, f.area())).unwrap();
         let buf = frame.buffer;
         let key = (0..buf.area.width)
-            .map(|x| &buf[(x, 1)])
+            .map(|x| &buf[(x, 2)])
             .find(|cell| cell.symbol() == "r")
             .unwrap();
         assert_eq!(key.fg, theme.accent_fg);

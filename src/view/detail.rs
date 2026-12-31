@@ -17,7 +17,7 @@ use crate::{
     graph_commands::{dialog_commit, Compare},
     keybind::{Scope, UserEvent},
     keys::{Availability, KeyList, Keys},
-    layout::{fit_size, Closes, Direction, Edge, Panel, RowMap, Target},
+    layout::{fit_size, Closes, Direction, Edge, Panel, RowMap, Target, ZoomPanel},
     pointer::OnPicks,
     ref_commands::lone_stash,
     search::{SearchKind, SearchOutcome},
@@ -1096,7 +1096,13 @@ impl<'a> DetailView<'a> {
 
         let ctx = self.ctx.clone();
         let list_focused = page_focused && self.list_focused;
-        render_commit_list_panel(f, list_area, self.as_mut_list_state(), ctx, list_focused);
+        if ctx.layout.borrow().shows(ZoomPanel::Commits) {
+            let ctx = ctx.clone();
+            render_commit_list_panel(f, list_area, self.as_mut_list_state(), ctx, list_focused);
+        }
+        if !ctx.layout.borrow().shows(ZoomPanel::Details) {
+            return;
+        }
 
         // one panel for the tabs, the titles go over its top border
         let focused = page_focused && !self.list_focused;
@@ -1114,10 +1120,11 @@ impl<'a> DetailView<'a> {
             let mut layout = self.ctx.layout.borrow_mut();
             layout.record(Target::Close(Closes::Details), at, RowMap::One);
         }
-        self.ctx
-            .layout
-            .borrow_mut()
-            .place(Panel::Details, panel_area, Edge::Top);
+        if ctx.layout.borrow().zoomed.is_none() {
+            ctx.layout
+                .borrow_mut()
+                .place(Panel::Details, panel_area, Edge::Top);
+        }
 
         // the commit shown before stays while the details of the one selected load
         match self.tab {
@@ -1798,7 +1805,13 @@ impl<'a> DetailView<'a> {
             .size(Panel::Details, self.ctx.ui_config.detail.height);
         // the commit list keeps a few rows
         let detail_height = fit_size(height, area.height, 3, 4);
-        Layout::vertical([Constraint::Min(0), Constraint::Length(detail_height)]).areas(area)
+        let [list, detail] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(detail_height)]).areas(area);
+        let layout = self.ctx.layout.borrow();
+        [
+            layout.zoom(ZoomPanel::Commits, area, list),
+            layout.zoom(ZoomPanel::Details, area, detail),
+        ]
     }
 
     fn select_older_commit(&mut self) {

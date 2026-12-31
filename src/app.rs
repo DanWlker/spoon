@@ -42,7 +42,9 @@ use crate::{
     kept_message,
     keybind::{keys_to_string, KeyHint, Scope, SequenceMatch, UserEvent},
     keys::{register_moving_keys, Availability, KeyList, Keys},
-    layout::{fit_size, Closes, Direction, Edge, Hit, Panel, RowMap, Size, Target, Thumb},
+    layout::{
+        fit_size, Closes, Direction, Edge, Hit, Panel, RowMap, Size, Target, Thumb, ZoomPanel,
+    },
     pointer::{Cell, Gesture, OnPicks, Pointer},
     ref_commands::{diff_refs, ref_command, ref_command_applies},
     search::{SearchKind, SearchOutcome},
@@ -64,7 +66,10 @@ use crate::{
         local_changes::LocalChangesState,
         notices::{push_notice, render_notices, Notice},
         ref_list::{RefList, RefListState, RefSection, RefSelection, SidebarMode},
-        style::{badge, key_hints, render_close_button, spinner, KeyLabel, SPINNER_RATE},
+        style::{
+            badge, dim, key_hints, render_close_button, spinner, KeyLabel, LEFT_CAP, RIGHT_CAP,
+            SPINNER_RATE,
+        },
         tree_query::{type_query, typing_keys, QueryKind, SearchDirection, Toward},
     },
 };
@@ -244,6 +249,7 @@ struct FrameLayout {
     sidebar_collapsed: bool,
     // the sizes of the panels, see `PanelLayout`
     panels: u64,
+    zoomed: Option<ZoomPanel>,
 }
 
 #[derive(Debug, Default)]
@@ -1176,6 +1182,10 @@ impl App<'_> {
     // keys kept run once what they act on is loaded, see `Kept`.
     fn prepare_render(&mut self, area: Rect) {
         self.shell.app_status.screen_width = area.width;
+        // the panel filling the window does until the focus leaves it
+        if !self.is_zoomed() {
+            self.ctx.layout.borrow_mut().zoomed = None;
+        }
         let [_, view_area, _] = split_app_areas(area);
         let [sidebar_area, view_area] = self.split_sidebar(view_area);
         let scrolloff = self.ctx.ui_config.common.scrolloff as usize;
@@ -1309,10 +1319,8 @@ impl App<'_> {
             // and the keys of the app working over it
             keys.extend(self.app_keys());
             keys.hints()
-        } else if self.shell.sidebar_focused() {
-            self.sidebar_keys().hints()
         } else {
-            self.view.keys().hints()
+            self.panel_keys().hints()
         }
     }
 
@@ -1334,8 +1342,17 @@ impl App<'_> {
     fn panel_keys(&self) -> KeyList {
         match self.overlay_keys() {
             Some(overlay) => overlay,
-            None if self.shell.sidebar_focused() => self.sidebar_keys(),
-            None => self.view.keys(),
+            None => {
+                let keys = match self.shell.sidebar_focused() {
+                    true => self.sidebar_keys(),
+                    false => self.view.keys(),
+                };
+                // esc shows all the panels again first
+                match self.is_zoomed() {
+                    true => keys.without(UserEvent::Cancel),
+                    false => keys,
+                }
+            }
         }
     }
 
@@ -1418,13 +1435,15 @@ impl App<'_> {
             view: self.view.kind(),
             sidebar_collapsed: self.sidebar_collapsed(),
             panels: self.ctx.layout.borrow().version(),
+            zoomed: self.ctx.layout.borrow().zoomed,
         };
         let clear = match self.shell.last_frame.replace(layout) {
             None => PendingClear::Screen,
             // the graph moves
             Some(last)
                 if last.sidebar_collapsed != layout.sidebar_collapsed
-                    || last.panels != layout.panels =>
+                    || last.panels != layout.panels
+                    || last.zoomed != layout.zoomed =>
             {
                 PendingClear::Screen
             }
@@ -1466,7 +1485,7 @@ impl App<'_> {
         }
         self.render_page_bar(f, page_bar_area);
         let [sidebar_area, view_area] = self.split_sidebar(app_area);
-        if self.sidebar_shown() && !self.sidebar_collapsed() {
+        if self.sidebar_shown() && !self.sidebar_collapsed() && !self.is_zoomed() {
             self.ctx
                 .layout
                 .borrow_mut()
@@ -1476,12 +1495,15 @@ impl App<'_> {
         self.shell.app_status.view_area = view_area;
 
         // views are replaced while switching pages, they take the focus as they are drawn
-        if self.sidebar_shown() {
+        let shown = self.ctx.layout.borrow().zoomed;
+        if self.sidebar_shown() && shown.is_none_or(|panel| panel == ZoomPanel::Sidebar) {
             let sidebar = RefList::new(self.ctx.clone(), self.sidebar_mode());
             f.render_stateful_widget(sidebar, sidebar_area, &mut self.shell.sidebar);
         }
-        self.view
-            .render(f, view_area, !self.shell.sidebar_focused());
+        if shown != Some(ZoomPanel::Sidebar) {
+            self.view
+                .render(f, view_area, !self.shell.sidebar_focused());
+        }
         // the windows under the popups; the command log is drawn over them, below
         if let Some(Overlay::Help(_) | Overlay::File(_)) = self.shell.overlay {
             f.render_widget(Clear, app_area);
@@ -1496,6 +1518,9 @@ impl App<'_> {
             self.render_close(f, app_area, Closes::Window);
         }
         if let Some(dialog) = self.visible_dialog() {
+            // but the status bar, with the popup's keys
+            dim(f.buffer_mut(), page_bar_area, &self.ctx.color_theme);
+            dim(f.buffer_mut(), app_area, &self.ctx.color_theme);
             f.render_widget(GitDialogWidget::new(dialog, &self.ctx), app_area);
         }
         if let Some(Overlay::CommandLog(state)) = self.shell.overlay.as_mut() {
@@ -1580,6 +1605,20 @@ impl App<'_> {
         self.sidebar_mode() == SidebarMode::Collapsed
     }
 
+    // The panel of the page with the focus, or the sidebar.
+    fn focused_panel(&self) -> Option<ZoomPanel> {
+        match self.shell.sidebar_focused() {
+            true => Some(ZoomPanel::Sidebar),
+            false => self.view.focused_panel(),
+        }
+    }
+
+    // Whether the focused panel fills the window; one left by the focus no longer does.
+    fn is_zoomed(&self) -> bool {
+        let zoomed = self.ctx.layout.borrow().zoomed;
+        zoomed.is_some() && zoomed == self.focused_panel()
+    }
+
     // The sidebar on the left and the page.
     fn split_sidebar(&self, area: Rect) -> [Rect; 2] {
         let width = if !self.sidebar_shown() {
@@ -1589,7 +1628,14 @@ impl App<'_> {
         } else {
             sidebar_width(&self.ctx, area.width)
         };
-        Layout::horizontal([Constraint::Length(width), Constraint::Min(0)]).areas(area)
+        let [sidebar, page] =
+            Layout::horizontal([Constraint::Length(width), Constraint::Min(0)]).areas(area);
+        // the page keeps its place under a sidebar filling the window, not drawn
+        match self.ctx.layout.borrow().zoomed {
+            None => [sidebar, page],
+            Some(ZoomPanel::Sidebar) => [area, page],
+            Some(_) => [sidebar, area],
+        }
     }
 }
 
@@ -1831,7 +1877,13 @@ impl App<'_> {
                 Some(_) => short.into(),
             }
         };
-        // first, as the status bar cuts the last ones: it has all the others
+        let zoomed = |app: &Self| page(app) && app.is_zoomed();
+        let zoom = "Fill the window with the focused panel, or show all the panels again";
+        k.add(&[ToggleZoom, Cancel], "all panels", zoom)
+            .when(zoomed);
+        k.quiet(&[ToggleZoom], zoom)
+            .when(|app| page(app) && !zoomed(app));
+        // among the first, as the status bar cuts the last ones: it has all the others
         k.add(
             &[HelpToggle],
             "keys list",
@@ -1900,12 +1952,12 @@ impl App<'_> {
             &[ResizeLeft, ResizeRight],
             "Move the border beside the focused panel (or drag it)",
         )
-        .when(page_or_window);
+        .when(|app| page_or_window(app) && !zoomed(app));
         k.quiet(
             &[ResizeUp, ResizeDown],
             "Move the border above or under the focused panel (or drag it)",
         )
-        .when(page_or_window);
+        .when(|app| page_or_window(app) && !zoomed(app));
         k.quiet(
             &[FocusLeft, FocusRight, FocusUp, FocusDown],
             "Focus the panel beside, above or under the focused one",
@@ -1962,6 +2014,11 @@ impl App<'_> {
                 self.shell.overlay = Some(Overlay::CommandLog(CommandLogState::new()));
             }
             UserEvent::DismissNotifications => self.shell.notices.clear(),
+            // esc is one of its keys only while zoomed
+            UserEvent::ToggleZoom | UserEvent::Cancel => {
+                let zoomed = (!self.is_zoomed()).then(|| self.focused_panel()).flatten();
+                self.ctx.layout.borrow_mut().zoomed = zoomed;
+            }
             UserEvent::ToggleWrap => self.ctx.wrap.set(!self.ctx.wrap.get()),
             UserEvent::ToggleWhitespace => {
                 self.ctx.toggle_whitespace();

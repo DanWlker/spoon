@@ -10,7 +10,7 @@ use crate::{
     git::FilesSnapshot,
     keybind::{Scope, UserEvent},
     keys::KeyList,
-    layout::{Direction, Panel, Target},
+    layout::{Direction, Panel, Target, ZoomPanel},
     pointer::OnPicks,
     view::{
         copy_paths, copy_selection, copy_tree_paths, query_or_search_status, CopyForm,
@@ -448,6 +448,10 @@ impl<'a> LocalChangesView<'a> {
         } else {
             Panel::Commit
         }
+    }
+
+    pub fn focused_panel(&self) -> ZoomPanel {
+        self.local_changes_state.focused_panel()
     }
 
     // The scope of the keys: the diff, or the rest of the page.

@@ -9,10 +9,10 @@ use crate::{
     git::{CommitHash, Repository},
     keybind::UserEvent,
     keys::KeyList,
-    layout::{Direction, Panel, Size, Target},
+    layout::{Direction, Panel, Size, Target, ZoomPanel},
     pointer::OnPicks,
     view::{
-        detail::{DetailView, TreeViews},
+        detail::{DetailFocus, DetailView, TreeViews},
         list::ListView,
         local_changes::LocalChangesView,
         RefreshViewContext,
@@ -205,6 +205,19 @@ impl<'a> View<'a> {
             View::Default | View::List(_) => None,
             View::Detail(view) => Some(view.image_clear_area(area)),
             View::LocalChanges(_) => Some(area),
+        }
+    }
+
+    // The panel with the focus, unless the sidebar has it; None while the page is replaced.
+    pub fn focused_panel(&self) -> Option<ZoomPanel> {
+        match self {
+            View::Default => None,
+            View::List(_) => Some(ZoomPanel::Commits),
+            View::Detail(view) => Some(match view.focus() {
+                DetailFocus::List => ZoomPanel::Commits,
+                DetailFocus::Info | DetailFocus::Files | DetailFocus::Pane => ZoomPanel::Details,
+            }),
+            View::LocalChanges(view) => Some(view.focused_panel()),
         }
     }
 

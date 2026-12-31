@@ -27,7 +27,7 @@ use crate::{
     },
     keybind::UserEvent,
     keys::{Availability, KeyList, Keys},
-    layout::{fit_size, Direction, Edge, Panel, RowMap, Target},
+    layout::{fit_size, Direction, Edge, Panel, RowMap, Target, ZoomPanel},
     path_tree::{path_contains, FileTree, FileTreeRow},
     pointer::OnPicks,
     search::{SearchKind, SearchOptions, SearchOutcome},
@@ -1894,6 +1894,15 @@ impl<'a> LocalChangesState<'a> {
         }
     }
 
+    pub fn focused_panel(&self) -> ZoomPanel {
+        match (self.focus(), self.section) {
+            (Focus::Files, LocalChangesSection::Unstaged) => ZoomPanel::Unstaged,
+            (Focus::Files, LocalChangesSection::Staged) => ZoomPanel::Staged,
+            (Focus::Submodule | Focus::Side, _) => ZoomPanel::ChangesSide,
+            (Focus::Commit(_) | Focus::Typing(_), _) => ZoomPanel::Commit,
+        }
+    }
+
     pub fn is_files_focused(&self) -> bool {
         self.focus() == Focus::Files
     }
@@ -2302,16 +2311,25 @@ impl<'a> StatefulWidget for LocalChangesPanel<'a> {
 
     fn render(self, area: Rect, buf: &mut Buffer, state: &mut Self::State) {
         let areas = local_changes_areas(&self.ctx, area, state);
-        self.render_file_section(state, LocalChangesSection::Unstaged, areas.unstaged, buf);
-        self.render_file_section(state, LocalChangesSection::Staged, areas.staged, buf);
-        if let Beside::Conflict(_) | Beside::ConflictLoading(..) = state.beside {
+        let shows = |panel| self.ctx.layout.borrow().shows(panel);
+        if shows(ZoomPanel::Unstaged) {
+            self.render_file_section(state, LocalChangesSection::Unstaged, areas.unstaged, buf);
+        }
+        if shows(ZoomPanel::Staged) {
+            self.render_file_section(state, LocalChangesSection::Staged, areas.staged, buf);
+        }
+        if !shows(ZoomPanel::ChangesSide) {
+            // another panel fills the window
+        } else if let Beside::Conflict(_) | Beside::ConflictLoading(..) = state.beside {
             self.render_conflict(state, areas.diff, buf);
         } else if state.shows_submodule() {
             self.render_submodule(state, areas.diff, buf);
         } else {
             self.render_diff(state, areas.diff, buf);
         }
-        self.render_commit(state, areas.commit, buf);
+        if shows(ZoomPanel::Commit) {
+            self.render_commit(state, areas.commit, buf);
+        }
     }
 }
 
@@ -2365,19 +2383,23 @@ fn local_changes_areas(
     let [unstaged_area, staged_area] =
         Layout::vertical([Constraint::Length(unstaged_height), Constraint::Min(0)])
             .areas(files_area);
-    layout.place(Panel::Files, files_area, Edge::Right);
+    // no borders to move while a panel fills the window
+    let all = layout.zoomed.is_none();
+    if all {
+        layout.place(Panel::Files, files_area, Edge::Right);
+    }
     // the border of an empty box doesn't move
-    if !none_staged {
+    if all && !none_staged {
         layout.place(Panel::Unstaged, unstaged_area, Edge::Bottom);
     }
-    if !no_message {
+    if all && !no_message {
         layout.place(Panel::Commit, commit_area, Edge::Top);
     }
     LocalChangesAreas {
-        unstaged: unstaged_area,
-        staged: staged_area,
-        diff: diff_area,
-        commit: commit_area,
+        unstaged: layout.zoom(ZoomPanel::Unstaged, area, unstaged_area),
+        staged: layout.zoom(ZoomPanel::Staged, area, staged_area),
+        diff: layout.zoom(ZoomPanel::ChangesSide, area, diff_area),
+        commit: layout.zoom(ZoomPanel::Commit, area, commit_area),
     }
 }
 

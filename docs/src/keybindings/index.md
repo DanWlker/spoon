@@ -1,6 +1,6 @@
 # Keybindings
 
-<kbd>?</kbd> opens the keys list: the actions of the focused panel first, which <kbd>Enter</kbd> runs, then those of the other panels, dimmed and named by their panel, to read. <kbd>/</kbd> filters it by what the actions do, so an action can be found without remembering its key, and actions with no key, like ignoring a file, are run from there. The keys list, the status bar and the keys popup list the keys of each part of the app from one place, where each part registers them: a key works only where it is listed.
+<kbd>?</kbd> opens the keys list: the actions of the focused panel first, which <kbd>Enter</kbd> runs, under a heading for each kind (commits, branches, files, view…), then those of the other panels, dimmed under the name of their panel, to read. <kbd>/</kbd> filters it by what the actions do, so an action can be found without remembering its key, and actions with no key, like ignoring a file, are run from there. The keys list, the status bar and the keys popup list the keys of each part of the app from one place, where each part registers them: a key works only where it is listed.
 Some keys are sequences, pressed one after another, like <kbd>y</kbd> <kbd>y</kbd>: after the first key a popup lists the keys finishing it there and what they do.
 [The keymap](./keymap.html) shows every default key on one page, grouped by where it works; [the panels](./panels.html) show where each panel is and where the focus keys go; [coming from lazygit](./lazygit.html) lists its keys beside spoon's.
 The status bar shows the main keys working everywhere: the keys list, which has the others, push, pull, fetch and switching pages.
@@ -54,6 +54,7 @@ The default key bindings can be overridden.
 | <kbd>,</kbd>                   | Dismiss the errors and warnings at the top right (they also go after 10 and 5 seconds) | `dismiss_notifications` |
 | <kbd>w</kbd>                   | Wrap the long lines of the diffs and file previews, or not | `toggle_wrap` |
 | <kbd>W</kbd>                   | Leave the changes of whitespace only out of every diff and the blame, or show them, like git's `-w`; the title says so meanwhile, and no hunk or line can be staged, discarded or applied, as they aren't the file's own lines | `toggle_whitespace` |
+| <kbd>z</kbd>                   | Fill the window with the focused panel; <kbd>z</kbd> again, <kbd>Esc</kbd> or moving to another panel shows all of them again. On the two pages, not in the blame and the timeline | `toggle_zoom` |
 | <kbd>f</kbd>                   | Fetch from a remote (chosen in a popup) | `fetch` |
 | <kbd>F</kbd>                   | Fetch all remotes | `fetch_all` |
 | <kbd>p</kbd>                   | Pull a branch of a remote (chosen in a popup) | `pull` |
@@ -92,7 +93,7 @@ A push refused because the remote branch has commits the branch hasn't opens the
 
 In the popup, <kbd>j/k</kbd> move between the fields, <kbd>h/l</kbd> change the selected one (the branch to push to cycles through the branches of the remote), <kbd>Space</kbd> toggles a checkbox or goes to the next option of the field, else types into a text field (`select`), <kbd>e</kbd> types into a text field that also has options, like a new branch to push to (`dialog_edit`) (<kbd>Enter</kbd> or <kbd>Esc</kbd> to finish); <kbd>Enter</kbd> runs it and <kbd>Esc</kbd> cancels. While a required field (a name, a URL, the branch to push to) is empty, <kbd>Enter</kbd> goes on to type into it instead, also while typing into another field; to the branch to pull when none is chosen.
 The key that opened the popup runs it too, and the popup waits a moment before showing: pressing <kbd>f</kbd> <kbd>f</kbd>, <kbd>p</kbd> <kbd>p</kbd> or <kbd>P</kbd> <kbd>P</kbd> quickly runs the command with its defaults without showing the popup. It shows all the same when there is no branch to pull by default, and for a push to a branch of another name, like a `topic` tracking `origin/main`, which only <kbd>Enter</kbd> runs.
-The popup shows the git command it will run.
+The popup shows the git command it will run. The page around it is dimmed, but the selected row, and the graph.
 
 The command runs in the background, the status line shows it with a spinner while it runs (a push or pull also beside its branch in the sidebar, like lazygit), and the app refreshes when it is done. Like lazygit, a command doesn't wait for another, nor do the changes made meanwhile, like staging during a push: git refuses one that needs what another holds (its index), saying so. Quitting waits for every command running; quitting again quits at once.
 Git cannot ask for a password or passphrase meanwhile, so use a credential helper or an SSH agent: a prompt fails the command instead.

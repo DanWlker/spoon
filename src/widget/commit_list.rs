@@ -32,6 +32,7 @@ use crate::{
         style::{
             mark_selected_bar, panel_block, panel_title, picked_note, picked_style,
             render_close_button, render_panel_scrollbar, selected_style, shown_width, ListCursor,
+            LEFT_CAP, RIGHT_CAP,
         },
         tree_query::{
             find_around, highlighted_text, match_range, name_matches, SearchDirection, Toward,
@@ -65,8 +66,6 @@ const UPSTREAM_ICON: &str = "\u{f1616}";
 const REMOTE_BRANCH_ICON: &str = "\u{f015f}";
 const TAG_ICON: &str = "\u{f04f9}";
 const STASH_ICON: &str = "\u{f01c}";
-const LEFT_CAP: &str = "\u{e0b6}";
-const RIGHT_CAP: &str = "\u{e0b4}";
 
 #[derive(Debug)]
 pub struct CommitInfo<'a> {

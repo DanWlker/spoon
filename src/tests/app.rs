@@ -24,7 +24,7 @@ use crate::{
     git::{refs_snapshot, CommitHash, FilesSnapshot, LoadOptions, NamedRef, SortCommit},
     graph::{CellWidthType, GraphLayout},
     keybind::{parse_key_event, KeyHint, Scope, UserEvent},
-    layout::Panel,
+    layout::{Panel, ZoomPanel},
     search::SearchOutcome,
     test_support::{git::git, ui::test_ctx},
     view::{DetailFocus, View},
@@ -33,6 +33,7 @@ use crate::{
     widget::file_tree::TreeView,
     widget::git_dialog::GitDialog,
     widget::ref_list::RefSelection,
+    widget::style::LEFT_CAP,
     widget::style::WHEEL_ROWS,
     CellWidth, Loader, Restart, NEWEST_COMMITS,
 };
@@ -5111,6 +5112,140 @@ fn test_click_on_the_message_box_types_in_it() {
     ]);
 }
 
+// The panel filling the window, None when all show.
+fn zoomed(expected: Option<ZoomPanel>) -> Vec<Step> {
+    check(move |app| assert_eq!(app.ctx.layout.borrow().zoomed, expected))
+}
+
+// z fills the window with the focused panel, drawn alone; z, esc or leaving the panel shows all of
+// them again, esc doing nothing else meanwhile.
+#[test]
+fn test_zoom_fills_the_window_with_the_focused_panel() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, mut harness) = local_changes_harness(dir.path());
+    let titles = [
+        "[1] Unstaged",
+        "[2] Staged",
+        "[3] Commit",
+        "[1] Refs",
+        "[2] Commits",
+        "Info",
+    ];
+    let only = move |shown: &'static [&'static str]| {
+        screen(move |s| {
+            for title in titles {
+                assert_eq!(s.contains(title), shown.contains(&title), "{title}\n{s}");
+            }
+        })
+    };
+    let page = &["[1] Unstaged", "[2] Staged", "[3] Commit"][..];
+    harness.run(vec![
+        only(page),
+        keys("z"),
+        zoomed(Some(ZoomPanel::Unstaged)),
+        only(&["[1] Unstaged"]),
+        // the status bar says how to go back
+        screen(|s| assert!(s.lines().last().unwrap().contains("all panels"), "{s}")),
+        // no border to resize by
+        check(|app| assert!(!app.app_keys().takes(UserEvent::ResizeLeft))),
+        keys("z"),
+        only(page),
+        // into the diff, another panel
+        keys("z enter"),
+        local_scope(Scope::LocalChangesDiff),
+        zoomed(None),
+        keys("z"),
+        only(&[]),
+        // the popup lists esc for what it does
+        check(|app| assert!(!app.panel_keys().takes(UserEvent::Cancel))),
+        keys("esc"),
+        zoomed(None),
+        local_scope(Scope::LocalChangesDiff),
+        keys("esc 3 esc z"),
+        only(&["[3] Commit"]),
+        // the graph page shows whole
+        keys("tab"),
+        zoomed(None),
+        keys("z"),
+        zoomed(Some(ZoomPanel::Sidebar)),
+        only(&["[1] Refs"]),
+        keys("esc 2 z"),
+        zoomed(Some(ZoomPanel::Commits)),
+        only(&["[2] Commits"]),
+        keys("ctrl-r"),
+        only(&["[2] Commits"]),
+        // opening the details shows them
+        keys("enter"),
+        zoomed(None),
+        keys("z"),
+        zoomed(Some(ZoomPanel::Details)),
+        only(&["Info"]),
+        keys("esc"),
+        check(|app| assert!(matches!(app.view, View::Detail(_)))),
+        only(&["[1] Refs", "[2] Commits", "Info"]),
+    ]);
+}
+
+// Each panel filling the window, and a popup over it, draw at every size.
+#[test]
+fn test_zoom_and_popups_draw_at_every_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, mut harness) = local_changes_harness(dir.path());
+    let sizes = || {
+        vec![Step::Act(Box::new(|app: &mut App| {
+            for (width, height) in (0..40).flat_map(|w| (0..16).map(move |h| (w, h))) {
+                app.prepare_render(Rect::new(0, 0, width, height));
+                let backend = ratatui::backend::TestBackend::new(width, height);
+                let mut terminal = ratatui::Terminal::new(backend).unwrap();
+                terminal.draw(|f| app.render(f, &[])).unwrap();
+            }
+        }))]
+    };
+    let mut steps = vec![];
+    for panel in ["1", "2", "esc 1 enter", "esc 3 esc", "tab", "2", "2 enter"] {
+        steps.extend([keys(panel), keys("z"), sizes(), keys("z")]);
+    }
+    steps.extend([keys("2 z b"), sizes()]);
+    harness.run(steps);
+}
+
+// A popup dims what is around it, but the status bar with its keys and the selected row.
+#[test]
+fn test_a_popup_dims_the_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path());
+    let mut harness = Harness::new(&path, launch());
+    let bright = |expected: bool| {
+        vec![Step::Act(Box::new(move |app: &mut App| {
+            let backend = ratatui::backend::TestBackend::new(SIZE.0, SIZE.1);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            let frame = terminal.draw(|f| app.render(f, &[])).unwrap();
+            let theme = &app.ctx.color_theme;
+            let colored = |y: u16| {
+                let mut cells = (0..SIZE.0).map(|x| &frame.buffer[(x, y)]);
+                cells.any(|c| c.symbol().trim() != "" && c.fg != theme.muted_fg)
+            };
+            // the page bar and the first panels' titles, above the popup
+            assert_eq!([colored(0), colored(1)], [expected; 2]);
+            assert!(colored(SIZE.1 - 1), "the status bar is dimmed");
+            // the labels lose their rounded ends with their background: the page and the branch
+            let capped = |y: u16| (0..SIZE.0).any(|x| frame.buffer[(x, y)].symbol() == LEFT_CAP);
+            assert_eq!([capped(0), capped(2)], [expected; 2]);
+            let selected = |c: &ratatui::buffer::Cell| c.bg == theme.list_selected_bg;
+            assert!(frame.buffer.content.iter().any(selected));
+        }))]
+    };
+    harness.run(vec![
+        bright(true),
+        keys("b"),
+        check(|app| assert!(app.visible_dialog().is_some())),
+        bright(false),
+        keys("esc esc"),
+        check(|app| assert!(app.shell.dialog.is_none())),
+        bright(true),
+    ]);
+}
+
 // On a narrow screen the sidebar shrinks to its number, leaving the room to the commits, and grows
 // back while it has the focus; on a wide one it always shows.
 #[test]
@@ -6984,7 +7119,7 @@ fn test_clicks_in_a_window_keep_the_picks_under_it() {
         keys("2 g v j v"),
         commits_picked(2),
         keys("?"),
-        mouse_on("Search the commits", TestGesture::RightClick),
+        mouse_on("Cherry-pick", TestGesture::RightClick),
         vec![Step::Act(Box::new(|app| app.shell.menu = None))],
         commits_picked(2),
     ]);

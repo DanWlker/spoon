@@ -30,9 +30,9 @@ impl App<'_> {
         let window = self.shell.overlay.as_ref().map(Overlay::title);
         let pill = |name: String, color| {
             [
-                Span::raw("\u{e0b6}").fg(color),
+                Span::raw(LEFT_CAP).fg(color),
                 badge(name, color, theme),
-                Span::raw("\u{e0b4}").fg(color),
+                Span::raw(RIGHT_CAP).fg(color),
             ]
         };
         let mut spans = vec![Span::raw(" ")];
