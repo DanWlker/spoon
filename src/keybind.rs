@@ -204,7 +204,7 @@ impl KeyBind {
 
     // The keys doing the event in `scope`: bound in it or around it, and not doing something else
     // there, like y copying the lines of a diff where elsewhere it starts y y.
-    pub fn keys_for_event(&self, scope: Scope, user_event: UserEvent) -> Vec<String> {
+    fn sequences(&self, scope: Scope, user_event: UserEvent) -> Vec<&Vec<KeyEvent>> {
         let mut keys: Vec<&Vec<KeyEvent>> = self
             .bindings
             .iter()
@@ -216,7 +216,13 @@ impl KeyBind {
         // KeyEvent orders partially, but key bindings compare
         keys.sort_by(|a, b| a.len().cmp(&b.len()).then(a.partial_cmp(b).unwrap()));
         keys.dedup();
-        keys.into_iter().map(|keys| keys_to_string(keys)).collect()
+        keys
+    }
+
+    #[cfg(test)]
+    fn keys_for_event(&self, scope: Scope, user_event: UserEvent) -> Vec<String> {
+        let keys = self.sequences(scope, user_event).into_iter();
+        keys.map(|keys| keys_to_string(keys)).collect()
     }
 
     // The keys of the events for a hint, like "j/k" or "space/e": the shortest of each, with names
@@ -225,10 +231,10 @@ impl KeyBind {
         let keys: Vec<String> = events
             .iter()
             .filter_map(|event| {
-                let keys = self.keys_for_event(scope, *event);
-                keys.into_iter().min_by_key(|key| key.chars().count())
+                let keys = self.sequences(scope, *event).into_iter();
+                let keys = keys.map(|keys| keys.iter().map(|key| key_name(*key)).collect());
+                keys.min_by_key(|key: &String| key.chars().count())
             })
-            .map(key_name)
             .collect();
         keys.join("/")
     }
@@ -360,26 +366,26 @@ pub fn keys_to_string(keys: &[KeyEvent]) -> String {
 }
 
 fn key_event_to_string(key_event: KeyEvent) -> String {
-    // a capital letter alone is shift and the letter, like "H"
-    if let KeyCode::Char(c) = key_event.code {
-        if key_event.modifiers == KeyModifiers::SHIFT {
-            return c.to_ascii_uppercase().into();
-        }
+    match (key_event.code, key_event.modifiers) {
+        // a capital letter alone is shift and the letter, like "H"
+        (KeyCode::Char(c), KeyModifiers::SHIFT) => c.to_ascii_uppercase().into(),
+        // which crokey names "Hyphen"
+        (KeyCode::Char('-'), KeyModifiers::NONE) => "-".into(),
+        _ => KEY_FORMAT.to_string(key_event),
     }
-    KEY_FORMAT.to_string(key_event)
+}
+
+// A key as hints show it: names like Enter in lower case, letters as they are ("A" is shift-a).
+fn key_name(key: KeyEvent) -> String {
+    let name = key_event_to_string(key);
+    match name.chars().count() {
+        1 => name,
+        _ => name.to_lowercase(),
+    }
 }
 
 // "Ctrl-Alt-Shift-x", "Enter", "PageUp", "F12"
 static KEY_FORMAT: LazyLock<KeyCombinationFormat> = LazyLock::new(KeyCombinationFormat::default);
-
-// A key as hints show it: names like Enter in lower case, letters as they are ("A" is shift-a).
-fn key_name(key: String) -> String {
-    if key.chars().count() > 1 {
-        key.to_lowercase()
-    } else {
-        key
-    }
-}
 
 // A hint in the status bar: the events of a key, and what it does.
 pub type KeyHint = (Vec<UserEvent>, String);
@@ -874,6 +880,13 @@ mod tests {
             keybind.keys_for_event(Scope::Global, UserEvent::GoToNext),
             vec!["]m", "gn"]
         );
+        // the letters of a sequence as they are, and "-" itself
+        let default = KeyBind::new(None);
+        let keys = |event| default.short_keys(Scope::LocalChanges, &[event]);
+        let shown = [UserEvent::NextFile, UserEvent::NextFolder].map(keys);
+        assert_eq!(shown, ["]f", "]F"]);
+        assert_eq!(keys(UserEvent::DecreaseDiffContext), "-");
+        assert_eq!(keys(UserEvent::HalfPageDown), "ctrl-d");
 
         // a key cannot both start a sequence and do something on its own
         let err = toml::from_str::<KeyBind>(

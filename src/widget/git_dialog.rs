@@ -1287,9 +1287,6 @@ impl GitDialog {
     }
 
     pub fn remote(action: RemoteAction, info: RemoteInfo) -> Result<Self, String> {
-        if info.remotes.is_empty() {
-            return Err("No remotes configured".into());
-        }
         let current = info.current_branch.clone();
         let default_remote = info
             .default_remote(current.as_deref())
@@ -3368,6 +3365,27 @@ impl GitDialog {
         })
     }
 
+    // Whether what the chosen options do loses work: the popup is red then.
+    fn loses_work(&self) -> bool {
+        use DialogKind as K;
+        match &self.kind {
+            K::Reset { mode, .. } => self.chosen(*mode) == ResetMode::Hard,
+            K::Checkout { local_changes, .. } => {
+                self.chosen(*local_changes) == LocalChanges::Discard
+            }
+            K::Push { fields, .. } => self.checked(fields.force),
+            K::DeleteBranches { .. } => self.warning().is_some(),
+            // discarding, aborting and skipping
+            K::Prepared { .. }
+            | K::PushOver { .. }
+            | K::ResetFile { .. }
+            | K::Drop { .. }
+            | K::DeleteRemoteBranches { .. }
+            | K::DropStashes { .. } => true,
+            _ => false,
+        }
+    }
+
     // What the chosen options lose, shown in the warning color.
     fn warning(&self) -> Option<String> {
         let warning = match &self.kind {
@@ -3915,7 +3933,11 @@ impl Widget for GitDialogWidget<'_> {
 
         let title = focused_title(dialog.title, theme);
         let widths = (MIN_CONTENT_WIDTH, MAX_CONTENT_WIDTH);
-        let (popup, inner) = render_popup(title, theme.accent_fg, lines, widths, area, buf, theme);
+        let color = match dialog.loses_work() {
+            true => theme.status_error_fg,
+            false => theme.accent_fg,
+        };
+        let (popup, inner) = render_popup(title, color, lines, widths, area, buf, theme);
         for (i, top, height) in files_boxes {
             let Field::Files(files) = &dialog.fields[i].1 else {
                 unreachable!("a files field")
@@ -3980,7 +4002,7 @@ impl Widget for GitDialogWidget<'_> {
         }
         // the buttons and the [x], for the mouse only
         let confirm = if dialog.can_run() {
-            Style::default().fg(theme.accent_fg).bold()
+            Style::default().fg(color).bold()
         } else {
             Style::default().fg(theme.muted_fg)
         };
@@ -4146,7 +4168,11 @@ mod tests {
             let mut buf = Buffer::empty(area);
             GitDialogWidget::new(dialog, &ctx).render(area, &mut buf);
             let rect = popup_rect(&buf);
-            assert_popup_frame(&buf, rect, theme.accent_fg);
+            let color = match dialog.loses_work() {
+                true => theme.status_error_fg,
+                false => theme.accent_fg,
+            };
+            assert_popup_frame(&buf, rect, color);
             assert_fills_bg(&buf, rect, &theme, &[]);
             // one blank line between the parts, and around them
             let inner = rect.inner(ratatui::layout::Margin::new(1, 1));

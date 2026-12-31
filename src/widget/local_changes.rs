@@ -428,6 +428,10 @@ impl<'a> LocalChangesState<'a> {
         self.change_count
     }
 
+    pub fn has_conflicts(&self) -> bool {
+        self.changes.has_conflicts()
+    }
+
     pub fn focus_section(&mut self, section: LocalChangesSection) {
         self.focus_files();
         if self.section != section {

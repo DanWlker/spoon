@@ -1049,10 +1049,10 @@ fn test_hint_of_the_next_step_without_local_changes() {
     git(&path, &["commit", "-q", "--allow-empty", "-m", "c3"]);
     open(vec![
         hint("Hint: 1 commit to push: P"),
-        // on the graph, and under a window
+        // on the graph too, not under a window
         keys("tab"),
-        hint(""),
-        keys("tab ?"),
+        hint("Hint: 1 commit to push: P"),
+        keys("?"),
         hint(""),
     ]);
     pushed_elsewhere(dir.path(), "master", "other.txt");
@@ -1084,10 +1084,95 @@ fn test_hint_of_the_next_step_without_local_changes() {
             "HEAD~1",
         ],
     );
+    // with local changes too, and on the graph by going to their page
+    std::fs::write(path.join("new.txt"), "").unwrap();
     open(vec![
+        keys("tab"),
+        hint("Hint: the rebase waits to be continued: tab"),
+        keys("tab"),
         hint("Hint: the rebase waits to be continued: mc"),
         keys("m c"),
         wait_for(|path| !path.join(".git/rebase-merge").exists()),
+    ]);
+    // not while conflicts are left
+    git(&path, &["reset", "-q", "--hard", "origin/master~1"]);
+    let rebase = crate::git::git_command()
+        .args(["rebase", "-q", "feat"])
+        .current_dir(&path)
+        .output()
+        .unwrap();
+    assert!(!rebase.status.success(), "{rebase:?}");
+    open(vec![hint(""), keys("tab"), hint("")]);
+    git(&path, &["add", "f.txt"]);
+    open(vec![hint("Hint: the rebase waits to be continued: mc")]);
+}
+
+// Committing with nothing staged says how to stage, when there is a file to.
+#[test]
+fn test_nothing_staged_says_how_to_stage() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path());
+    let commit = |expected: &'static str| {
+        let steps = vec![
+            keys("tab c"),
+            typing("x"),
+            keys("esc c"),
+            check(move |app| {
+                let shown = notices(app);
+                assert!(shown.iter().any(|n| n == expected), "{shown:?}");
+            }),
+        ];
+        Harness::new(&path, launch()).run(steps);
+    };
+    commit("Nothing staged to commit");
+    std::fs::write(path.join("f.txt"), "z\n").unwrap();
+    commit("Nothing staged to commit, stage a file with space");
+}
+
+// A popup losing work with what is chosen is red, its border and its button.
+#[test]
+fn test_popups_losing_work_are_red() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = with_remote(dir.path());
+    let button = "[Confirm]";
+    let looks = |red: bool| {
+        check(move |app| {
+            let theme = &app.ctx.color_theme;
+            let color = if red {
+                theme.status_error_fg
+            } else {
+                theme.accent_fg
+            };
+            let area = Rect::new(0, 0, 100, 30);
+            let mut buf = ratatui::buffer::Buffer::empty(area);
+            let popup = crate::widget::git_dialog::GitDialogWidget::new(popup(app), &app.ctx);
+            ratatui::widgets::Widget::render(popup, area, &mut buf);
+            let row = |y| -> String { (0..100).map(|x| buf[(x, y)].symbol()).collect() };
+            let (y, at) = (0..30)
+                .find_map(|y| {
+                    row(y)
+                        .find(button)
+                        .map(|at| (y, row(y)[..at].chars().count()))
+                })
+                .unwrap_or_else(|| panic!("no {button}"));
+            assert_eq!(buf[(at as u16, y)].fg, color, "{button}");
+            let corner = row(y).chars().position(|c| c == '╰').unwrap();
+            assert_eq!(buf[(corner as u16, y)].fg, color, "{button}");
+        })
+    };
+    Harness::new(&path, launch()).run(vec![
+        keys("shift-u"),
+        looks(false),
+        // to soft, then hard
+        keys("l"),
+        looks(false),
+        keys("l"),
+        looks(true),
+        keys("esc b"),
+        typing("x"),
+        looks(false),
+        keys("esc esc d"),
+        looks(true),
     ]);
 }
 
@@ -2196,7 +2281,7 @@ fn test_keys_unlisted_where_they_only_warn() {
         // no remote: push, pull and fetch say so, unlisted
         check(move |app| assert!(!listed(app.app_keys().hints(), "push"))),
         keys("p"),
-        check(|app| assert_notice(app, "No remotes configured")),
+        check(|app| assert_notice(app, "No remotes configured, add one with a on Remotes")),
         // with a commit picked, the commands of one commit ask to clear it, unlisted
         keys(", v"),
         check(move |app| assert!(!listed(app.view.keys().hints(), "new branch"))),

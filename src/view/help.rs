@@ -41,6 +41,8 @@ pub struct HelpView {
     shown: Vec<Shown>,
     cursor: ListCursor,
     query: TreeQuery,
+    // the width of what the actions do as last drawn, wrapped to it
+    text_width: usize,
     // the filter applied, which the query has only while typed
     filter: Option<String>,
 
@@ -49,7 +51,7 @@ pub struct HelpView {
 }
 
 // The width of the column of the keys, which nearly all fit, like "ctrl-d/ctrl-u"; the others go on
-// in the lines under theirs, see `Shown::MoreKeys`.
+// in the lines under theirs, see `Shown::More`.
 const KEY_COLUMN: usize = 14;
 
 // A line of the list.
@@ -60,8 +62,8 @@ enum Shown {
     Heading(String),
     // the index of its row
     Action(usize),
-    // the keys of the action above that its line has no room for; never selected
-    MoreKeys(String),
+    // the line, from 1, of the action of the row that its first has no room for; never selected
+    More { row: usize, line: usize },
 }
 
 // The keys in lines of the column, broken after a "/" between two of them.
@@ -95,6 +97,20 @@ enum Place {
 }
 
 impl HelpRow {
+    // Its keys and what it does in lines, as many as they need, the text `width` wide.
+    fn lines(&self, width: usize) -> Vec<(String, String)> {
+        let keys = key_lines(&self.keys);
+        let texts = textwrap::wrap(self.text, width.max(1));
+        let line = |i: usize| {
+            let key = keys.get(i).cloned().unwrap_or_default();
+            (
+                key,
+                texts.get(i).map(ToString::to_string).unwrap_or_default(),
+            )
+        };
+        (0..keys.len().max(texts.len())).map(line).collect()
+    }
+
     fn heading(&self) -> String {
         match self.place {
             Place::Here(kind, _) => kind.title().into(),
@@ -179,6 +195,7 @@ impl HelpView {
             cursor: ListCursor::default(),
             query: TreeQuery::default(),
             filter: None,
+            text_width: usize::MAX,
             ctx,
             tx,
         };
@@ -287,6 +304,13 @@ impl HelpView {
     }
 
     fn apply_filter(&mut self) {
+        self.lay_out();
+        self.cursor.select(0, self.shown.len());
+        self.leave_heading(0);
+    }
+
+    // The lines of the actions the filter keeps.
+    fn lay_out(&mut self) {
         let options = self.ctx.search_options.get();
         let filter = self.filter.as_deref();
         self.shown.clear();
@@ -303,22 +327,36 @@ impl HelpView {
                 self.shown.push(Shown::Heading(heading.clone()));
             }
             self.shown.push(Shown::Action(i));
-            let more = key_lines(&row.keys).into_iter().skip(1);
-            self.shown.extend(more.map(Shown::MoreKeys));
+            let lines = 1..row.lines(self.text_width).len();
+            self.shown
+                .extend(lines.map(|line| Shown::More { row: i, line }));
         }
-        self.cursor.select(0, self.shown.len());
-        self.leave_heading(0);
+    }
+
+    // Wraps what the actions do to `width`, the same one selected.
+    fn wrap_to(&mut self, width: usize) {
+        if width == self.text_width {
+            return;
+        }
+        let selected = self.shown.get(self.cursor.selected()).cloned();
+        self.text_width = width;
+        self.lay_out();
+        if let Some(at) = self
+            .shown
+            .iter()
+            .position(|line| Some(line) == selected.as_ref())
+        {
+            self.cursor.select(at, self.shown.len());
+        }
     }
 
     pub fn render(&mut self, f: &mut Frame, area: Rect) {
         // one panel, like the command log's
         let ctx = self.ctx.clone();
         let theme = &ctx.color_theme;
-        let actions = self.shown.iter().filter_map(|line| match line {
-            Shown::Action(row) => Some(&self.rows[*row]),
-            _ => None,
-        });
-        let notes = [actions.clone().count().to_string()]
+        let actions = self.shown.iter();
+        let actions = actions.filter(|line| matches!(line, Shown::Action(_)));
+        let notes = [actions.count().to_string()]
             .into_iter()
             .chain(self.query.indicator(self.filter.as_deref()));
         let title = panel_title("Keys", notes, true, theme);
@@ -328,6 +366,9 @@ impl HelpView {
         if self.shown.is_empty() {
             placeholder("No action matches the filter", theme).render(inner, f.buffer_mut());
         }
+        // at most a third of the width, for the text; 2 columns around it
+        let key_width = KEY_COLUMN.min(inner.width as usize / 3);
+        self.wrap_to((inner.width as usize).saturating_sub(key_width + 4));
         let height = inner.height as usize;
         let total = self.shown.len();
         let scrolloff = ctx.ui_config.common.scrolloff as usize;
@@ -341,15 +382,17 @@ impl HelpView {
         let shown = RowMap::Lines(
             lines
                 .clone()
-                .map(|(n, line)| matches!(line, Shown::Action(_)).then_some(n))
+                .map(|(n, line)| match line {
+                    Shown::Action(_) => Some(n),
+                    Shown::More { line, .. } => Some(n - line),
+                    Shown::Gap | Shown::Heading(_) => None,
+                })
                 .collect(),
         );
         ctx.layout
             .borrow_mut()
             .record(Target::KeysList, inner, shown);
 
-        // at most a third of the width, for the text
-        let key_width = KEY_COLUMN.min(inner.width as usize / 3);
         // keys are ASCII names, cut to the column; from the left, under the heading
         let key_column = |keys: &str| {
             let keys: String = keys.chars().take(key_width).collect();
@@ -360,8 +403,9 @@ impl HelpView {
         for (n, line) in lines {
             let y = inner.y + (n - offset) as u16;
             let area = Rect::new(inner.x, y, inner.width, 1);
-            let row = match line {
-                Shown::Action(row) => &self.rows[*row],
+            let (row, line) = match line {
+                Shown::Action(row) => (*row, 0),
+                Shown::More { row, line } => (*row, *line),
                 Shown::Heading(heading) => {
                     let rule = (inner.width as usize).saturating_sub(heading.width() + 1);
                     let heading = Line::from(vec![
@@ -371,27 +415,25 @@ impl HelpView {
                     heading.render(area, f.buffer_mut());
                     continue;
                 }
-                Shown::MoreKeys(keys) => {
-                    key_column(keys).render(area, f.buffer_mut());
-                    continue;
-                }
                 Shown::Gap => continue,
             };
+            let row = &self.rows[row];
+            let (keys, text) = row.lines(self.text_width).swap_remove(line);
             let style = Style::default().fg(match row.place {
                 Place::Here(..) => theme.fg,
                 Place::Elsewhere(_) => theme.muted_fg,
             });
-            let mut spans = vec![key_column(&key_lines(&row.keys)[0])];
+            let mut spans = vec![key_column(&keys)];
             spans.extend(highlighted_text(
-                row.text,
-                row.text.len(),
+                &text,
+                text.len(),
                 style,
                 filter,
                 options,
                 theme,
             ));
             Line::from(spans).render(area, f.buffer_mut());
-            if n == self.cursor.selected() {
+            if n - line == self.cursor.selected() {
                 mark_selected_row(f.buffer_mut(), inner, y, true, theme);
             }
         }
@@ -648,7 +690,11 @@ mod tests {
             "{}",
             row(2)
         );
-        assert!(row(3).starts_with("│   ctrl-k/ctrl-j   "), "{}", row(3));
+        assert!(
+            row(3).starts_with("│▌  ctrl-k/ctrl-j   the focused one "),
+            "{}",
+            row(3)
+        );
         for event in [UserEvent::NavigateDown, UserEvent::GoToBottom] {
             help.handle_event(event);
             assert!(matches!(
@@ -656,6 +702,39 @@ mod tests {
                 Shown::Action(_)
             ));
         }
+    }
+
+    // What an action does is told whole, wrapped under itself; the action selected stays so when
+    // the width changes, and its lines are one row for the mouse.
+    #[test]
+    fn test_long_descriptions_wrap() {
+        let ec = EventController::without_terminal();
+        let mut help = list(&ec);
+        help.handle_event(UserEvent::NavigateDown);
+        let mut draw = |width| -> String {
+            let backend = ratatui::backend::TestBackend::new(width, 12);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            let frame = terminal.draw(|f| help.render(f, f.area())).unwrap();
+            let buf = frame.buffer;
+            let row = |y| -> String { (0..width).map(|x| buf[(x, y)].symbol()).collect() };
+            (0..12).map(|y| row(y) + "\n").collect()
+        };
+        let wide = draw(60);
+        assert!(
+            wide.contains("▌                  Check out the commit"),
+            "{wide}"
+        );
+        let narrow = draw(34);
+        let lines: Vec<&str> = narrow.lines().collect();
+        let at = lines.iter().position(|l| l.contains("Check out")).unwrap();
+        assert!(
+            lines[at].starts_with('│') && lines[at].contains('▌'),
+            "{narrow}"
+        );
+        assert!(lines[at + 1].contains("commit"), "{narrow}");
+        assert!(lines[at + 1].contains('▌'), "{narrow}");
+        let hit = help.ctx.layout.borrow().hit(5, at as u16 + 1).unwrap();
+        assert_eq!(hit.row, Some(help.cursor.selected()));
     }
 
     #[test]

@@ -375,6 +375,10 @@ impl<'a> LocalChangesView<'a> {
         self.local_changes_state.count()
     }
 
+    pub fn has_conflicts(&self) -> bool {
+        self.local_changes_state.has_conflicts()
+    }
+
     // The submodule panel's graph images, drawn beside the files, see `CommitListState`.
     pub fn prepare_graph_uploads(&mut self) {
         self.local_changes_state.prepare_graph_uploads();

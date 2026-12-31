@@ -302,7 +302,13 @@ impl LocalChangesState<'_> {
             && self.changes.staged.is_empty()
             && self.repository.operation_in_progress().is_none()
         {
-            return Err("Nothing staged to commit".into());
+            let nothing = "Nothing staged to commit";
+            let key =
+                (self.ctx).short_keys(crate::keybind::Scope::LocalChanges, &[UserEvent::Select]);
+            return Err(match self.changes.unstaged.is_empty() || key.is_empty() {
+                true => nothing.into(),
+                false => format!("{nothing}, stage a file with {key}"),
+            });
         }
         Ok(())
     }
@@ -392,11 +398,7 @@ impl LocalChangesState<'_> {
     // going on with it, like lazygit; git's message gone means the rebase went on to another stop,
     // like `m s` to one to edit, which has nothing resolved to commit.
     pub(super) fn offer_resolved_commit(&mut self) {
-        let conflicted = self
-            .changes
-            .unstaged
-            .iter()
-            .any(|f| f.status == LocalChangeStatus::Conflicted);
+        let conflicted = self.changes.has_conflicts();
         let resolved = std::mem::replace(&mut self.draft.conflicted, conflicted) && !conflicted;
         if resolved
             && self.repository.operation_in_progress() == Some(Operation::Rebase)

@@ -2619,6 +2619,15 @@ impl App<'_> {
 
     // Opens the fetch, pull or push popup, or fetches all remotes, for the event bound to them.
     fn handle_remote_event(&mut self, event: UserEvent) {
+        let info = self.repository.remote_info();
+        if info.remotes.is_empty() {
+            let key = self.ctx.short_keys(Scope::Sidebar, &[UserEvent::CreateRef]);
+            let how = match key.is_empty() {
+                true => String::new(),
+                false => format!(", add one with {key} on Remotes, beside the commit graph"),
+            };
+            return self.open_dialog(Err(format!("No remotes configured{how}")));
+        }
         let action = match event {
             UserEvent::Fetch => RemoteAction::Fetch,
             UserEvent::Pull => RemoteAction::Pull,
@@ -2626,7 +2635,6 @@ impl App<'_> {
             UserEvent::FetchAll => return self.start_task(fetch_all_task()),
             _ => return,
         };
-        let info = self.repository.remote_info();
         let from = self.sidebar_remote_from(action, &info);
         let dialog = GitDialog::remote(action, info);
         let dialog = dialog.map(|dialog| match &from {

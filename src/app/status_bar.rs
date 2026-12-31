@@ -63,8 +63,8 @@ impl App<'_> {
         }
         // at the right, after a gap, when it fits whole
         let room = area.width.saturating_sub(width(&spans).saturating_add(2));
-        let hint = (window.is_none() && on_local_changes && count == 0)
-            .then(|| self.next_step())
+        let hint = (window.is_none())
+            .then(|| self.next_step(count))
             .flatten()
             .filter(|hint| hint.width() <= room.into());
         f.render_widget(Line::from(spans), area);
@@ -73,18 +73,29 @@ impl App<'_> {
         }
     }
 
-    // What there is to do with no local changes, and its key, like "Hint: 2 commits to push: P".
-    fn next_step(&self) -> Option<Line<'static>> {
+    // What there is to do next with `count` local changes, and its key where the focus is, like
+    // "Hint: 2 commits to push: P".
+    fn next_step(&self, count: usize) -> Option<Line<'static>> {
         let theme = &self.ctx.color_theme;
+        let (conflicts, scope) = match &self.view {
+            View::LocalChanges(view) => (view.has_conflicts(), Scope::LocalChanges),
+            _ => (self.repository.loaded_conflicts(), Scope::CommitList),
+        };
         let (step, event) = match self.repository.operation_in_progress() {
-            Some(operation) if operation.continues_without_commit() => (
-                format!("the {} waits to be continued", operation.name()),
-                UserEvent::Continue,
-            ),
-            Some(operation) => (
-                format!("the {} waits for its commit", operation.name()),
-                UserEvent::Commit,
-            ),
+            Some(_) if conflicts => return None,
+            Some(operation) => {
+                let (step, event) = match operation.continues_without_commit() {
+                    true => ("waits to be continued", UserEvent::Continue),
+                    false => ("waits for its commit", UserEvent::Commit),
+                };
+                // their keys are the local changes page's
+                let event = match scope {
+                    Scope::LocalChanges => event,
+                    _ => UserEvent::SwitchPage,
+                };
+                (format!("the {} {step}", operation.name()), event)
+            }
+            None if count > 0 => return None,
             None => {
                 let branch = self.repository.current_branch()?;
                 let tracking = self.repository.branch_tracking().get(&branch)?;
@@ -106,7 +117,7 @@ impl App<'_> {
                 }
             }
         };
-        let keys = self.ctx.short_keys(Scope::LocalChanges, &[event]);
+        let keys = self.ctx.short_keys(scope, &[event]);
         (!keys.is_empty()).then(|| {
             Line::from(vec![
                 Span::raw(format!("Hint: {step}: ")).fg(theme.muted_fg),
