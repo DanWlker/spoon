@@ -233,6 +233,7 @@ Like the file trees', the title of the diffs, previews, the blame and the timeli
 A search goes from where it started while the query is typed, and <kbd>n/N</kbd> go on from the selection. The commit list's search runs on another thread once typing pauses for 150ms, as a long history takes a while to search; changing the query or its options meanwhile stops the one running. A match is shown as it is: a search moves the selection and scrolls the list only when the match isn't shown already, keeping the `scrolloff` rows around it like the movement keys do.
 With nothing staged, the box of the staged files shrinks to one row, and so does the commit message's while it is empty and without the focus.
 The lines added to and removed from each file show after its name, here and in a commit's changes, where they fit; not for a binary, conflicted or untracked file.
+With no local changes, the top right corner hints at what to do next, where it fits: continue the rebase or commit the merge waiting, or pull or push the commits the last fetch told of.
 The title of the commit message names the branch it goes to, where it fits, and while a rebase waits, the step it is at.
 Under the summary of the commit message is its length, yellow past 50 characters and red past 72. On the local changes page, the unstaged and staged files each have their own filter, applying to the focused section only, and staging, unstaging and discarding a directory only affect the files shown.
 

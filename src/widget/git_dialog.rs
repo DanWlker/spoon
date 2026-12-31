@@ -3529,7 +3529,7 @@ impl Field {
     }
 }
 
-fn count_commits(n: usize) -> String {
+pub fn count_commits(n: usize) -> String {
     if n == 1 {
         "1 commit".into()
     } else {

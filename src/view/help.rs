@@ -4,7 +4,7 @@ use ratatui::{
     crossterm::event::KeyEvent,
     layout::Rect,
     style::{Style, Stylize},
-    text::Line,
+    text::{Line, Span},
     widgets::Widget,
     Frame,
 };
@@ -25,7 +25,7 @@ use crate::{
         git_dialog::GitDialog,
         local_changes::LocalChangesState,
         style::{
-            key_span, mark_selected_row, panel_title, placeholder, render_panel,
+            divider, key_span, mark_selected_row, panel_title, placeholder, render_panel,
             render_panel_scrollbar, ListCursor,
         },
         tree_query::{highlighted_text, name_matches, TreeQuery},
@@ -48,10 +48,14 @@ pub struct HelpView {
     tx: Sender,
 }
 
+// The width of the column of the keys, which nearly all fit, like "ctrl-d/ctrl-u".
+const KEY_COLUMN: usize = 13;
+
 // A line of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Shown {
-    // never selected
+    // the empty line above a heading but the first; like headings, never selected
+    Gap,
     Heading(String),
     // the index of its row
     Action(usize),
@@ -241,14 +245,16 @@ impl HelpView {
         true
     }
 
-    // The selection moved from the line `from`: past a heading, the way it moved, but the first
-    // one, which has nothing above it.
+    // The selection moved from the line `from`: past a heading and the gap above it, the way it
+    // moved, but the first heading, which has nothing above it.
     fn leave_heading(&mut self, from: usize) {
-        let to = self.cursor.selected();
-        if let Some(Shown::Heading(_)) = self.shown.get(to) {
-            let past = if to < from && to > 0 { to - 1 } else { to + 1 };
-            self.cursor.select(past, self.shown.len());
+        let mut at = self.cursor.selected();
+        let mut up = at < from;
+        while let Some(Shown::Gap | Shown::Heading(_)) = self.shown.get(at) {
+            up &= at > 0;
+            at = if up { at - 1 } else { at + 1 };
         }
+        self.cursor.select(at, self.shown.len());
     }
 
     // The event the selected row runs, None on an action of another panel.
@@ -273,6 +279,9 @@ impl HelpView {
             }
             if row.heading() != heading {
                 heading = row.heading();
+                if !self.shown.is_empty() {
+                    self.shown.push(Shown::Gap);
+                }
                 self.shown.push(Shown::Heading(heading.clone()));
             }
             self.shown.push(Shown::Action(i));
@@ -287,7 +296,7 @@ impl HelpView {
         let theme = &ctx.color_theme;
         let actions = self.shown.iter().filter_map(|line| match line {
             Shown::Action(row) => Some(&self.rows[*row]),
-            Shown::Heading(_) => None,
+            Shown::Gap | Shown::Heading(_) => None,
         });
         let notes = [actions.clone().count().to_string()]
             .into_iter()
@@ -319,12 +328,15 @@ impl HelpView {
             .borrow_mut()
             .record(Target::KeysList, inner, shown);
 
-        // at most a third of the width, for the text
+        // at most a third of the width, for the text; the few keys longer than the column move
+        // their own text along, rather than everyone's away from its keys
+        let max_width = inner.width as usize / 3;
         let key_width = actions
             .map(|row| row.keys.width())
             .max()
             .unwrap_or(0)
-            .min(inner.width as usize / 3);
+            .min(KEY_COLUMN)
+            .min(max_width);
         let filter = self.filter.as_deref();
         let options = ctx.search_options.get();
         for (n, line) in lines {
@@ -333,18 +345,23 @@ impl HelpView {
             let row = match line {
                 Shown::Action(row) => &self.rows[*row],
                 Shown::Heading(heading) => {
-                    let heading = Line::raw(heading.as_str()).fg(theme.fg).bold();
+                    let rule = (inner.width as usize).saturating_sub(heading.width() + 1);
+                    let heading = Line::from(vec![
+                        Span::raw(format!("{heading} ")).fg(theme.fg).bold(),
+                        divider(rule, theme),
+                    ]);
                     heading.render(area, f.buffer_mut());
                     continue;
                 }
+                Shown::Gap => continue,
             };
             let style = Style::default().fg(match row.place {
                 Place::Here(..) => theme.fg,
                 Place::Elsewhere(_) => theme.muted_fg,
             });
-            // keys are ASCII names, cut to the column
-            let keys: String = row.keys.chars().take(key_width).collect();
-            let mut spans = vec![key_span(format!(" {keys:>key_width$}  "), theme)];
+            // keys are ASCII names; from the left, under the heading
+            let keys: String = row.keys.chars().take(max_width).collect();
+            let mut spans = vec![key_span(format!("  {keys:<key_width$}  "), theme)];
             spans.extend(highlighted_text(
                 row.text,
                 row.text.len(),
@@ -634,6 +651,21 @@ mod tests {
             .find(|cell| cell.symbol() == "r")
             .unwrap();
         assert_eq!(key.fg, theme.accent_fg);
+        // under its heading, whose rule spans the list, the next kind after an empty line
+        let row = |y| -> String { (0..60).map(|x| buf[(x, y)].symbol()).collect() };
+        assert!(
+            row(1).starts_with("│ Branches, tags and remotes ─"),
+            "{}",
+            row(1)
+        );
+        assert!(row(1).contains("─── "), "{}", row(1));
+        assert!(
+            row(2).starts_with("│▌  r              Rebase"),
+            "{}",
+            row(2)
+        );
+        assert!(row(4).starts_with("│    "), "{}", row(4));
+        assert!(row(5).starts_with("│ Elsewhere: "), "{}", row(5));
         assert!(key.modifier.contains(Modifier::BOLD));
         // no key is written like a config key, "<ctrl-x>"
         assert!(help.rows.iter().all(|row| !row.keys.contains('<')));

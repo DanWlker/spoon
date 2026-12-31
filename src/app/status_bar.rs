@@ -2,6 +2,10 @@
 // what runs in the background, the message or the text typed.
 
 use super::*;
+use crate::{
+    git::TrackState,
+    widget::{git_dialog::count_commits, style::key_span},
+};
 
 impl App<'_> {
     // The pages at the top, the one shown as a pill; the local changes with their count.
@@ -57,7 +61,59 @@ impl App<'_> {
                 spans.push(Span::raw(format!(" {path}")).fg(theme.muted_fg));
             }
         }
+        // at the right, after a gap, when it fits whole
+        let room = area.width.saturating_sub(width(&spans).saturating_add(2));
+        let hint = (window.is_none() && on_local_changes && count == 0)
+            .then(|| self.next_step())
+            .flatten()
+            .filter(|hint| hint.width() <= room.into());
         f.render_widget(Line::from(spans), area);
+        if let Some(hint) = hint {
+            f.render_widget(hint.right_aligned(), area);
+        }
+    }
+
+    // What there is to do with no local changes, and its key, like "Hint: 2 commits to push: P".
+    fn next_step(&self) -> Option<Line<'static>> {
+        let theme = &self.ctx.color_theme;
+        let (step, event) = match self.repository.operation_in_progress() {
+            Some(operation) if operation.continues_without_commit() => (
+                format!("the {} waits to be continued", operation.name()),
+                UserEvent::Continue,
+            ),
+            Some(operation) => (
+                format!("the {} waits for its commit", operation.name()),
+                UserEvent::Commit,
+            ),
+            None => {
+                let branch = self.repository.current_branch()?;
+                let tracking = self.repository.branch_tracking().get(&branch)?;
+                let TrackState::Counts { ahead, behind } = tracking.state else {
+                    return None;
+                };
+                match (ahead, behind) {
+                    (0, 0) => return None,
+                    (_, 0) => (format!("{} to push", count_commits(ahead)), UserEvent::Push),
+                    (0, _) => (
+                        format!("{} to pull", count_commits(behind)),
+                        UserEvent::Pull,
+                    ),
+                    // the pull first, without which the push is refused
+                    _ => (
+                        format!("{} to push, {behind} to pull", count_commits(ahead)),
+                        UserEvent::Pull,
+                    ),
+                }
+            }
+        };
+        let keys = self.ctx.short_keys(Scope::LocalChanges, &[event]);
+        (!keys.is_empty()).then(|| {
+            Line::from(vec![
+                Span::raw(format!("Hint: {step}: ")).fg(theme.muted_fg),
+                key_span(keys, theme),
+                Span::raw(" "),
+            ])
+        })
     }
 
     // What runs in the background, with a spinner in the status bar: the git command, else what

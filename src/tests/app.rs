@@ -999,7 +999,9 @@ fn test_keys_list_starts_with_the_actions_used_most() {
     };
     let rows = |expected: &'static [&'static str]| {
         screen(move |s| {
-            let rows: Vec<&str> = s.lines().skip(2).take(expected.len()).collect();
+            let blank = |row: &&str| row.trim_matches(['│', '█', ' ']).is_empty();
+            let rows = s.lines().skip(2).filter(|row| !blank(row));
+            let rows: Vec<&str> = rows.take(expected.len()).collect();
             for (row, text) in rows.iter().zip(expected) {
                 assert!(row.contains(text), "{text}\n{s}");
             }
@@ -1020,6 +1022,72 @@ fn test_keys_list_starts_with_the_actions_used_most() {
         // run from there, it counts too
         keys("enter"),
         check(|app| assert!(app.shell.dialog.is_some())),
+    ]);
+}
+
+// With no local changes, the top right corner of their page says what to do next.
+#[test]
+fn test_hint_of_the_next_step_without_local_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = with_remote(dir.path());
+    let open = |steps| {
+        let launch = Launch {
+            page: StartPage::LocalChanges,
+            ..launch()
+        };
+        Harness::new(&path, launch).run(steps);
+    };
+    let hint = |expected: &'static str| {
+        check(move |app| {
+            let bar = page_bar(app);
+            let hint = bar.find("Hint: ").map_or("", |at| bar[at..].trim_end());
+            assert_eq!(hint, expected, "{bar}");
+        })
+    };
+    // nothing to pull or push
+    open(vec![hint("")]);
+    git(&path, &["commit", "-q", "--allow-empty", "-m", "c3"]);
+    open(vec![
+        hint("Hint: 1 commit to push: P"),
+        // on the graph, and under a window
+        keys("tab"),
+        hint(""),
+        keys("tab ?"),
+        hint(""),
+    ]);
+    pushed_elsewhere(dir.path(), "master", "other.txt");
+    git(&path, &["fetch", "-q"]);
+    open(vec![hint("Hint: 1 commit to push, 1 to pull: p")]);
+    git(&path, &["reset", "-q", "--hard", "HEAD~1"]);
+    open(vec![hint("Hint: 1 commit to pull: p")]);
+    // with local changes
+    std::fs::write(path.join("new.txt"), "").unwrap();
+    open(vec![hint("")]);
+    std::fs::remove_file(path.join("new.txt")).unwrap();
+    // stopped before its commit, taking nothing of the other side
+    git(&path, &["merge", "-q", "--no-commit", "-s", "ours", "feat"]);
+    open(vec![
+        hint("Hint: the merge waits for its commit: c"),
+        keys("c enter"),
+        wait_for(|path| !path.join(".git/MERGE_HEAD").exists()),
+    ]);
+    // stopped after picking its commit
+    git(&path, &["reset", "-q", "--hard", "HEAD~1"]);
+    git(
+        &path,
+        &[
+            "-c",
+            "sequence.editor=sed -i -e '1a break'",
+            "rebase",
+            "-q",
+            "-i",
+            "HEAD~1",
+        ],
+    );
+    open(vec![
+        hint("Hint: the rebase waits to be continued: mc"),
+        keys("m c"),
+        wait_for(|path| !path.join(".git/rebase-merge").exists()),
     ]);
 }
 
@@ -5704,13 +5772,13 @@ fn test_double_click_on_an_action_in_the_keys_list_runs_it() {
     harness.run(vec![
         keys("?"),
         // a click selects it only
-        mouse_on("Search the commits", TestGesture::Click),
+        mouse_on("New tag at the commit or ref", TestGesture::Click),
         check(|app| assert!(app.shell.overlay.is_some())),
-        check(|app| assert!(!app.is_typing())),
+        check(|app| assert!(!app.shell.dialog.is_some())),
         sleep(500),
-        double_click("Search the commits"),
+        double_click("New tag at the commit or ref"),
         check(|app| assert!(app.shell.overlay.is_none())),
-        check(|app| assert!(app.is_typing())),
+        check(|app| assert!(app.shell.dialog.is_some())),
     ]);
 }
 
