@@ -403,13 +403,13 @@
         },
         "list_selected_fg": {
           "type": "string",
-          "description": "Color of the line numbers of the selected lines of a diff; selected rows of lists keep their text colors.",
+          "description": "Color of the line numbers of the selected lines of a diff; selected rows of lists keep their text colors, in bold.",
           "default": "#cdd6f4"
         },
         "list_selected_bg": {
           "type": "string",
           "description": "Background of the selected row in every list and file tree, and of the line numbers of the selected lines of a diff.",
-          "default": "#3b3d4f"
+          "default": "#45475a"
         },
         "list_picked_fg": {
           "type": "string",
@@ -454,22 +454,22 @@
         "list_name_fg": {
           "type": "string",
           "description": "Color for the author name in the commit list.",
-          "default": "#cdd6f4"
+          "default": "#9399b2"
         },
         "list_hash_fg": {
           "type": "string",
           "description": "Color for the commit hash in the commit list.",
-          "default": "#cdd6f4"
+          "default": "#9399b2"
         },
         "list_date_fg": {
           "type": "string",
           "description": "Color for the date in the commit list.",
-          "default": "#cdd6f4"
+          "default": "#9399b2"
         },
         "list_dimmed_fg": {
           "type": "string",
-          "description": "Color for the subject, author name, hash and date of commits that are not on the current branch.",
-          "default": "#6c7086"
+          "description": "Color for the subject, author name, hash and date of commits that are not on the current branch, except the selected one.",
+          "default": "#7f849c"
         },
         "list_match_fg": {
           "type": "string",
@@ -599,7 +599,7 @@
         "divider_fg": {
           "type": "string",
           "description": "Color for dividers.",
-          "default": "#6c7086"
+          "default": "#585b70"
         },
         "accent_fg": {
           "type": "string",

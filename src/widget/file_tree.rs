@@ -935,7 +935,7 @@ pub fn keep_guide_color(buf: &mut Buffer, area: Rect, y: u16, guide: &str, theme
 mod tests {
     use super::*;
     use crate::test_support::ui::{
-        assert_guides_keep_color, assert_only_bg_changed, assert_row_bg, row_text,
+        assert_guides_keep_color, assert_row_bg, assert_selected_keeps_text, row_text,
     };
 
     fn build_file_tree_rows<'p>(paths: impl IntoIterator<Item = &'p str>) -> Vec<FileTreeRow> {
@@ -1422,7 +1422,7 @@ mod tests {
             // the change letter and the lines keep their colors, under the root row
             let row = Rect::new(1, 2, 20, 1);
             assert_row_bg(&selected, row, theme.list_selected_bg);
-            assert_only_bg_changed(&plain, &selected, row);
+            assert_selected_keeps_text(&plain, &selected, row);
             assert_guides_keep_color(&selected, row, &theme);
         }
         // a picked row: across it too

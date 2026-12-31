@@ -257,7 +257,8 @@ fn format_duration(duration: std::time::Duration) -> String {
 mod tests {
     use super::*;
     use crate::test_support::ui::{
-        assert_fills_bg, assert_only_bg_changed, assert_row_bg, find_row, panel_row, theme_with_bg,
+        assert_fills_bg, assert_row_bg, assert_selected_keeps_text, find_row, panel_row,
+        theme_with_bg,
     };
 
     #[test]
@@ -289,7 +290,7 @@ mod tests {
         let y = find_row(&buf, "git push");
         let row = panel_row(&buf, "Command log", y, 1);
         assert_row_bg(&buf, row, theme.list_selected_bg);
-        assert_only_bg_changed(&plain, &buf, row);
+        assert_selected_keeps_text(&plain, &buf, row);
     }
 
     #[test]

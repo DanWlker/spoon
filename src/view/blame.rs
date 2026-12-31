@@ -30,7 +30,8 @@ use crate::{
         diff::Step,
         file_text::{FileText, LineCursor},
         style::{
-            choice_arrows, loading_note, mark_selected_bar, panel_block, panel_title, shown_width,
+            choice_arrows, loading_note, mark_selected_bar, panel_block, panel_title,
+            selected_style, shown_width,
         },
         tree_query::{
             find_around, highlighted_text, name_matches, QueryKind, SearchDirection, TreeQuery,
@@ -727,11 +728,13 @@ impl BlameView {
             .borrow_mut()
             .record(Target::BlameCommits, gutter, lines);
         let selected = self.text.selected_line();
-        let selected_style = Style::default().bg(theme.list_selected_bg);
         let mut previous = None;
         for (y, &row) in (gutter.y..).zip(&rows) {
             if row == selected {
-                buf.set_style(Rect::new(gutter.x, y, gutter.width, 1), selected_style);
+                buf.set_style(
+                    Rect::new(gutter.x, y, gutter.width, 1),
+                    selected_style(theme),
+                );
                 let commit_focused = self.focus == BlameFocus::Commit;
                 mark_selected_bar(buf, gutter.x - 1, y, commit_focused, theme);
                 let text_focused = self.focus == BlameFocus::Text;

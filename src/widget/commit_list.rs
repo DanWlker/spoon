@@ -31,7 +31,7 @@ use crate::{
         picks::Picks,
         style::{
             mark_selected_bar, panel_block, panel_title, picked_note, picked_style,
-            render_close_button, render_panel_scrollbar, shown_width, ListCursor,
+            render_close_button, render_panel_scrollbar, selected_style, shown_width, ListCursor,
         },
         tree_query::{
             find_around, highlighted_text, match_range, name_matches, SearchDirection, Toward,
@@ -915,9 +915,18 @@ impl<'a> StatefulWidget for CommitList<'a> {
 }
 
 impl CommitList<'_> {
-    // The color of a commit's text: `fg`, or dimmed when the commit is not on the current branch.
-    fn text_fg(&self, commit_info: &CommitInfo, fg: Color) -> Color {
-        if commit_info.on_head {
+    // The color of the text of the commit on row `i`: `fg`, or dimmed when it is not on the current
+    // branch; the selected one, being read, is all as bright as a subject.
+    fn text_fg(
+        &self,
+        state: &CommitListState,
+        i: usize,
+        commit_info: &CommitInfo,
+        fg: Color,
+    ) -> Color {
+        if state.cursor.row() == Some(i) {
+            self.ctx.color_theme.list_subject_fg
+        } else if commit_info.on_head {
             fg
         } else {
             self.ctx.color_theme.list_dimmed_fg
@@ -979,7 +988,8 @@ impl CommitList<'_> {
             let ref_spans_width: usize = spans.iter().map(|s| s.width()).sum();
             let max_width = max_width.saturating_sub(ref_spans_width);
             let commit = commit_info.commit;
-            let subject_fg = self.text_fg(commit_info, self.ctx.color_theme.list_subject_fg);
+            let subject_fg =
+                self.text_fg(state, i, commit_info, self.ctx.color_theme.list_subject_fg);
             if max_width > ELLIPSIS.len() {
                 spans.extend(highlighted_cut(
                     &commit.subject,
@@ -1011,7 +1021,18 @@ impl CommitList<'_> {
             .enumerate()
             .map(|(i, commit_info)| {
                 let commit = commit_info.commit;
-                let name_fg = self.text_fg(commit_info, self.ctx.color_theme.list_name_fg);
+                let above = i.checked_sub(1).map(|i| &shown[i].commit.author_name);
+                // a run of the same is shown once, at its top, as the dates are; and on the
+                // selected row, being read, or where the search matches it
+                let searched = state.search_in(SearchTarget::Author).is_some_and(|query| {
+                    name_matches(&commit.author_name, query, state.search_options())
+                });
+                let selected = state.cursor.row() == Some(i);
+                if above == Some(&commit.author_name) && !searched && !selected {
+                    return self.to_commit_list_item(i, vec![], state);
+                }
+                let name_fg =
+                    self.text_fg(state, i, commit_info, self.ctx.color_theme.list_name_fg);
                 let spans = highlighted_cut(
                     &commit.author_name,
                     max_width,
@@ -1040,7 +1061,8 @@ impl CommitList<'_> {
             .iter()
             .enumerate()
             .map(|(i, commit_info)| {
-                let hash_fg = self.text_fg(commit_info, self.ctx.color_theme.list_hash_fg);
+                let hash_fg =
+                    self.text_fg(state, i, commit_info, self.ctx.color_theme.list_hash_fg);
                 // the short hash shown of the whole one searched, see `commit_matches`
                 let hash = &commit_info.commit.commit_hash;
                 let spans = highlighted_text(
@@ -1067,16 +1089,21 @@ impl CommitList<'_> {
         if area.is_empty() {
             return;
         }
+        let dates: Vec<String> = shown
+            .iter()
+            .map(|info| format_date(&self.ctx, &info.commit.author_date))
+            .collect();
         let items: Vec<ListItem> = shown
             .iter()
             .enumerate()
             .map(|(i, commit_info)| {
-                let date_str = format_date(&self.ctx, &commit_info.commit.author_date);
-                self.to_commit_list_item(
-                    i,
-                    vec![date_str.fg(self.text_fg(commit_info, self.ctx.color_theme.list_date_fg))],
-                    state,
-                )
+                let above = i.checked_sub(1).map(|i| &dates[i]);
+                if above == Some(&dates[i]) && state.cursor.row() != Some(i) {
+                    return self.to_commit_list_item(i, vec![], state);
+                }
+                let theme = &self.ctx.color_theme;
+                let date_fg = self.text_fg(state, i, commit_info, theme.list_date_fg);
+                self.to_commit_list_item(i, vec![dates[i].clone().fg(date_fg)], state)
             })
             .collect();
         Widget::render(List::new(items), area, buf);
@@ -1092,7 +1119,6 @@ impl CommitList<'_> {
         spans.insert(0, Span::raw(" "));
         spans.push(Span::raw(" "));
         let mut line = Line::from(spans);
-        // the selection only colors the background, the text keeps its colors
         let index = state.cursor.offset() + i;
         let selected = index == state.cursor.selected();
         let picked = state.is_picked(&state.rows()[index].commit_hash);
@@ -1108,7 +1134,7 @@ impl CommitList<'_> {
                 .collect();
             line = line.patch_style(picked);
         } else if selected {
-            line = line.bg(self.ctx.color_theme.list_selected_bg);
+            line = line.patch_style(selected_style(&self.ctx.color_theme));
         }
         ListItem::new(line)
     }
@@ -1356,7 +1382,7 @@ mod tests {
         image_protocol: ImageProtocol,
         f: impl FnOnce(&mut CommitListState<'_>) -> R,
     ) -> R {
-        let commits: Vec<Commit> = subjects
+        let commits = subjects
             .iter()
             .enumerate()
             .map(|(i, subject)| Commit {
@@ -1364,14 +1390,24 @@ mod tests {
                 subject: (*subject).into(),
                 ..Commit::default()
             })
+            .map(Arc::new)
             .collect();
+        with_commit_list_state_of(commits, image_protocol, f)
+    }
+
+    fn with_commit_list_state_of<R>(
+        commits: Vec<Arc<Commit>>,
+        image_protocol: ImageProtocol,
+        f: impl FnOnce(&mut CommitListState<'_>) -> R,
+    ) -> R {
         let repository = Repository::new(
             PathBuf::new(),
             crate::git::GitFiles::default(),
-            commits.into_iter().map(Arc::new).collect(),
+            commits,
             FxHashMap::default(),
             Head::None,
         );
+        let shown = repository.all_commits().len();
         let repository = Arc::new(repository);
         let graph = calc_graph(&repository, None, &Default::default());
         let graph_color_set = GraphColorSet::new(&GraphColorConfig::default());
@@ -1397,7 +1433,7 @@ mod tests {
             Rc::new(Cell::new(options)),
             0,
         );
-        state.update_height(subjects.len());
+        state.update_height(shown);
         f(&mut state)
     }
 
@@ -1477,7 +1513,7 @@ mod tests {
         use ratatui::{backend::TestBackend, Terminal};
 
         use crate::test_support::ui::{
-            assert_only_bg_changed, assert_row_bg, column_of, find_row, panel_row, test_ctx,
+            assert_row_bg, assert_selected_keeps_text, column_of, find_row, panel_row, test_ctx,
         };
 
         let theme = ColorTheme::default();
@@ -1502,7 +1538,13 @@ mod tests {
                 let x = column_of(&selected, y, "first") - 1;
                 let text = Rect::new(x, y, row.right() - x, 1);
                 assert_row_bg(&selected, text, theme.list_selected_bg);
-                assert_only_bg_changed(&plain, &selected, text);
+                // not what goes with the subject, as bright as it on the selected row
+                let subject = Rect::new(x, y, " first ".len() as u16, 1);
+                assert_selected_keeps_text(&plain, &selected, subject);
+                let hash = column_of(&selected, y, "0000000");
+                let fg = |buf: &Buffer| buf[(hash, y)].fg;
+                assert_eq!(fg(&plain), theme.list_hash_fg);
+                assert_eq!(fg(&selected), theme.list_subject_fg);
 
                 // a picked commit: across the row too
                 state.toggle_visual();
@@ -1514,6 +1556,56 @@ mod tests {
                 state.select_prev();
                 state.clear_picks();
             }
+        });
+    }
+
+    // A run of commits of one author or date shows it once, at its top; the first row on the screen
+    // and the selected one show theirs too, and every author the search matches.
+    #[test]
+    fn test_repeated_authors_and_dates_show_once() {
+        use crate::test_support::ui::{row_text, test_ctx};
+
+        let commits = [("Ann", 3), ("Ann", 3), ("Ann", 2), ("Ben", 2), ("Ben", 2)];
+        let commits = commits.iter().enumerate().map(|(i, (author, day))| {
+            Arc::new(Commit {
+                commit_hash: CommitHash::from(format!("{:040x}", i + 1).as_str()),
+                author_name: (*author).into(),
+                author_date: format!("2024-01-0{day}T12:00:00[UTC]").parse().unwrap(),
+                ..Commit::default()
+            })
+        });
+        with_commit_list_state_of(commits.collect(), ImageProtocol::Iterm2, |state| {
+            // the author and the day shown on each row, "-" for none
+            let shown = |state: &mut CommitListState, height: u16| {
+                state.ensure_visible_graph_uploaded();
+                let area = Rect::new(0, 0, 90, height);
+                let mut buf = Buffer::empty(area);
+                CommitList::new(test_ctx()).render(area, &mut buf, state);
+                let row = |y| {
+                    let text = row_text(&buf, y);
+                    let author = ["Ann", "Ben"].into_iter().find(|a| text.contains(a));
+                    let day = ["01-02", "01-03"].into_iter().find(|d| text.contains(d));
+                    format!("{} {}", author.unwrap_or("-"), day.unwrap_or("-"))
+                };
+                (0..height).map(row).collect::<Vec<_>>()
+            };
+            let whole = ["Ann 01-03", "- -", "- 01-02", "Ben -", "- -"];
+            assert_eq!(shown(state, 5), whole);
+            state.select_last();
+            let last = ["Ann 01-03", "- -", "- 01-02", "Ben -", "Ben 01-02"];
+            assert_eq!(shown(state, 5), last);
+            // scrolled down
+            assert_eq!(shown(state, 2), ["Ben 01-02", "Ben 01-02"]);
+            state.select_prev();
+            assert_eq!(shown(state, 2), ["Ben 01-02", "- -"]);
+
+            state.select_first();
+            state.start_search();
+            for c in "nn".chars() {
+                type_key(state, KeyEvent::from(KeyCode::Char(c)));
+            }
+            let searched = ["Ann 01-03", "Ann -", "Ann 01-02", "Ben -", "- -"];
+            assert_eq!(shown(state, 5), searched);
         });
     }
 

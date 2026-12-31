@@ -5111,6 +5111,29 @@ fn test_click_on_the_message_box_types_in_it() {
     ]);
 }
 
+// The status bar of a page shows the main keys only; those left out are in the keys list, and shown
+// by a window, which has no such list.
+#[test]
+fn test_status_bar_shows_the_main_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path());
+    git(&path, &["remote", "add", "origin", "."]);
+    let mut harness = Harness::new(&path, launch());
+    let actions = |app: &App| {
+        let line = app.fit_key_hints(500).to_string();
+        let action = |hint: &str| hint.split_once(' ').unwrap().1.to_string();
+        line.split(" • ").map(action).collect::<Vec<_>>()
+    };
+    harness.run(vec![
+        check(move |app| {
+            let main = ["push", "pull", "fetch", "switch page", "keys list"];
+            assert_eq!(actions(app), main);
+        }),
+        keys("@"),
+        check(move |app| assert!(actions(app).contains(&"keys".to_string()))),
+    ]);
+}
+
 // Dragging over the text of the commit message selects it, copies it once released, and keeps it
 // selected to delete or type over; from no text it selects none and copies nothing.
 #[test]

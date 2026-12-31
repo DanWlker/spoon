@@ -6,7 +6,7 @@ use std::{
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
-    style::{Style, Stylize},
+    style::Stylize,
     text::{Line, Span},
 };
 
@@ -25,8 +25,8 @@ use crate::{
         },
         picks::Picks,
         style::{
-            page_rows, picked_style, render_scrollbar, scroll_with_selection, selection_rows,
-            tabs_shown, ScrollState, VisualSelection,
+            page_rows, picked_style, render_scrollbar, scroll_with_selection, selected_style,
+            selection_rows, tabs_shown, ScrollState, VisualSelection,
         },
         tree_query::{find_around, highlight_match, match_range, SearchDirection},
     },
@@ -377,12 +377,12 @@ impl FileText {
         };
         // the selected lines are picked, like the other lists; the cursor is picked too while
         // selecting, and goes back to its own color once v stops
-        let selected_style = |row: usize| {
+        let row_style = |row: usize| {
             let selected = self.selection.contains(&row);
             if selected && (self.visual.is_visual() || cursor != Some(row)) {
                 Some(picked_style(theme))
             } else if cursor == Some(row) {
-                Some(Style::default().bg(theme.list_selected_bg))
+                Some(selected_style(theme))
             } else {
                 None
             }
@@ -396,7 +396,7 @@ impl FileText {
                 if let Some(query) = search {
                     highlight_match(&mut line, query, ctx.search_options.get(), theme);
                 }
-                if let Some(style) = selected_style(row) {
+                if let Some(style) = row_style(row) {
                     if style.fg.is_some() {
                         // a search match keeps its own colors, so a selected line still shows where
                         // the match is
@@ -425,7 +425,7 @@ impl FileText {
         let rows = visual.iter().map(|(row, _)| *row).collect();
         // the background and text color across the row, like the other lists
         for (y, (row, _)) in (area.y..).zip(&visual) {
-            if let Some(style) = selected_style(*row) {
+            if let Some(style) = row_style(*row) {
                 buf.set_style(Rect::new(area.x, y, area.width, 1), style);
             }
         }

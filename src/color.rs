@@ -15,8 +15,8 @@ pub struct ColorTheme {
 
     #[default(TEXT)]
     pub list_selected_fg: RatatuiColor,
-    // Overlay 2 at 25% over Base, the style guide's selection
-    #[default(RatatuiColor::Rgb(0x3B, 0x3D, 0x4F))]
+    // stronger than the style guide's selection, Overlay 2 at 25%, which hardly stands out
+    #[default(SURFACE1)]
     pub list_selected_bg: RatatuiColor,
     // text on an accent color is Base, in the style guide
     #[default(BASE)]
@@ -36,14 +36,15 @@ pub struct ColorTheme {
     pub list_ref_stash_fg: RatatuiColor,
     #[default(TEXT)]
     pub list_subject_fg: RatatuiColor,
-    #[default(TEXT)]
+    // what goes with a subject is quieter than it, and a commit off the current branch quieter still
+    #[default(OVERLAY2)]
     pub list_name_fg: RatatuiColor,
-    #[default(TEXT)]
+    #[default(OVERLAY2)]
     pub list_hash_fg: RatatuiColor,
-    #[default(TEXT)]
+    #[default(OVERLAY2)]
     pub list_date_fg: RatatuiColor,
     // the text of commits that are not on the current branch
-    #[default(OVERLAY0)]
+    #[default(OVERLAY1)]
     pub list_dimmed_fg: RatatuiColor,
     // a search match: Text on Teal, here Teal at 30% over Base to keep Text readable
     #[default(TEXT)]
@@ -107,8 +108,8 @@ pub struct ColorTheme {
     #[default(RED)]
     pub status_error_fg: RatatuiColor,
 
-    // the borders of the panels without the focus, and the lines of the trees
-    #[default(OVERLAY0)]
+    // the borders of the panels without the focus, and the lines of the trees: quieter than any text
+    #[default(SURFACE2)]
     pub divider_fg: RatatuiColor,
 
     // the focused panel: its border, and its title unless panel_title_focused_* say otherwise
@@ -135,8 +136,9 @@ pub struct ColorTheme {
 // says, https://github.com/catppuccin/catppuccin/blob/main/docs/style-guide.md
 const TEXT: RatatuiColor = RatatuiColor::Rgb(0xCD, 0xD6, 0xF4);
 const SUBTEXT0: RatatuiColor = RatatuiColor::Rgb(0xA6, 0xAD, 0xC8);
+const OVERLAY2: RatatuiColor = RatatuiColor::Rgb(0x93, 0x99, 0xB2);
 const OVERLAY1: RatatuiColor = RatatuiColor::Rgb(0x7F, 0x84, 0x9C);
-const OVERLAY0: RatatuiColor = RatatuiColor::Rgb(0x6C, 0x70, 0x86);
+const SURFACE2: RatatuiColor = RatatuiColor::Rgb(0x58, 0x5B, 0x70);
 const SURFACE1: RatatuiColor = RatatuiColor::Rgb(0x45, 0x47, 0x5A);
 const SURFACE0: RatatuiColor = RatatuiColor::Rgb(0x31, 0x32, 0x44);
 const BASE: RatatuiColor = RatatuiColor::Rgb(0x1E, 0x1E, 0x2E);

@@ -356,15 +356,20 @@ pub fn mark_picked_row(buf: &mut Buffer, row: Rect, theme: &ColorTheme) {
     buf.set_style(row, picked_style(theme));
 }
 
-// Highlights the selected row of a list in a panel with a horizontal padding of one: its
-// background across the row, the text keeping its colors, like the commit list; and a bar in
+// The selected row of every list: its background, and its text in bold keeping its colors.
+pub fn selected_style(theme: &ColorTheme) -> Style {
+    Style::default().bg(theme.list_selected_bg).bold()
+}
+
+// Highlights the selected row of a list in a panel with a horizontal padding of one: across the
+// row, like the commit list, see `selected_style`; and a bar in
 // that padding, quieter while the list doesn't have the focus.
 pub fn mark_selected_row(buf: &mut Buffer, inner: Rect, y: u16, focused: bool, theme: &ColorTheme) {
     if y < inner.top() || y >= inner.bottom() {
         return;
     }
     let row = Rect::new(inner.x, y, inner.width, 1);
-    buf.set_style(row, Style::default().bg(theme.list_selected_bg));
+    buf.set_style(row, selected_style(theme));
     if inner.x > 0 {
         mark_selected_bar(buf, inner.x - 1, y, focused, theme);
     }

@@ -1173,8 +1173,8 @@ mod tests {
     use crate::{
         color::ColorTheme,
         test_support::ui::{
-            assert_guides_keep_color, assert_only_bg_changed, assert_row_bg, find_row, panel_row,
-            test_ctx,
+            assert_guides_keep_color, assert_row_bg, assert_selected_keeps_text, find_row,
+            panel_row, test_ctx,
         },
     };
 
@@ -1224,7 +1224,7 @@ mod tests {
             let row = panel_row(&selected, "Refs", y, 1);
             // the background across the row, focused or not; the text as it was
             assert_row_bg(&selected, row, theme.list_selected_bg);
-            assert_only_bg_changed(&plain, &selected, row);
+            assert_selected_keeps_text(&plain, &selected, row);
             assert_guides_keep_color(&selected, row, &theme);
         }
 

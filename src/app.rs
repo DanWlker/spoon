@@ -1807,12 +1807,21 @@ impl App<'_> {
         let page = |app: &Self| app.shell.overlay.is_none();
         let page_or_window =
             |app: &Self| matches!(app.shell.overlay, None | Some(Overlay::File(_)));
+        // the status bar of a page shows only the main keys, the others are in the keys list; a
+        // window has no such list, so it shows them
+        let in_window = |short: &'static str| {
+            move |app: &Self| match app.shell.overlay {
+                None => String::new(),
+                Some(_) => short.into(),
+            }
+        };
         k.add(
             &[KeysToggle],
             "keys",
             "Show/hide the keys of the focused panel",
         )
-        .when(|app| !matches!(app.shell.overlay, Some(Overlay::Help(_))));
+        .when(|app| !matches!(app.shell.overlay, Some(Overlay::Help(_))))
+        .short(in_window("keys"));
         // with no remote, pulling on a detached HEAD or while an operation waits, unlisted but
         // saying so when pressed
         let remote_keys = [
@@ -1839,10 +1848,9 @@ impl App<'_> {
             "Switch between local changes and the commit graph",
         )
         .when(page);
-        k.add(&[Refresh], "refresh", "Refresh").when(page);
-        k.add(
+        k.quiet(&[Refresh], "Refresh").when(page);
+        k.quiet(
             &[CommandLog],
-            "log",
             "Show the git commands run that changed the repository, with their output",
         )
         .when(page);
@@ -1857,13 +1865,15 @@ impl App<'_> {
             "wrap",
             "Wrap the long lines of the diffs and file previews, or not",
         )
-        .when(page_or_window);
+        .when(page_or_window)
+        .short(in_window("wrap"));
         k.add(
             &[ToggleWhitespace],
             "whitespace",
             "Leave the changes of whitespace only out of the diffs and the blame, or show them; without them no hunk or line can be staged, discarded or applied",
         )
-        .when(page_or_window);
+        .when(page_or_window)
+        .short(in_window("whitespace"));
         k.quiet(
             &[DismissNotifications],
             "Dismiss the errors and warnings at the top right",

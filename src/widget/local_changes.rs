@@ -1404,7 +1404,7 @@ impl<'a> LocalChangesState<'a> {
         if self.submodule().is_none() {
             return;
         }
-        let diff = local_changes_areas(&self.ctx, area).diff;
+        let diff = local_changes_areas(&self.ctx, area, &self.changes.staged).diff;
         if let Some(submodule) = self.submodule_mut() {
             // the panel's borders and the note line
             submodule.set_list_height(diff.height.saturating_sub(3) as usize);
@@ -2301,7 +2301,7 @@ impl<'a> StatefulWidget for LocalChangesPanel<'a> {
     type State = LocalChangesState<'a>;
 
     fn render(self, area: Rect, buf: &mut Buffer, state: &mut Self::State) {
-        let areas = local_changes_areas(&self.ctx, area);
+        let areas = local_changes_areas(&self.ctx, area, &state.changes.staged);
         self.render_file_section(state, LocalChangesSection::Unstaged, areas.unstaged, buf);
         self.render_file_section(state, LocalChangesSection::Staged, areas.staged, buf);
         if let Beside::Conflict(_) | Beside::ConflictLoading(..) = state.beside {
@@ -2326,7 +2326,12 @@ struct LocalChangesAreas {
     commit: Rect,
 }
 
-fn local_changes_areas(ctx: &AppContext, area: Rect) -> LocalChangesAreas {
+// With nothing staged, the staged files are a box of one row, the unstaged ones taking the room.
+fn local_changes_areas(
+    ctx: &AppContext,
+    area: Rect,
+    staged: &[LocalChangeFile],
+) -> LocalChangesAreas {
     let mut layout = ctx.layout.borrow_mut();
     // each keeps some room
     let files_width = fit_size(
@@ -2345,17 +2350,23 @@ fn local_changes_areas(ctx: &AppContext, area: Rect) -> LocalChangesAreas {
     );
     let [diff_area, commit_area] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(commit_height)]).areas(right_area);
-    let unstaged_height = fit_size(
-        layout.size(Panel::Unstaged, files_area.height / 2),
-        files_area.height,
-        3,
-        3,
-    );
+    let unstaged_height = match staged.is_empty() {
+        true => files_area.height.saturating_sub(3),
+        false => fit_size(
+            layout.size(Panel::Unstaged, files_area.height / 2),
+            files_area.height,
+            3,
+            3,
+        ),
+    };
     let [unstaged_area, staged_area] =
         Layout::vertical([Constraint::Length(unstaged_height), Constraint::Min(0)])
             .areas(files_area);
     layout.place(Panel::Files, files_area, Edge::Right);
-    layout.place(Panel::Unstaged, unstaged_area, Edge::Bottom);
+    // no border to move with nothing staged
+    if !staged.is_empty() {
+        layout.place(Panel::Unstaged, unstaged_area, Edge::Bottom);
+    }
     layout.place(Panel::Commit, commit_area, Edge::Top);
     LocalChangesAreas {
         unstaged: unstaged_area,
@@ -3126,12 +3137,50 @@ mod tests {
         Ok(())
     }
 
+    // With nothing staged, the staged files are a box of one row; once something is, half the
+    // height, or what the border was dragged to.
+    #[test]
+    fn test_nothing_staged_is_a_small_box() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::test_support::ui::{find_row, row_text, test_ctx};
+        use ratatui::buffer::Buffer;
+
+        let dir = tempfile::tempdir()?;
+        let git = GitRepository::new(dir.path());
+        git.init();
+        fs::write(dir.path().join("a.txt"), "1\n")?;
+        let repository = Repository::load(dir.path(), SortCommit::Chronological, None)?;
+        let mut state = LocalChangesState::load(&repository);
+        let ctx = test_ctx();
+        let draw = |state: &mut LocalChangesState, area: Rect| {
+            let mut buf = Buffer::empty(area);
+            LocalChangesPanel::new(ctx.clone(), true).render(area, &mut buf, state);
+            buf
+        };
+        let area = Rect::new(0, 0, 90, 16);
+        let buf = draw(&mut state, area);
+        assert_eq!(find_row(&buf, "Staged (0)"), 13);
+        assert!(row_text(&buf, 13).starts_with("╭ [2] Staged (0) ──"));
+        assert!(row_text(&buf, 14).starts_with("│ No changes "));
+        assert!(row_text(&buf, 15).starts_with("╰───"));
+        // at any size
+        for (width, height) in (0..30).flat_map(|w| (0..12).map(move |h| (w, h))) {
+            draw(&mut state, Rect::new(0, 0, width, height));
+        }
+
+        git.add(&["a.txt"]);
+        let repository = Repository::load(dir.path(), SortCommit::Chronological, None)?;
+        let mut state = LocalChangesState::load(&repository);
+        let buf = draw(&mut state, area);
+        assert_eq!(find_row(&buf, "Staged (1)"), 8);
+        Ok(())
+    }
+
     #[test]
     fn test_rows_look_like_the_other_lists() -> Result<(), Box<dyn std::error::Error>> {
         use crate::color::ColorTheme;
         use crate::test_support::ui::{
-            assert_guides_keep_color, assert_only_bg_changed, assert_row_bg, column_of, find_row,
-            panel_row, test_ctx,
+            assert_guides_keep_color, assert_row_bg, assert_selected_keeps_text, column_of,
+            find_row, panel_row, test_ctx,
         };
         use ratatui::buffer::Buffer;
 
@@ -3166,7 +3215,7 @@ mod tests {
             let y = find_row(&selected, "M a.txt");
             let row = panel_row(&selected, "Unstaged", y, 1);
             assert_row_bg(&selected, row, theme.list_selected_bg);
-            assert_only_bg_changed(&plain, &selected, row);
+            assert_selected_keeps_text(&plain, &selected, row);
             assert_guides_keep_color(&selected, row, &theme);
         }
 

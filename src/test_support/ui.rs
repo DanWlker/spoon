@@ -103,13 +103,20 @@ pub fn assert_row_bg(buf: &Buffer, row: Rect, bg: Color) {
     }
 }
 
-// Selecting a row changes only its background: each cell of `row` keeps its text, color and
-// modifiers from `plain`, where the row isn't selected.
-pub fn assert_only_bg_changed(plain: &Buffer, selected: &Buffer, row: Rect) {
+// Selecting a row changes only its background and makes it bold: each cell of `row` keeps its text
+// and color from `plain`, where the row isn't selected.
+pub fn assert_selected_keeps_text(plain: &Buffer, selected: &Buffer, row: Rect) {
     for x in row.left()..row.right() {
         let (a, b) = (&plain[(x, row.y)], &selected[(x, row.y)]);
+        // the lines of a tree and the blanks are as they were
+        let text = a.symbol().chars().all(char::is_alphanumeric);
+        let bold = if text {
+            Modifier::BOLD
+        } else {
+            b.modifier & Modifier::BOLD
+        };
         assert_eq!(
-            (a.symbol(), a.fg, a.modifier),
+            (a.symbol(), a.fg, a.modifier | bold),
             (b.symbol(), b.fg, b.modifier),
             "selecting changed cell {x} of {}",
             row_text(selected, row.y)

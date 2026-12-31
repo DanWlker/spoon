@@ -1383,6 +1383,8 @@ fn changed_rows(diff: &ParsedDiff) -> impl DoubleEndedIterator<Item = usize> + '
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffRowKind {
+    // the blank row before each file but the first
+    Gap,
     File,
     Hunk,
     Context,
@@ -1480,7 +1482,7 @@ impl ParsedDiff {
             match self.rows[i].kind {
                 Context => split.push(SplitRow::Sides(Some(at), Some(at))),
                 Added | Removed => {}
-                File | Hunk | Meta => split.push(SplitRow::Whole(at)),
+                Gap | File | Hunk | Meta => split.push(SplitRow::Whole(at)),
             }
             if !self.rows[i].is_change() {
                 i += 1;
@@ -1558,6 +1560,11 @@ pub fn parse_diff_until(diff: &str, cancel: &Cancel) -> ParsedDiff {
     let mut current: Option<DiffHunk> = None;
     let (mut old, mut new) = (0, 0);
 
+    let push_gap = |rows: &mut Vec<DiffRow>| {
+        if !rows.is_empty() {
+            rows.push(DiffRow::without_numbers(DiffRowKind::Gap, 0..0));
+        }
+    };
     let finish_hunk =
         |current: &mut Option<DiffHunk>, hunks: &mut Vec<DiffHunk>, rows_len: usize| {
             if let Some(mut hunk) = current.take() {
@@ -1583,6 +1590,7 @@ pub fn parse_diff_until(diff: &str, cancel: &Cancel) -> ParsedDiff {
             finish_hunk(&mut current, &mut hunks, rows.len());
             file_start = start;
             if multiple_files {
+                push_gap(&mut rows);
                 let path = start + COMBINED.len()..start + line.len();
                 rows.push(DiffRow::without_numbers(DiffRowKind::File, path));
             }
@@ -1592,6 +1600,7 @@ pub fn parse_diff_until(diff: &str, cancel: &Cancel) -> ParsedDiff {
             finish_hunk(&mut current, &mut hunks, rows.len());
             file_start = start;
             if multiple_files {
+                push_gap(&mut rows);
                 let path = new_path_start(line);
                 // a quoted name without its closing quote
                 let end = start + line.len() - usize::from(line.ends_with('"'));
@@ -2015,7 +2024,7 @@ fn diff_line<'a>(
     let text_color = match row.kind {
         DiffRowKind::Hunk => theme.diff_hunk_fg,
         DiffRowKind::Added | DiffRowKind::Removed | DiffRowKind::Context => theme.fg,
-        DiffRowKind::Meta | DiffRowKind::File => dim,
+        DiffRowKind::Meta | DiffRowKind::File | DiffRowKind::Gap => dim,
     };
     let mut line = Line::from(vec![
         Span::raw(gutter).fg(dim),
@@ -3300,5 +3309,24 @@ diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-x\n+y\n";
                 assert_eq!(wrapped_height(&line, width), made, "{line:?} at {width}");
             }
         }
+    }
+
+    // A blank row parts the files of a diff, of no hunk: staging one leaves it out.
+    #[test]
+    fn test_a_blank_row_parts_the_files() {
+        use DiffRowKind::*;
+        let file = |f: &str| {
+            format!("diff --git a/{f} b/{f}\n--- a/{f}\n+++ b/{f}\n@@ -1 +1 @@\n-a\n+b\n")
+        };
+        let diff = parse_diff(&[file("one"), file("two")].concat());
+        let kinds: Vec<_> = diff.rows.iter().map(|row| row.kind).collect();
+        let expected = [File, Hunk, Removed, Added, Gap, File, Hunk, Removed, Added];
+        assert_eq!(kinds, expected);
+        let hunks: Vec<_> = diff.hunks.iter().map(|hunk| hunk.rows.clone()).collect();
+        assert_eq!(hunks, [1..4, 6..9]);
+        assert_eq!(diff.row_text(&diff.rows[4]), "");
+
+        let one = parse_diff(&file("one"));
+        assert!(one.rows.iter().all(|row| row.kind != Gap));
     }
 }
