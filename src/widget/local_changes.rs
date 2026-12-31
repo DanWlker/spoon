@@ -36,8 +36,8 @@ use crate::{
         diff::{filler, Step, CONVERTED_DIFF},
         diff_pane::{register_diff_keys, DiffPane},
         file_tree::{
-            ancestors, find_next, render_tree, replaced_note, Entry, FileTreeState, Folders, Root,
-            TreeCursor, TreeSelection, TreeView,
+            ancestors, find_next, render_tree, replaced_note, Entry, FileTreeState, Folders,
+            LineCounts, Root, TreeCursor, TreeSelection, TreeView,
         },
         git_dialog::{CommitKind, CommitPreview, GitDialog, StashFile},
         style::{
@@ -142,6 +142,7 @@ struct Section {
     query: TreeQuery,
     // the rows picked with `v`, which actions apply to instead of the cursor
     picked: TreeSelection,
+    counts: LineCounts,
 }
 
 impl Section {
@@ -151,6 +152,7 @@ impl Section {
             tree: FileTreeState::new(tree, Folders::Open, Root::Shown, TreeView::Tree),
             query: TreeQuery::default(),
             picked: TreeSelection::default(),
+            counts: LineCounts::default(),
         }
     }
 }
@@ -339,6 +341,7 @@ impl<'a> LocalChangesState<'a> {
                     tree,
                     query: TreeQuery::default(),
                     picked,
+                    counts: LineCounts::default(),
                 }
             }),
             None => trees.map(Section::new),
@@ -1625,6 +1628,7 @@ impl<'a> LocalChangesState<'a> {
         for (section, tree) in self.sections.iter_mut().zip(trees) {
             // a visual selection goes on from its start, see `FileTreeState::rebuild_rows_keeping`
             section.tree.set_tree(tree);
+            section.counts.outdate();
         }
         self.drop_gone_picks();
         if let (Ok(()), AfterChange::ClearPicks(section)) = (&result, after) {
@@ -1658,6 +1662,23 @@ impl<'a> LocalChangesState<'a> {
             _ => {}
         }
         result
+    }
+
+    // Before drawing: the lines changed in the files of both sections.
+    pub fn load_counts(&mut self, tx: &Sender) {
+        let whitespace = self.ctx.diff_options.get().whitespace;
+        let base = self.draft.amend_base();
+        let of = [DiffOf::Unstaged, DiffOf::Staged { base }];
+        for (section, of) in self.sections.iter_mut().zip(of) {
+            section.counts.load_in_background(tx, whitespace, || {
+                self.repository.local_line_counts_work(of, whitespace)
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_counting(&self) -> bool {
+        self.sections.iter().any(|s| s.counts.is_loading())
     }
 
     // The files of the current section in `row`, which pass the filter.
@@ -2411,7 +2432,12 @@ impl LocalChangesPanel<'_> {
         area: Rect,
         buf: &mut Buffer,
     ) {
-        let Section { tree, picked, .. } = state.section_state(section);
+        let Section {
+            tree,
+            picked,
+            counts,
+            ..
+        } = state.section_state(section);
         let (number, name, files) = match section {
             LocalChangesSection::Unstaged => (1, "Unstaged", &state.changes.unstaged),
             LocalChangesSection::Staged => (2, "Staged", &state.changes.staged),
@@ -2455,6 +2481,7 @@ impl LocalChangesPanel<'_> {
             },
             empty,
             None,
+            Some(counts),
             &self.ctx,
         );
         let total = tree.rows().len();

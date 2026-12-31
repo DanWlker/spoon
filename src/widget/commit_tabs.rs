@@ -31,8 +31,8 @@ use crate::{
         diff_pane::DiffPane,
         file_text::{FileText, LineCursor},
         file_tree::{
-            render_tree, replaced_note, Entry, FileTreeState, Folders, Root, TreeCursor,
-            TreeSelection, TreeView,
+            render_tree, replaced_note, Entry, FileTreeState, Folders, LineCounts, Root,
+            TreeCursor, TreeSelection, TreeView,
         },
         submodule::SubmodulePanel,
         tree_query::SearchDirection,
@@ -210,6 +210,7 @@ pub struct CommitChangesState<'a> {
     // file, and the submodule panel shows the commits between; loaded with the files, see
     // `Repository::changes_work`
     gitlinks: ChangedGitlinks,
+    counts: LineCounts,
 }
 
 impl<'a> CommitChangesState<'a> {
@@ -332,6 +333,7 @@ impl<'a> CommitChangesState<'a> {
             pane: DiffPane::default(),
             submodule: None,
             gitlinks,
+            counts: LineCounts::default(),
         }
     }
 
@@ -360,6 +362,11 @@ impl<'a> CommitChangesState<'a> {
         }
     }
 
+    #[cfg(test)]
+    pub fn is_counting(&self) -> bool {
+        self.counts.is_loading()
+    }
+
     // When its diff or submodule started loading in the background, None when neither does.
     pub fn loading_since(&self) -> Option<Instant> {
         let submodule = self
@@ -372,6 +379,12 @@ impl<'a> CommitChangesState<'a> {
     // Before drawing: starts loading the diff of the selected row on another thread, the screen
     // keeping up with the keys meanwhile, or shows it once loaded.
     pub fn ensure_loaded_in_background(&mut self, tx: &Sender) {
+        let whitespace = self.ctx.diff_options.get().whitespace;
+        self.counts.load_in_background(tx, whitespace, || {
+            let (base, commit) = (self.base.as_ref(), &self.commit_hash);
+            self.repository
+                .commit_line_counts_work(base, commit, whitespace)
+        });
         if let Some(submodule) = &mut self.submodule {
             submodule.poll(&self.ctx);
         }
@@ -1244,6 +1257,7 @@ impl CommitTab {
             cursor,
             empty,
             None,
+            Some(&state.counts),
             &self.ctx,
         );
         let thumb = render_tree_scrollbar(buf, tree_area, &state.tree, offset, tree_focused, theme);
@@ -1298,6 +1312,7 @@ impl CommitTab {
                 |path| state.picked.contains(path),
                 cursor,
                 empty,
+                None,
                 None,
                 &self.ctx,
             );

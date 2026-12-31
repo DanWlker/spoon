@@ -190,6 +190,98 @@ impl Repository {
     }
 }
 
+// The lines a change adds to a file and removes from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineCount {
+    pub added: usize,
+    pub removed: usize,
+}
+
+impl Repository {
+    // The lines changed in each file of a section of the local changes, as work to run on another
+    // thread: git compares the content of every file, which takes a while with many. What git
+    // doesn't track has none.
+    pub fn local_line_counts_work(
+        &self,
+        of: DiffOf,
+        whitespace: Whitespace,
+    ) -> impl FnOnce(&Cancel) -> FxHashMap<String, LineCount> + Send + 'static {
+        let mut args = vec![];
+        if let DiffOf::Staged { base } = of {
+            args.extend(["--cached", "-M"]);
+            args.extend(base);
+        }
+        line_counts_work(&self.path, &args, whitespace)
+    }
+
+    // The lines changed in each file from `base` to the commit, see `changes_work`.
+    pub fn commit_line_counts_work(
+        &self,
+        base: Option<&CommitHash>,
+        commit_hash: &CommitHash,
+        whitespace: Whitespace,
+    ) -> impl FnOnce(&Cancel) -> FxHashMap<String, LineCount> + Send + 'static {
+        let base = match base {
+            Some(base) => Some(base.as_str().to_string()),
+            None => self.commit_base(commit_hash),
+        };
+        let work = base.map(|base| {
+            line_counts_work(&self.path, &["-M", &base, commit_hash.as_str()], whitespace)
+        });
+        move |cancel| work.map(|work| work(cancel)).unwrap_or_default()
+    }
+}
+
+fn line_counts_work(
+    path: &Path,
+    of: &[&str],
+    whitespace: Whitespace,
+) -> impl FnOnce(&Cancel) -> FxHashMap<String, LineCount> + Send + 'static {
+    // like `PATCH_DIFF_ARGS`; a submodule has no lines of its own
+    let mut args = vec!["-c", "diff.autoRefreshIndex=false", "diff"];
+    args.extend(["--numstat", "-z", "--no-ext-diff", "--ignore-submodules"]);
+    args.extend(whitespace.arg());
+    args.extend(of);
+    args.push("--");
+    let args: Vec<String> = args.into_iter().map(String::from).collect();
+    let path = path.to_path_buf();
+    move |cancel| {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        git_output_bytes_until(&path, &args, cancel)
+            .map(|out| parse_numstat(&out))
+            .unwrap_or_default()
+    }
+}
+
+// `git diff --numstat -z` output: "<added>\t<removed>\t<path>", the path empty for a rename, its two
+// paths following. Binary files, "-" for both, and those with no line changed, like a mode, are
+// left out, and the conflicted ones, listed twice: compared to our side, with the markers.
+fn parse_numstat(bytes: &[u8]) -> FxHashMap<String, LineCount> {
+    let mut counts: FxHashMap<String, Option<LineCount>> = FxHashMap::default();
+    let mut tokens = bytes.split(|b| *b == 0);
+    while let Some(entry) = tokens.next().filter(|entry| !entry.is_empty()) {
+        let mut parts = entry.splitn(3, |b| *b == b'\t');
+        let mut number = || std::str::from_utf8(parts.next()?).ok()?.parse().ok();
+        let (added, removed) = (number(), number());
+        let mut path = parts.next().unwrap_or_default();
+        if path.is_empty() {
+            path = tokens.nth(1).unwrap_or_default();
+        }
+        let count = added
+            .zip(removed)
+            .map(|(added, removed)| LineCount { added, removed })
+            .filter(|count| count.added + count.removed > 0);
+        counts
+            .entry(text_from_git(path))
+            .and_modify(|twice| *twice = None)
+            .or_insert(count);
+    }
+    let counts = counts.into_iter();
+    counts
+        .filter_map(|(path, count)| Some((path, count?)))
+        .collect()
+}
+
 impl WorkTree {
     // Applies `patch`, a diff produced by `local_change_diff`, to the index: forward stages it,
     // in reverse unstages it.
@@ -699,5 +791,72 @@ mod command_line_tests {
             .collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         assert_eq!(converted.of(&names).len(), names.len());
+    }
+
+    // The lines changed by file: a rename under its new name, none for a binary file, a mode or a
+    // conflict, which git lists twice.
+    #[test]
+    fn test_line_counts_of_every_kind_of_change() {
+        use crate::test_support::git::{git, GitRepository};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        GitRepository::new(path).init();
+        let lines = |n: usize| (0..n).map(|i| format!("line {i}\n")).collect::<String>();
+        let write = |name: &str, text: &str| std::fs::write(path.join(name), text).unwrap();
+        write("tab\there é", &lines(3));
+        write("moved", &lines(9));
+        write("binary", "a\0b");
+        write("spaces", "a\n");
+        write("both", "a\n");
+        git(path, &["add", "."]);
+        git(path, &["commit", "-q", "-m", "first"]);
+        git(path, &["checkout", "-q", "-b", "side"]);
+        write("both", "side\n");
+        git(path, &["commit", "-q", "-a", "-m", "side"]);
+        git(path, &["checkout", "-q", "-"]);
+        write("both", "ours\n");
+        git(path, &["commit", "-q", "-a", "-m", "ours"]);
+        std::process::Command::new("git")
+            .args(["merge", "-q", "side"])
+            .current_dir(path)
+            .output()
+            .unwrap();
+        write("tab\there é", &lines(5));
+        write("binary", "a\0c");
+        write("spaces", " a\n");
+        git(path, &["mv", "moved", "new"]);
+        write("new", &lines(8));
+        git(path, &["add", "new"]);
+        write("untracked", "a\n");
+
+        let load = || Repository::load(path, crate::git::SortCommit::Chronological, None).unwrap();
+        let repository = load();
+        let cancel = Cancel::default();
+        let sorted = |counts: FxHashMap<String, LineCount>| {
+            let counts = counts.into_iter();
+            let mut counts: Vec<_> = counts.map(|(p, c)| (p, c.added, c.removed)).collect();
+            counts.sort();
+            counts
+        };
+        let local =
+            |of, whitespace| sorted(repository.local_line_counts_work(of, whitespace)(&cancel));
+        let tab = ("tab\there é".to_string(), 2, 0);
+        let spaces = ("spaces".to_string(), 1, 1);
+        assert_eq!(
+            local(DiffOf::Unstaged, Whitespace::Shown),
+            [spaces, tab.clone()]
+        );
+        assert_eq!(local(DiffOf::Unstaged, Whitespace::Ignored), [tab]);
+        let staged = local(DiffOf::Staged { base: None }, Whitespace::Shown);
+        assert_eq!(staged, [("new".to_string(), 0, 1)]);
+
+        // a commit's, a root one's too
+        let commit = |rev: &str| {
+            let hash = CommitHash::from(git_output(path, &["rev-parse", rev]).unwrap().trim());
+            let work = repository.commit_line_counts_work(None, &hash, Whitespace::Shown);
+            sorted(work(&cancel))
+        };
+        assert_eq!(commit("HEAD"), [("both".to_string(), 1, 1)]);
+        assert_eq!(commit("HEAD^").len(), 4);
     }
 }

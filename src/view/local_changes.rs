@@ -63,7 +63,7 @@ impl<'a> LocalChangesView<'a> {
 
     #[cfg(test)]
     pub fn is_loading(&self) -> bool {
-        self.local_changes_state.is_diff_loading()
+        self.local_changes_state.is_diff_loading() || self.local_changes_state.is_counting()
     }
 
     pub fn is_files_loading(&self) -> bool {
@@ -80,6 +80,7 @@ impl<'a> LocalChangesView<'a> {
     pub fn load_in_background(&mut self) {
         self.local_changes_state
             .load_stale_diff_in_background(&self.tx);
+        self.local_changes_state.load_counts(&self.tx);
     }
 
     // Loads the diff again, once the diffs are shown otherwise.

@@ -11,10 +11,13 @@ use ratatui::{
 };
 
 pub use crate::git::Entry;
+use crate::git::{LineCount, Whitespace};
 use crate::path_tree::{tree_path, FileTree, FileTreeRow, RowKind, ROOT_PATH};
 use crate::{
+    background::{Cancel, Job},
     color::ColorTheme,
     context::AppContext,
+    event::Sender,
     keybind::UserEvent,
     layout::{RowMap, Target},
     pointer::OnPicks,
@@ -790,9 +793,66 @@ pub enum TreeCursor {
     Bright,
 }
 
+// The lines changed in each file of a tree, by its path: loaded on another thread after the files,
+// those before shown meanwhile.
+#[derive(Debug, Default)]
+pub struct LineCounts {
+    shown: FxHashMap<String, LineCount>,
+    // what they were loaded for, None when they are to load
+    loaded_for: Option<Whitespace>,
+    loading: Option<Job<FxHashMap<String, LineCount>>>,
+}
+
+impl LineCounts {
+    // The files changed.
+    pub fn outdate(&mut self) {
+        self.loaded_for = None;
+    }
+
+    // Before drawing: starts the `work` making them when they are out of date, or shows them once
+    // loaded.
+    pub fn load_in_background<W>(
+        &mut self,
+        tx: &Sender,
+        whitespace: Whitespace,
+        work: impl FnOnce() -> W,
+    ) where
+        W: FnOnce(&Cancel) -> FxHashMap<String, LineCount> + Send + 'static,
+    {
+        if self.loaded_for != Some(whitespace) {
+            self.loaded_for = Some(whitespace);
+            self.loading = Some(Job::read(tx.clone(), work()));
+        }
+        if let Some(counts) = self.loading.as_ref().and_then(Job::try_take) {
+            self.shown = counts;
+            self.loading = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_loading(&self) -> bool {
+        self.loading.is_some()
+    }
+
+    // Those of the file, like " +12 -3"; none without any.
+    fn spans(&self, path: &str, theme: &ColorTheme) -> Vec<Span<'static>> {
+        let Some(LineCount { added, removed }) = self.shown.get(path) else {
+            return vec![];
+        };
+        [
+            (added, '+', theme.status_success_fg),
+            (removed, '-', theme.status_error_fg),
+        ]
+        .into_iter()
+        .filter(|(lines, ..)| **lines > 0)
+        .map(|(lines, sign, color)| Span::raw(format!(" {sign}{lines}")).fg(color))
+        .collect()
+    }
+}
+
 // Draws the rows of `tree` in `area`, like every file tree: the directories open or closed, the
 // files with their change letter from `symbol` (by their index) when they have one, what the
-// filter matched highlighted; the `picked` rows and, unless the `cursor` is hidden, the selected one
+// filter matched highlighted, then their `counts` where both fit; the `picked` rows and, unless the `cursor` is hidden, the selected one
 // highlighted across the row, the lines of the tree keeping their color; `empty` when there is
 // no row. Returns the first row shown, for the scrollbar.
 #[expect(clippy::too_many_arguments)]
@@ -806,6 +866,7 @@ pub fn render_tree(
     cursor: TreeCursor,
     empty: &str,
     checks: Option<&CheckedFiles>,
+    counts: Option<&LineCounts>,
     ctx: &AppContext,
 ) -> usize {
     let theme = &ctx.color_theme;
@@ -877,6 +938,12 @@ pub fn render_tree(
                 options,
                 theme,
             ));
+            let counts = counts.map_or(vec![], |counts| counts.spans(&row.path, theme));
+            let width = |spans: &[Span]| spans.iter().map(Span::width).sum::<usize>();
+            // the name rather than how much it changed
+            if width(&spans) + width(&counts) <= area.width.into() {
+                spans.extend(counts);
+            }
             Line::from(spans)
         })
         .collect();
@@ -1293,6 +1360,7 @@ mod tests {
             TreeCursor::Hidden,
             "",
             None,
+            None,
             &ctx,
         );
         let x = (0..20).find(|&x| buf[(x, 0)].symbol() == "a").unwrap();
@@ -1323,6 +1391,7 @@ mod tests {
                 |_| false,
                 TreeCursor::Hidden,
                 "",
+                None,
                 None,
                 &ctx,
             );
@@ -1400,6 +1469,7 @@ mod tests {
             cursor,
             "",
             None,
+            None,
             &ctx,
         );
         buf
@@ -1467,6 +1537,7 @@ mod tests {
                     |_| false,
                     TreeCursor::Bright,
                     "",
+                    None,
                     None,
                     &ctx,
                 );

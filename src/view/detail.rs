@@ -1215,6 +1215,7 @@ impl<'a> DetailView<'a> {
     pub fn is_loading(&self) -> bool {
         self.loading.is_some()
             || self.changes_state.loading_since().is_some()
+            || self.changes_state.is_counting()
             || self.files_state.loading_since().is_some()
     }
 

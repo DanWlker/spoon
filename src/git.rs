@@ -27,7 +27,7 @@ pub use conflict::{
 };
 pub use diff::{
     ChangedGitlinks, CommitChanges, ConvertedPaths, DiffOf, DiffOptions, DiffWork, FileChange,
-    PatchDirection, Whitespace,
+    LineCount, PatchDirection, Whitespace,
 };
 pub use history::{Blame, CommitTree, FileBlameResult, FileHistoryResult, FileRevision};
 use load::parse_iso_date;

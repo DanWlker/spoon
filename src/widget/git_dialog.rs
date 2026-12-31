@@ -3962,6 +3962,7 @@ impl Widget for GitDialogWidget<'_> {
                 tree_cursor,
                 "No files",
                 Some(&files.checked),
+                None,
                 self.ctx,
             );
             // the popup takes no drag, the wheel scrolls it

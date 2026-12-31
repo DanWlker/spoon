@@ -5112,6 +5112,43 @@ fn test_click_on_the_message_box_types_in_it() {
     ]);
 }
 
+// The lines changed show beside each file on both pages, following what is staged, but not where
+// the name takes the room.
+#[test]
+fn test_files_show_the_lines_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path());
+    let long = format!("{}x.txt", "long".repeat(8));
+    std::fs::write(path.join(&long), "a\n").unwrap();
+    git(&path, &["add", "."]);
+    git(&path, &["commit", "-q", "-m", "long"]);
+    std::fs::write(path.join(&long), "b\n").unwrap();
+    std::fs::write(path.join("f.txt"), "changed\nmore\n").unwrap();
+    let launch = Launch {
+        page: StartPage::LocalChanges,
+        ..launch()
+    };
+    let mut harness = Harness::new(&path, launch);
+    let shows = |file: &'static str, times: usize| {
+        screen(move |s| assert_eq!(s.matches(file).count(), times, "{file}\n{s}"))
+    };
+    harness.run(vec![
+        shows("M f.txt +2 -3 ", 1),
+        shows("└ M longlong", 1),
+        shows("longx.txt +", 0),
+        // changed further once staged: in both sections, each its own
+        keys("j space"),
+        shows("M f.txt +2 -3 ", 1),
+        outside(|path| std::fs::write(path.join("f.txt"), "changed\nmore\nyet\n").unwrap()),
+        keys("ctrl-r"),
+        shows("M f.txt +2 -3 ", 1),
+        shows("M f.txt +1 ", 1),
+        // a commit's files
+        keys("tab 2 j enter 4"),
+        shows("M f.txt +1 -1 ", 1),
+    ]);
+}
+
 // The panel filling the window, None when all show.
 fn zoomed(expected: Option<ZoomPanel>) -> Vec<Step> {
     check(move |app| assert_eq!(app.ctx.layout.borrow().zoomed, expected))

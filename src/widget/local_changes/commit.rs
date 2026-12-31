@@ -2,6 +2,7 @@
 // going on with an operation in progress, like a rebase or a merge.
 
 use super::*;
+use crate::color::ColorTheme;
 
 // The commit section's contents, kept across refreshes.
 #[derive(Debug, Default, Clone)]
@@ -545,6 +546,18 @@ impl LocalChangesState<'_> {
     }
 }
 
+// The characters of a commit's summary, warning past the 50 usual, and more past the 72 the tools
+// showing it cut it at; empty without one.
+fn summary_count(summary: &str, theme: &ColorTheme) -> Span<'static> {
+    let (text, color) = match summary.trim().chars().count() {
+        0 => return Span::raw(""),
+        count @ 1..=50 => (format!(" {count} "), theme.muted_fg),
+        count @ 51..=72 => (format!(" {count}/50 "), theme.status_warn_fg),
+        count => (format!(" {count}/72 "), theme.status_error_fg),
+    };
+    Span::raw(text).fg(color)
+}
+
 impl LocalChangesPanel<'_> {
     pub(super) fn render_commit(&self, state: &LocalChangesState, area: Rect, buf: &mut Buffer) {
         let theme = &self.ctx.color_theme;
@@ -668,5 +681,33 @@ impl LocalChangesPanel<'_> {
             }
         }
         divider(divider_area.width as usize, theme).render(divider_area, buf);
+        let count = summary_count(&state.draft.summary.text(), theme);
+        let width = count.width() as u16;
+        // a cell of the line after it
+        if width > 0 && width < divider_area.width {
+            let x = divider_area.right() - width - 1;
+            let at = Rect::new(x, divider_area.y, width, 1).intersection(divider_area);
+            count.render(at, buf);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_summary_count_warns_past_the_usual_lengths() {
+        let theme = ColorTheme::default();
+        let count = |length: usize| {
+            let count = summary_count(&"é".repeat(length), &theme);
+            (count.content.trim().to_string(), count.style.fg)
+        };
+        let (quiet, warn, error) = (theme.muted_fg, theme.status_warn_fg, theme.status_error_fg);
+        assert_eq!(count(0).0, "");
+        assert_eq!(count(50), ("50".into(), Some(quiet)));
+        assert_eq!(count(51), ("51/50".into(), Some(warn)));
+        assert_eq!(count(72), ("72/50".into(), Some(warn)));
+        assert_eq!(count(73), ("73/72".into(), Some(error)));
     }
 }
