@@ -21,8 +21,9 @@ use crate::{
     git::{
         fits_a_command_line, short_hash_len, stash_args, todo_action, AfterTask, BranchStatus,
         CommitHash, Conflict, ConflictWork, FastForward, FileChange, GitArgs, GitCommand, GitTask,
-        Head, LocalChangeFile, MergeConfig, NamedRef, Operation, PullType, PushCommits, PushTo,
-        RemoteBranch, RemoteInfo, StagedRisks, Stash, FORCE, MAX_CONFLICT_STEPS, SHOWN_COMMITS,
+        Head, LineCount, LocalChangeFile, MergeConfig, NamedRef, Operation, PullType, PushCommits,
+        PushTo, RemoteBranch, RemoteInfo, StagedRisks, Stash, FORCE, MAX_CONFLICT_STEPS,
+        SHOWN_COMMITS,
     },
     keybind::UserEvent,
     keys::{register_moving_keys, KeyList, Keys},
@@ -30,7 +31,8 @@ use crate::{
     search::{SearchKind, SearchOptions},
     widget::{
         file_tree::{
-            render_tree, CheckedFiles, FileTreeState, Folders, Root, TreeCursor, TreeView,
+            count_spans, render_tree, CheckedFiles, FileTreeState, Folders, Root, TreeCursor,
+            TreeView,
         },
         style::{
             change_span, check_mark, choice_arrows, focused_title, no_choice_arrows, panel_title,
@@ -336,7 +338,12 @@ enum DialogKind {
         commits: Vec<DialogCommit>,
         to: Pick,
     },
-    // a command made beforehand, like discarding changes, and what it loses
+    // the files whose changes `task` discards, with the lines changed; none for lines of a diff
+    Discard {
+        task: Box<GitTask>,
+        files: Vec<(LocalChangeFile, Option<LineCount>)>,
+    },
+    // a command made beforehand, like aborting a rebase, and what it loses
     Prepared {
         task: Box<GitTask>,
         warning: &'static str,
@@ -962,12 +969,14 @@ impl GitDialog {
     }
 
     // Discards changes on the local changes page, with `task` made from what is selected.
-    // `intro` says what is discarded.
-    pub fn discard(intro: Vec<String>, task: GitTask) -> Self {
-        let kind = DialogKind::Prepared {
-            task: Box::new(task),
-            warning: "The changes are lost.",
-        };
+    // `intro` says what is discarded, over the `files` with the lines changed in each.
+    pub fn discard(
+        intro: Vec<String>,
+        files: Vec<(LocalChangeFile, Option<LineCount>)>,
+        task: GitTask,
+    ) -> Self {
+        let task = Box::new(task);
+        let kind = DialogKind::Discard { task, files };
         Self::with(" Discard changes ", "discard", intro, kind, Form::default())
     }
 
@@ -3321,7 +3330,7 @@ impl GitDialog {
             )),
             K::CreateTag { at, name, message } => self.create_tag_command(at, *name, *message),
             K::DeleteTags { names, remote } => self.delete_tags_command(names, remote),
-            K::Prepared { task, .. } => Ok(*task.clone()),
+            K::Discard { task, .. } | K::Prepared { task, .. } => Ok(*task.clone()),
             K::Commit {
                 task, no_verify, ..
             } => {
@@ -3375,8 +3384,9 @@ impl GitDialog {
             }
             K::Push { fields, .. } => self.checked(fields.force),
             K::DeleteBranches { .. } => self.warning().is_some(),
-            // discarding, aborting and skipping
-            K::Prepared { .. }
+            K::Discard { .. }
+            // aborting and skipping
+            | K::Prepared { .. }
             | K::PushOver { .. }
             | K::ResetFile { .. }
             | K::Drop { .. }
@@ -3467,6 +3477,7 @@ impl GitDialog {
                 }
                 _ => None,
             },
+            DialogKind::Discard { .. } => Some("The changes are lost."),
             DialogKind::Prepared { warning, .. } => Some(*warning),
             DialogKind::Commit { preview, risks, .. } => {
                 let rewrites = preview.kind.amends();
@@ -3511,18 +3522,23 @@ impl GitDialog {
                 None => return String::new(),
             };
             // the paths of a command on many files are cut, for the popup to stay short; wrapping
-            // them all took long, each frame
-            const SHOWN_ARGS: usize = 20;
+            // them all took long, each frame; fewer when the files are listed above
+            let shown_args = match self.kind {
+                DialogKind::Discard { .. } => 6,
+                _ => 20,
+            };
             let git = |args: &GitArgs| {
                 let argv = std::iter::once(args.command.name())
                     .chain(args.args.iter().map(String::as_str));
                 let mut shown: Vec<_> = argv
-                    .take(SHOWN_ARGS)
+                    .take(shown_args)
+                    // paths are taken as they are, which goes without saying
+                    .map(|a| a.strip_prefix(":(literal)").unwrap_or(a))
                     .map(|a| shorten_hash(a).into_owned())
                     .collect();
                 let count = args.args.len() + 1;
-                if count > SHOWN_ARGS {
-                    shown.push(format!("… ({} more)", count - SHOWN_ARGS));
+                if count > shown_args {
+                    shown.push(format!("… ({} more)", count - shown_args));
                 }
                 format!("git {}", shown.join(" "))
             };
@@ -3683,20 +3699,33 @@ fn commit_preview_lines(preview: &CommitPreview, theme: &ColorTheme) -> Vec<Line
         },
         dim,
     ));
-    for file in preview.files.iter().take(COMMIT_PREVIEW_LINES) {
-        lines.push(Line::from(vec![
+    let files = preview.files.iter().map(|file| (file, None));
+    lines.extend(file_lines(files, MAX_CONTENT_WIDTH, theme));
+    lines
+}
+
+// The first files with the lines changed in each, where both fit in `width`, and how many more.
+fn file_lines<'f>(
+    files: impl ExactSizeIterator<Item = (&'f LocalChangeFile, Option<LineCount>)>,
+    width: usize,
+    theme: &ColorTheme,
+) -> Vec<Line<'static>> {
+    let more = files.len().saturating_sub(COMMIT_PREVIEW_LINES);
+    let line = |(file, count): (&LocalChangeFile, Option<LineCount>)| {
+        let mut line = Line::from(vec![
             Span::raw("  "),
             change_span(file.status.symbol(), theme),
             Span::raw(format!(" {}", tabs_shown(&file.path))).fg(theme.fg),
-        ]));
-    }
-    if let Some(more) = preview
-        .files
-        .len()
-        .checked_sub(COMMIT_PREVIEW_LINES)
-        .filter(|n| *n > 0)
-    {
-        lines.push(Line::styled(format!("  … and {more} more"), dim));
+        ]);
+        let counts = count_spans(count, theme);
+        if line.width() + counts.iter().map(Span::width).sum::<usize>() <= width {
+            line.spans.extend(counts);
+        }
+        line
+    };
+    let mut lines: Vec<Line> = files.take(COMMIT_PREVIEW_LINES).map(line).collect();
+    if more > 0 {
+        lines.push(Line::raw(format!("  … and {more} more")).fg(theme.muted_fg));
     }
     lines
 }
@@ -3770,6 +3799,15 @@ impl Widget for GitDialogWidget<'_> {
                 });
             }
             lines.push(Line::raw(""));
+        }
+        if let DialogKind::Discard { files, .. } = &dialog.kind {
+            if !files.is_empty() {
+                // the popup's borders and padding
+                let width = MAX_CONTENT_WIDTH.min(area.width.saturating_sub(4).into());
+                let files = files.iter().map(|(file, count)| (file, *count));
+                lines.extend(file_lines(files, width, theme));
+                lines.push(Line::raw(""));
+            }
         }
         let mut cursor = None;
         let impossible = dialog.impossible().map(|(field, _)| field);

@@ -1129,6 +1129,37 @@ fn test_nothing_staged_says_how_to_stage() {
     commit("Nothing staged to commit, stage a file with space");
 }
 
+// The popup discarding files lists them with the lines changed in each, the first ones only; one
+// discarding lines of the diff lists none.
+#[test]
+fn test_discard_lists_the_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path());
+    std::fs::write(path.join("f.txt"), "z\nz\n").unwrap();
+    std::fs::write(path.join("new.txt"), "n\n").unwrap();
+    let launch = || Launch {
+        page: StartPage::LocalChanges,
+        ..launch()
+    };
+    let shows = |text: &'static str| screen(move |s| assert!(s.contains(text), "{text}\n{s}"));
+    let lacks = |text: &'static str| screen(move |s| assert!(!s.contains(text), "{text}\n{s}"));
+    Harness::new(&path, launch()).run(vec![
+        shows("M f.txt +2 -3"),
+        keys("d"),
+        shows("│   M f.txt +2 -3  "),
+        shows("│   ? new.txt  "),
+        shows("git restore --quiet -- f.txt; git clean"),
+        lacks("more"),
+        keys("esc j enter d"),
+        shows("Discard the unstaged hunk of f.txt"),
+        lacks("│   M f.txt"),
+    ]);
+    for i in 0..8 {
+        std::fs::write(path.join(format!("new{i}.txt")), "n\n").unwrap();
+    }
+    Harness::new(&path, launch()).run(vec![keys("d"), shows("│   … and 4 more  ")]);
+}
+
 // A popup losing work with what is chosen is red, its border and its button.
 #[test]
 fn test_popups_losing_work_are_red() {

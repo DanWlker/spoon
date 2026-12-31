@@ -834,20 +834,25 @@ impl LineCounts {
         self.loading.is_some()
     }
 
-    // Those of the file, like " +12 -3"; none without any.
-    fn spans(&self, path: &str, theme: &ColorTheme) -> Vec<Span<'static>> {
-        let Some(LineCount { added, removed }) = self.shown.get(path) else {
-            return vec![];
-        };
-        [
-            (added, '+', theme.status_success_fg),
-            (removed, '-', theme.status_error_fg),
-        ]
-        .into_iter()
-        .filter(|(lines, ..)| **lines > 0)
-        .map(|(lines, sign, color)| Span::raw(format!(" {sign}{lines}")).fg(color))
-        .collect()
+    // Those of the file, as shown.
+    pub fn of(&self, path: &str) -> Option<LineCount> {
+        self.shown.get(path).copied()
     }
+}
+
+// The lines changed after a file's name, like " +12 -3"; none without any.
+pub fn count_spans(count: Option<LineCount>, theme: &ColorTheme) -> Vec<Span<'static>> {
+    let Some(LineCount { added, removed }) = count else {
+        return vec![];
+    };
+    [
+        (added, '+', theme.status_success_fg),
+        (removed, '-', theme.status_error_fg),
+    ]
+    .into_iter()
+    .filter(|(lines, ..)| *lines > 0)
+    .map(|(lines, sign, color)| Span::raw(format!(" {sign}{lines}")).fg(color))
+    .collect()
 }
 
 // Draws the rows of `tree` in `area`, like every file tree: the directories open or closed, the
@@ -938,7 +943,7 @@ pub fn render_tree(
                 options,
                 theme,
             ));
-            let counts = counts.map_or(vec![], |counts| counts.spans(&row.path, theme));
+            let counts = count_spans(counts.and_then(|counts| counts.of(&row.path)), theme);
             let width = |spans: &[Span]| spans.iter().map(Span::width).sum::<usize>();
             // the name rather than how much it changed
             if width(&spans) + width(&counts) <= area.width.into() {

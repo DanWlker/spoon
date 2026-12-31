@@ -744,7 +744,14 @@ impl<'a> LocalChangesState<'a> {
                 ),
             }));
         }
-        let dialog = GitDialog::discard(intro, task);
+        // in the diff, the lines discarded are those selected in it
+        let files = match self.is_diff_focused() {
+            true => vec![],
+            false => self.target_files(),
+        };
+        let counts = &self.sections[self.section as usize].counts;
+        let files = files.into_iter().map(|f| (f.clone(), counts.of(&f.path)));
+        let dialog = GitDialog::discard(intro, files.collect(), task);
         self.request = Some(Request::Dialog(dialog));
         Ok(())
     }
