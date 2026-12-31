@@ -9,12 +9,15 @@ use crate::widget::{
     commit_tabs::DetailTab,
     git_dialog::DialogHit,
     local_changes::{CommitField, ConflictItem},
+    ref_list::RefSection,
 };
 
 // What a click can focus, as drawn in the last frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     Sidebar,
+    // a tab title of the sidebar
+    RefsTab(RefSection),
     Commits,
     // a tab title of the details
     DetailTab(DetailTab),

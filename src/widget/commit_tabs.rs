@@ -5,8 +5,8 @@ use rustc_hash::FxHashSet;
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Layout, Rect},
-    style::{Style, Stylize},
-    text::{Line, Span},
+    style::Style,
+    text::Line,
     widgets::{Block, Borders, Padding, Paragraph, Widget},
 };
 
@@ -23,7 +23,7 @@ use crate::{
     pointer::OnPicks,
     search::{SearchOptions, SearchOutcome},
     widget::style::{
-        focused_title, placeholder, render_scrollbar, title_notes, tree_panel_width,
+        placeholder, render_scrollbar, tabs_title, title_notes, tree_panel_width,
         warned_panel_title,
     },
     widget::{
@@ -39,8 +39,7 @@ use crate::{
     },
 };
 
-// The tabs of the commit detail section, switched with the panel numbers 3 to 5 (2 is the commit
-// list).
+// The tabs of the commit detail section, switched with ] and [.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum DetailTab {
     #[default]
@@ -56,10 +55,6 @@ impl DetailTab {
     pub fn cycle(self, toward: Toward) -> Self {
         let i = Self::ALL.iter().position(|t| *t == self);
         Self::ALL[toward.around(i, Self::ALL.len())]
-    }
-
-    pub fn from_number(n: usize) -> Option<Self> {
-        Self::ALL.get(n.checked_sub(3)?).copied()
     }
 
     fn title(self) -> &'static str {
@@ -85,32 +80,12 @@ pub fn render_tab_titles(
     area: Rect,
     buf: &mut Buffer,
 ) -> Vec<(DetailTab, Rect)> {
-    let mut spans: Vec<Span> = DetailTab::ALL
-        .iter()
-        .enumerate()
-        .map(|(i, tab)| {
-            let title = format!(" [{}] {} ", i + 3, tab.title());
-            if *tab == current && focused {
-                focused_title(title, theme)
-            } else if *tab == current {
-                Span::raw(title).fg(theme.fg)
-            } else {
-                Span::raw(title).fg(theme.muted_fg)
-            }
-        })
-        .collect();
-    spans.extend(title_notes(warnings, notes, theme));
+    let tabs = DetailTab::ALL.map(|tab| (tab, tab.title()));
+    let (mut title, areas) = tabs_title(3, tabs, current, focused, theme, area);
+    title.spans.extend(title_notes(warnings, notes, theme));
     let area = Rect::new(area.x + 1, area.y, area.width.saturating_sub(1), 1);
-    let mut x = area.x;
-    let titles = DetailTab::ALL.iter().zip(&spans).map(|(tab, span)| {
-        let width = span.width() as u16;
-        let title = Rect::new(x, area.y, width, 1).intersection(area);
-        x = x.saturating_add(width);
-        (*tab, title)
-    });
-    let titles = titles.collect();
-    Line::from(spans).render(area, buf);
-    titles
+    title.render(area, buf);
+    areas
 }
 
 // Draws the title of a comparison of two commits over the top border of the detail section.
@@ -1431,7 +1406,7 @@ mod tests {
         git::SortCommit,
         path_tree::ROOT_PATH,
         test_support::git::{git, GitRepository},
-        test_support::ui::test_ctx,
+        test_support::ui::{column_of, test_ctx},
     };
 
     // An empty root commit has no files to list: it said "No matches" with nothing filtered.
@@ -1756,11 +1731,10 @@ mod tests {
                 area,
                 &mut buf,
             );
-            let row: String = (0..area.width).map(|x| buf[(x, 0)].symbol()).collect();
-            let x = row.find("[4] Changes").unwrap() as u16;
+            let x = column_of(&buf, 0, "Changes");
             // the same title drawn like the other panels'
             let mut expected = Buffer::empty(area);
-            crate::widget::style::panel_title("[4] Changes", [], focused, &theme)
+            crate::widget::style::panel_title("Changes", [], focused, &theme)
                 .render(area, &mut expected);
             assert_eq!(buf[(x, 0)], expected[(1, 0)], "focused: {focused}");
         }

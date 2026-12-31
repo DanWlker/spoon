@@ -46,13 +46,11 @@ resize_down = ["alt-down", "alt-j"]
 keys_toggle = ["shift-h"]
 
 # focus the panels of a page: the refs sidebar is [1] on the graph, the local changes page uses [1]-[3]
-# for the unstaged/staged files and the commit message, and the commit details add [3]-[5] for the
-# info/changes/files tabs (the commit list is [2])
+# for the unstaged/staged files and the commit message, the commit list is [2] and the commit
+# details [3]
 focus_panel_1 = ["1"]
 focus_panel_2 = ["2"]
 focus_panel_3 = ["3"]
-focus_panel_4 = ["4"]
-focus_panel_5 = ["5"]
 
 # the main action on what is selected, like lazygit's: stage/unstage the file, directory, hunk or
 # line in local changes, apply the hunk or line of a commit's diff to the working tree, check out

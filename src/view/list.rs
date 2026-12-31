@@ -137,14 +137,9 @@ impl<'a> ListView<'a> {
                     self.tx.send(AppEvent::OpenDialog(Box::new(dialog)));
                 }
             }
-            UserEvent::Confirm => {
+            // the panel of the details, opened right away
+            UserEvent::Confirm | UserEvent::FocusPanel(3) => {
                 self.tx.send(AppEvent::OpenDetail(DetailTab::Info));
-            }
-            UserEvent::FocusPanel(n) => {
-                // the panels of the details, opened right away
-                if let Some(tab) = DetailTab::from_number(n) {
-                    self.tx.send(AppEvent::OpenDetail(tab));
-                }
             }
             _ => {}
         }
@@ -489,10 +484,7 @@ pub fn register_commit_list_keys<T: ?Sized>(
             vec![NavigateLeft, NavigateRight],
             "Fold/unfold the selected merge commit",
         ),
-        (
-            vec![FocusPanel(3), FocusPanel(4), FocusPanel(5)],
-            "Show the info/changes/files of the commit",
-        ),
+        (vec![FocusPanel(3)], "Show the details of the commit"),
     ];
     for (events, long) in quiet {
         k.quiet(&events, long).when(works(events[0]));

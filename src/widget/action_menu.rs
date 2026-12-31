@@ -82,6 +82,8 @@ pub fn left_out_of_menu(event: UserEvent) -> bool {
             event,
             NextTab
                 | PreviousTab
+                | NextSection
+                | PreviousSection
                 | OlderCommit
                 | NewerCommit
                 | GoToParent

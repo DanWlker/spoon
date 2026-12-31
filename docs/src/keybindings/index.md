@@ -111,7 +111,7 @@ Git cannot ask for a password or passphrase meanwhile, so use a credential helpe
 | <kbd>Left/Right</kbd> <kbd>h/l</kbd> | Fold/Unfold the selected merge commit              | `navigate_left` `navigate_right`             |
 | <kbd>[</kbd> <kbd>]</kbd>            | Go to the parent/child of the selected commit; a popup asks which one when there are several, <kbd>[</kbd> again taking the first | `go_to_parent` `go_to_child` |
 | <kbd>Enter</kbd>                     | Show commit details<br>Apply search (if searching) | `confirm`                                    |
-| <kbd>3</kbd> <kbd>4</kbd> <kbd>5</kbd> | Show commit details on the info / changes / files tab | `focus_panel_3` `focus_panel_4` `focus_panel_5` |
+| <kbd>3</kbd> | Show the commit details, on the info tab | `focus_panel_3` |
 | <kbd>v</kbd>                         | Select a range of commits, from the first to the selected one; move to extend it (moving back unpicks what it went over; <kbd>v</kbd> <kbd>v</kbd> on a picked one unpicks it), <kbd>v</kbd> again to end it. A new selection adds to the picked ones; <kbd>Esc</kbd> clears them | `toggle_select` |
 | <kbd>D</kbd>                         | Diff the checked out commit with the selected (or picked) one, or the two picked ones | `diff` |
 | <kbd>r</kbd>                         | Rebase the current branch onto the selected commit | `rebase`                                     |
@@ -186,7 +186,7 @@ These keys are bound for the commit graph only: the local changes page uses <kbd
 | <kbd>y</kbd><kbd>y</kbd> <kbd>y</kbd><kbd>f</kbd> | Copy the picked commits' short/full hashes, or the current one; in the changes and files tabs, the relative/absolute paths of the selected files, one per line | `short_copy` `full_copy` |
 | <kbd>i</kbd>                         | Add the selected files and directories to `.gitignore`, in the changes and files tabs | `ignore` |
 | <kbd>2</kbd>                         | Focus the commit list: moving the selection shows the details of each commit, <kbd>Enter</kbd> goes back to the details | `focus_panel_2` |
-| <kbd>3</kbd> <kbd>4</kbd> <kbd>5</kbd> | Show info / changes / files tab | `focus_panel_3` `focus_panel_4` `focus_panel_5` |
+| <kbd>3</kbd> | Focus the details, from the commit list | `focus_panel_3` |
 | <kbd>]</kbd> <kbd>[</kbd>            | Show the next/previous tab, around from files to info, while a tab has the focus | `next_tab` `previous_tab` |
 | <kbd>Right/Left</kbd> <kbd>l/h</kbd> | Expand/Collapse directory (changes and files tabs) | `navigate_right` `navigate_left` |
 | <kbd>`</kbd>                         | Show the files of the changes/files tab in their folders, or as a list of their paths (each tab keeps its own, from one commit to the next and when the details open again) | `toggle_tree_view` |
@@ -291,10 +291,10 @@ While files are picked, <kbd>Space</kbd>, <kbd>d</kbd> and <kbd>s</kbd> apply to
 | Key                                                  | Description      | Corresponding keybind            |
 | ---------------------------------------------------- | ---------------- | -------------------------------- |
 | <kbd>Esc</kbd>                  | Clear the picked refs, then the search, else back to the page | `cancel` |
-| <kbd>/</kbd>                                       | Search the refs by the name shown (a stash by its message), in closed folders and sections too, opening them; <kbd>Ctrl-g</kbd> and <kbd>Ctrl-x</kbd> toggle smart case and fuzzy while typing | `search` |
+| <kbd>/</kbd>                                       | Search the refs by the name shown (a stash by its message), in every tab and in closed folders too, opening them; <kbd>Ctrl-g</kbd> and <kbd>Ctrl-x</kbd> toggle smart case and fuzzy while typing | `search` |
 | <kbd>n/N</kbd>                                     | Go to the next/previous match | `go_to_next` `go_to_previous` |
 | <kbd>Enter</kbd>                                     | Open/Close node, else back to the page at the selected ref, unfolding the folded merges that brought its commit in | `confirm` |
-| <kbd>2</kbd> - <kbd>5</kbd>                          | Focus a panel of the page | `focus_panel_2` ... `focus_panel_5` |
+| <kbd>2</kbd> <kbd>3</kbd>                          | Focus a panel of the page | `focus_panel_2` `focus_panel_3` |
 | <kbd>Down/Up</kbd> <kbd>j/k</kbd>                  | Move down/up     | `navigate_down` `navigate_up`    |
 | <kbd>J/K</kbd> <kbd>Shift-Down/Up</kbd>                                     | Move down/up     | `select_down` `select_up`        |
 | <kbd>g/G</kbd>                                     | Go to top/bottom | `go_to_top` `go_to_bottom`       |
@@ -302,11 +302,11 @@ While files are picked, <kbd>Space</kbd>, <kbd>d</kbd> and <kbd>s</kbd> apply to
 | <kbd>Ctrl-f/b</kbd> <kbd>PageDown/Up</kbd>                                | Scroll a page down/up | `page_down` `page_up`           |
 | <kbd>Ctrl-e/y</kbd>                                | Scroll down/up, the selection coming along once it would leave the view, like vim | `scroll_down` `scroll_up`        |
 | <kbd>Right/Left</kbd> <kbd>l/h</kbd>               | Open/Close node  | `navigate_right` `navigate_left` |
-| <kbd>]/[</kbd>                                     | Go to the next/previous section (branches, remotes, tags, stashes), opening it | `next_section` `previous_section` |
+| <kbd>]/[</kbd>                                     | Show the next/previous tab (branches, remotes, tags, stashes), on the row it was left on | `next_section` `previous_section` |
 | <kbd>Ctrl-r</kbd>                                  | Refresh          | `refresh`                        |
 | <kbd>y</kbd><kbd>y</kbd>                           | Copy the picked refs' names, one per line, wherever the cursor is; else the selected ref's | `short_copy` |
 | <kbd>o</kbd> <kbd>y</kbd><kbd>l</kbd>              | Open the branch (or a new pull request from it, chosen in the popup), the remote branch, tag or remote on the web host; copy its link | `open_in_browser` `copy_link` |
-| <kbd>a</kbd>                                       | New remote (on a remote or the remotes header) | `create_ref` |
+| <kbd>a</kbd>                                       | New remote (on a remote, or in the remotes without any) | `create_ref` |
 | <kbd>b</kbd>                                       | New branch from the selected branch, remote branch or tag | `create_branch` |
 | <kbd>t</kbd>                                       | New tag at the selected branch, remote branch or tag | `create_tag` |
 | <kbd>d</kbd>                                       | Delete the branch or tag, drop the stash; remove the remote. Nothing is done when the branch or stash changed since the popup opened, or when a remote branch moved since the last fetch (`--force-with-lease`) | `delete_ref` |
@@ -322,9 +322,9 @@ The branches, the remote ones too, are in the order of `branch.sort`, and the ta
 The commands on the refs ask first, in a popup:
 
 - <kbd>b</kbd>: a new branch from the selected branch, remote branch or tag (nothing on the other rows), checking it out or not. From a remote branch it tracks it only under the same name, so that pushing a `topic` made from `origin/main` makes `origin/topic`, like lazygit; with `branch.autoSetupMerge` set, it tracks what git picks by it. The start can be changed to one of the local branches with <kbd>h/l</kbd>, not typed; from the commit list (<kbd>b</kbd> there) it is the selected commit.
-- <kbd>a</kbd> on a remote (like `origin`, under the remotes), or on the remotes header: a new remote, with its name and URL, fetched once added.
+- <kbd>a</kbd> on a remote (like `origin`, in the remotes), or in the remotes without any: a new remote, with its name and URL, fetched once added.
 - <kbd>t</kbd>: a new tag at the selected branch, remote branch or tag (nothing on the other rows), annotated when it has a message, which `tag.gpgSign` requires. It goes where the cursor is, in the sidebar as in the commit list.
-- <kbd>v</kbd> selects refs, moving to extend the selection and <kbd>v</kbd> again to end it; another selection adds to them, and <kbd>Esc</kbd> clears them. All picked refs are of one kind: branches, remote branches, tags or stashes; moving to another section stops the selection with a warning. The title of the sidebar shows how many are picked. <kbd>d</kbd> then deletes (or drops) all of them in one popup, and <kbd>D</kbd> diffs the two picked refs.
+- <kbd>v</kbd> selects refs, moving to extend the selection and <kbd>v</kbd> again to end it; another selection adds to them, and <kbd>Esc</kbd> clears them. All picked refs are of one kind: branches, remote branches, tags or stashes; another tab stops the selection, keeping what is picked. The title of the sidebar shows how many are picked, and in which tab from another one. <kbd>d</kbd> then deletes (or drops) all of them in one popup, and <kbd>D</kbd> diffs the two picked refs.
 - <kbd>D</kbd> diffs two refs: the two picked ones (the first picked is the base), else the current branch and the picked or selected one. The changes between them open in the details, like <kbd>D</kbd> on the graph, and the commit graph shows only the history of the two (its title says which); closing the comparison shows all of it again.
 - <kbd>d</kbd> deletes a local branch (warning when its commits are on no other branch, here or on a remote; a checkbox deletes its upstream on the remote too, when it is still there, which then doesn't count as another), a remote branch (on the remote, with `git push --delete`), or a tag (optionally from a remote too, `origin` or else the first one, named in the popup); and drops a stash. On a remote (like `origin`, under the remotes) it removes the remote, with its remote branches here; nothing changes on the remote itself.
 - <kbd>e</kbd> on a local branch renames it, or changes its upstream (chosen among the remote branches with <kbd>h/l</kbd>, or None). On a remote (like `origin`, under the remotes) it renames it or changes its URL.
@@ -332,12 +332,12 @@ The commands on the refs ask first, in a popup:
 - <kbd>L</kbd> shows only the commits of the current branch, on any row, like on the graph (nothing while the current branch has no commits). This branch only (`this_branch_only`, bound to no key, in the menu of a branch or remote branch) shows only the selected branch's commits, another branch's instead, and on the same one all of them again.
 - <kbd>Space</kbd> on a stash applies it, keeping it in the stash list, or pops it (applies, then drops it; git keeps it when it stops on conflicts), optionally restoring what was staged as staged (`--index`); the local changes page shows the result.
 
-The refs are shown on the left of the commit graph. <kbd>1</kbd> focuses them, and the graph shows what is selected: a branch, remote branch, tag or stash selects its commit, as the sidebar moves with `ui.refs.follow` on, else when <kbd>Enter</kbd> leaves the sidebar. A local branch shows the commits to push (`↑2`) and to pull (`↓1`), or `gone` once its upstream is, and `worktree` when it is checked out in another worktree, where git refuses to check it out here.
+The refs are shown on the left of the commit graph, in four tabs: branches, remotes, tags and stashes. The title names the one shown, and has an icon for each other one, which a click shows. <kbd>1</kbd> focuses them, and the graph shows what is selected: a branch, remote branch, tag or stash selects its commit, as the sidebar moves with `ui.refs.follow` on, else when <kbd>Enter</kbd> leaves the sidebar. A local branch shows the commits to push (`↑2`) and to pull (`↓1`), or `gone` once its upstream is, and `worktree` when it is checked out in another worktree, where git refuses to check it out here.
 <kbd>Tab</kbd> switches between the local changes page and the commit graph, from anywhere, keeping the local changes page as it was (the commit message being written, the selected file). The bar at the top shows the page open and the count of local changes; the sidebar is on the commit graph only, and has the focus when switching to it, unless shrunk.
 
-In the commit graph, <kbd>2</kbd> focuses the commit list and <kbd>3</kbd> <kbd>4</kbd> <kbd>5</kbd> open the details of the selected commit on the info / changes / files tab.
+In the commit graph, <kbd>2</kbd> focuses the commit list and <kbd>3</kbd> opens the details of the selected commit; <kbd>]</kbd> and <kbd>[</kbd> there switch between the info, changes and files tabs.
 Coming back to the commit graph from the local changes page (<kbd>Tab</kbd>), the details open again as they were; the sidebar has the focus (unless shrunk), and leaving it goes to the commit list.
-While the details are open, <kbd>2</kbd> moves the focus to the commit list above, where moving the selection shows the details of each commit, and <kbd>3</kbd> - <kbd>5</kbd> or <kbd>Enter</kbd> go back to the details; <kbd>Esc</kbd> there clears the picked commits, but doesn't close the details.
+While the details are open, <kbd>2</kbd> moves the focus to the commit list above, where moving the selection shows the details of each commit, and <kbd>3</kbd> or <kbd>Enter</kbd> goes back to the details; <kbd>Esc</kbd> there clears the picked commits, but doesn't close the details.
 
 #### Local Changes
 

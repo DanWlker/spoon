@@ -562,24 +562,10 @@ impl<'a> DetailView<'a> {
         .when(|v| !v.list_focused);
         k.quiet(&[SelectDown, SelectUp], "Select the older/newer commit")
             .when(|v| on(Info)(v) || files(v));
-        // each where it moves the focus, see `focuses`
-        for n in 2..=5 {
-            k.quiet(
-                &[FocusPanel(n)],
-                "Focus the commit list, the info, changes or files",
-            )
-            .when(move |v| v.focuses(n));
-        }
-    }
-
-    // Whether the panel number `n` moves the focus: to the commit list from elsewhere, to a tab
-    // from the list or another tab, not the diff of its own; a comparison has only its changes, 3.
-    fn focuses(&self, n: usize) -> bool {
-        match DetailTab::from_number(n) {
-            None => n == 2 && !self.list_focused,
-            Some(_) if self.shows_compare() => n == 3 && self.list_focused,
-            Some(tab) => self.list_focused || self.tab != tab,
-        }
+        k.quiet(&[FocusPanel(2)], "Focus the commit list")
+            .when(|v| !v.list_focused);
+        k.quiet(&[FocusPanel(3)], "Focus the details")
+            .when(|v| v.list_focused);
     }
 
     pub fn keys(&self) -> KeyList {
@@ -879,15 +865,10 @@ impl<'a> DetailView<'a> {
             return;
         }
         if let UserEvent::FocusPanel(n) = event {
-            if n == 2 {
-                self.list_focused = true;
-            } else if self.shows_compare() {
-                // the comparison only has changes, in [3]
-                if n == 3 {
-                    self.list_focused = false;
-                }
-            } else if let Some(tab) = DetailTab::from_number(n) {
-                self.show_tab(tab);
+            match n {
+                2 => self.list_focused = true,
+                3 => self.show_tab(self.tab),
+                _ => {}
             }
             return;
         }

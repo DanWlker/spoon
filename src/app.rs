@@ -2056,7 +2056,7 @@ impl App<'_> {
         // space applies a stash, and checks out the other refs, as it does on the graph
         let event = keys.meaning(event);
         match event {
-            _ if self.shell.sidebar.handle_move(event) => self.sidebar_moved(),
+            _ if self.shell.sidebar.handle_move(event) => self.show_sidebar_selection(),
             UserEvent::NavigateRight => {
                 self.shell.sidebar.open_node();
                 self.show_sidebar_selection();
@@ -2069,7 +2069,7 @@ impl App<'_> {
                 self.shell
                     .sidebar
                     .select_section(Toward::of(event, UserEvent::NextSection));
-                self.sidebar_moved();
+                self.show_sidebar_selection();
             }
             UserEvent::Confirm => {
                 // a folder opens or closes, else back to the page showing what is selected
@@ -2183,7 +2183,7 @@ impl App<'_> {
         k.add(
             &[CreateRef],
             "new remote",
-            "New remote, on a remote or the remotes header",
+            "New remote, on a remote or in the remotes without any",
         )
         .when(applies(CreateRef));
         k.add(
@@ -2279,14 +2279,12 @@ impl App<'_> {
         register_moving_keys(k, |_| true, "Move down/up");
         k.quiet(&[SelectDown, SelectUp], "Move down/up");
         k.quiet(&[NavigateRight, NavigateLeft], "Open/close the node");
-        k.quiet(
+        k.add(
             &[NextSection, PreviousSection],
-            "Go to the next/previous section, opening it",
+            "tab",
+            "Show the next/previous tab",
         );
-        k.quiet(
-            &[FocusPanel(2), FocusPanel(3), FocusPanel(4), FocusPanel(5)],
-            "Focus a panel of the page",
-        );
+        k.quiet(&[FocusPanel(2), FocusPanel(3)], "Focus a panel of the page");
     }
 
     fn sidebar_keys(&self) -> KeyList {
@@ -2303,7 +2301,7 @@ impl App<'_> {
         self.shell
             .sidebar
             .search(direction, self.ctx.search_options.get());
-        self.sidebar_moved();
+        self.show_sidebar_selection();
         self.send_sidebar_search_status();
     }
 
@@ -2388,15 +2386,6 @@ impl App<'_> {
         if self.shell.sidebar_mode == SidebarMode::Focused {
             self.shell.sidebar_mode = SidebarMode::Shown;
         }
-    }
-
-    // The sidebar's selection moved: a visual selection leaving its section stops, saying so, and
-    // the graph follows, see `show_sidebar_selection`.
-    fn sidebar_moved(&mut self) {
-        if let Some(message) = self.shell.sidebar.visual_outside_section() {
-            self.ec.send(AppEvent::NotifyWarn(message));
-        }
-        self.show_sidebar_selection();
     }
 
     // Shows the selected ref on the graph as the sidebar moves, when `ui.refs.follow` is on.
@@ -3466,7 +3455,10 @@ impl App<'_> {
                 let bar = |target| {
                     matches!(
                         target,
-                        Target::LocalChangesPage | Target::GraphPage | Target::DetailTab(_)
+                        Target::LocalChangesPage
+                            | Target::GraphPage
+                            | Target::DetailTab(_)
+                            | Target::RefsTab(_)
                     )
                 };
                 let hit = hit.filter(|hit| !bar(hit.target));
@@ -3692,6 +3684,12 @@ impl App<'_> {
             Some(Overlay::CommandLog(state)) => return state.point(hit.target, hit.row),
             None => {}
         }
+        if let Target::RefsTab(section) = hit.target {
+            self.focus_sidebar();
+            self.shell.sidebar.open_section(section);
+            self.show_sidebar_selection();
+            return true;
+        }
         if hit.target != Target::Sidebar {
             let pointed = self.view.point(hit.target, hit.row, picks);
             if pointed {
@@ -3702,7 +3700,7 @@ impl App<'_> {
         self.focus_sidebar();
         self.shell.sidebar.point(hit.row, picks);
         if hit.row.is_some() {
-            self.sidebar_moved();
+            self.show_sidebar_selection();
         }
         true
     }

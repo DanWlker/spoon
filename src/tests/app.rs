@@ -708,13 +708,13 @@ fn test_wheel_scrolls_the_sidebar_past_its_selection() {
     // the row of the branch in the sidebar, not a hash containing it
     let shown = |branch: &'static str, expected: bool| {
         screen(move |screen| {
-            let row = format!("│ {branch} ");
+            let row = format!("  {branch}  ");
             assert_eq!(screen.contains(&row), expected, "{branch}\n{screen}");
         })
     };
     let mut steps = vec![keys("1"), shown("b00", true), shown("b59", false)];
     for _ in 0..30 {
-        steps.push(mouse_at("[1] Refs", (2, 5), TestGesture::WheelDown));
+        steps.push(mouse_at("[1] Branches", (2, 5), TestGesture::WheelDown));
     }
     steps.extend([shown("b59", true), shown("b00", false)]);
     harness.run(steps);
@@ -731,7 +731,7 @@ fn test_ignore_picked_files_of_the_details_from_the_root_row() {
         |path: &Path| std::fs::read_to_string(path.join(".gitignore")).unwrap_or_default();
     harness.run(vec![
         // c2 changed f.txt: picked, then back on the root row
-        keys("4 j v v g g i"),
+        keys("3 ] j v v g g i"),
         check(move |app| assert_eq!(ignored(app.repository.path()), "/f.txt\n")),
     ]);
 }
@@ -834,7 +834,7 @@ fn test_commit_replacing_a_file_with_a_folder_is_one_row() {
     git(&path, &["commit", "-q", "-m", "replaced"]);
     let mut harness = Harness::new(&path, launch());
     harness.run(vec![
-        keys("4"),
+        keys("3 ]"),
         screen(|screen| {
             assert_eq!(screen.matches("⇄ a").count(), 1, "{screen}");
             assert!(!screen.contains("D a"), "{screen}");
@@ -1294,7 +1294,7 @@ fn test_diff_of_three_refs_picked_is_refused() {
     git(&path, &["branch", "third"]);
     let mut harness = Harness::new(&path, launch());
     harness.run(vec![
-        keys("1 j v j j v shift-d"),
+        keys("1 v j j v shift-d"),
         check(|app| assert_notice(app, "Diff compares two refs, 3 are picked")),
     ]);
 }
@@ -1535,7 +1535,7 @@ fn test_keys_on_the_details_files_dont_wait_for_the_diff() {
     assert!(commit.status.success(), "{commit:?}");
     let mut harness = Harness::new(&path, launch());
     harness.run(vec![
-        keys("4"),
+        keys("3 ]"),
         vec![Step::Act(Box::new(|app| {
             app.handle_event(AppEvent::Key(parse_key_event("j").unwrap()));
             // as drawing does, before it polls what loads
@@ -1555,7 +1555,7 @@ fn test_more_context_in_the_details_loads_in_the_background() {
     let path = repository(dir.path());
     let mut harness = Harness::new(&path, launch());
     harness.run(vec![
-        keys("4 enter"),
+        keys("3 ] enter"),
         vec![Step::Act(Box::new(|app| {
             app.handle_event(AppEvent::Key(parse_key_event("+").unwrap()));
             assert!(app.view.is_loading());
@@ -1576,7 +1576,7 @@ fn test_a_key_after_moving_in_the_details_acts_on_the_diff_moved_to() {
     let mut harness = Harness::new(&path, launch());
     harness.run(vec![
         // from the root row to f.txt, whose diff loads in the background: enter waits for it
-        keys("4"),
+        keys("3 ]"),
         keys_at_once("j enter"),
         check(|app| {
             let View::Detail(view) = &app.view else {
@@ -1633,7 +1633,7 @@ fn test_a_key_after_moving_to_another_commit_acts_on_its_details() {
     harness.run(vec![
         // the changes of g, the newest commit, then the next one, which changed f.txt: its files
         // load in the background after J, j to its file waits for them, enter for its diff
-        keys("4 j"),
+        keys("3 ] j"),
         check(|app| assert_eq!(detail_path(app), Some("g.txt".into()))),
         keys_at_once("shift-j j enter"),
         check(|app| {
@@ -1657,7 +1657,7 @@ fn test_moving_in_the_files_after_another_commit_waits_for_them(#[case] first: &
     let path = repository(dir.path());
     let mut harness = Harness::new(&path, launch());
     harness.run(vec![
-        keys("4 j"),
+        keys("3 ] j"),
         vec![Step::Act(Box::new(move |app| {
             for key in [first, "j"] {
                 let key = parse_key_event(key).unwrap();
@@ -1772,7 +1772,7 @@ fn test_page_bar_names_the_window_over_the_pages() {
         typing("git commands run"),
         keys("enter enter"),
         named("Command Log"),
-        keys("esc 5 shift-b"),
+        keys("esc 3 [ shift-b"),
         named("Blame"),
         named("f.txt"),
         // back to the commit shown, then closed
@@ -2187,7 +2187,7 @@ fn test_q_quits_from_the_menu_and_popups() {
 
 // Diffs feat with HEAD from the sidebar.
 fn compare_feat() -> Vec<Step> {
-    let mut steps = keys("1 j shift-d");
+    let mut steps = keys("1 shift-d");
     steps.extend(check(|app| {
         assert_eq!(graph_note(app).as_deref(), Some("master ↔ feat"));
         assert_eq!(compared(app), Some(vec!["f.txt".to_string()]));
@@ -2216,7 +2216,7 @@ fn test_sidebar_branch_shows_its_commit_not_its_tags() {
     harness.run(vec![
         // from c2, the first row; enter shows the branch on the graph, which doesn't follow the
         // sidebar by default
-        keys("1 j enter"),
+        keys("1 enter"),
         check(move |app| {
             let state = app.view.as_list_state().unwrap();
             assert_eq!(state.selected_commit_hash().as_str(), feat);
@@ -2374,7 +2374,7 @@ fn test_files_keys_do_nothing_in_their_diff() {
     let mut harness = Harness::new(&path, launch());
     harness.run(vec![
         // the files of the changes tab reset a file; their diff doesn't
-        keys("4 u"),
+        keys("3 ] u"),
         check(|app| assert!(app.shell.dialog.is_some())),
         keys("esc enter u"),
         check(|app| assert!(app.shell.dialog.is_none())),
@@ -2420,7 +2420,7 @@ fn test_details_list_only_their_own_keys() {
     };
     harness.run(vec![
         // the files of the changes tab, not the commit list above them
-        keys("4"),
+        keys("3 ]"),
         check(move |app| {
             let shown = shown(app);
             assert!(shown.contains(&"copy path".to_string()), "{shown:?}");
@@ -2524,7 +2524,7 @@ fn test_no_file_keys_on_a_commit_without_changes() {
     assert!(status.success());
     let mut harness = Harness::new(&path, launch());
     harness.run(vec![
-        keys("4"),
+        keys("3 ]"),
         check(|app| {
             let shown: Vec<String> = app
                 .view
@@ -2588,7 +2588,7 @@ fn test_no_branch_only_of_a_branch_without_commits() {
     harness.run(vec![
         check(|app| assert!(!app.view.keys().takes(ActiveBranchOnly))),
         // fresh, first in the branches, then feat: no current branch's, on any row
-        keys("1 j"),
+        keys("1 g"),
         check(|app| assert!(!app.sidebar_keys().takes(ActiveBranchOnly))),
         keys("j"),
         check(|app| assert!(!app.sidebar_keys().takes(ActiveBranchOnly))),
@@ -2612,7 +2612,7 @@ fn test_branch_only_of_the_sidebar_branch() {
     let this = || vec![Step::Act(Box::new(|app| app.run_event(ThisBranchOnly)))];
     harness.run(vec![
         // feat, above master: L the current branch's, this branch only feat's
-        keys("1 j shift-l"),
+        keys("1 shift-l"),
         check(|app| assert_eq!(graph_note(app).as_deref(), Some("master only"))),
         this(),
         check(|app| assert_eq!(graph_note(app).as_deref(), Some("feat only"))),
@@ -2622,8 +2622,8 @@ fn test_branch_only_of_the_sidebar_branch() {
         check(|app| assert_eq!(graph_note(app).as_deref(), Some("master only"))),
         this(),
         check(|app| assert_eq!(graph_note(app), None)),
-        // none on the headers
-        keys("g"),
+        // none in a tab without rows
+        keys("]"),
         check(|app| assert!(!app.sidebar_keys().takes(ThisBranchOnly))),
         // L the current branch's there too
         keys("shift-l"),
@@ -2634,7 +2634,7 @@ fn test_branch_only_of_the_sidebar_branch() {
             ));
             assert_eq!(graph_note(app).as_deref(), Some("master only"));
         }),
-        keys("j"),
+        keys("[ g"),
         this(),
         check(|app| assert_eq!(graph_note(app).as_deref(), Some("feat only"))),
         // its commits only are loaded
@@ -2663,11 +2663,11 @@ fn test_space_in_the_sidebar_checks_out_and_applies() {
     };
     harness.run(vec![
         // a branch is checked out, as on the graph
-        keys("1 j space"),
+        keys("1 space"),
         check(move |app| assert_eq!(command(app), "checkout feat")),
         keys("esc"),
         // a stash is applied
-        keys("] ] ] j space"),
+        keys("] ] ] space"),
         check(move |app| assert_eq!(command(app), "stash apply stash@{0}")),
         // in the popup, v no longer toggles the checkbox; space does
         keys("v"),
@@ -3009,32 +3009,39 @@ fn test_commit_keys_of_the_list_in_a_comparison_act_on_its_selection() {
     assert_eq!(std::fs::read_to_string(&copied).unwrap(), c1.trim());
 }
 
-// A panel's number is offered only where it moves the focus, as in blame and the timeline: the
-// details took 2 to 5 everywhere, the focused panel's own number and the tabs a comparison
-// doesn't have too.
+// A panel's number is offered only where it moves the focus, as in blame and the timeline: 2 and 3
+// for the list and the details; their tabs have none.
 #[test]
 fn test_details_panel_numbers_only_where_they_move() {
     let dir = tempfile::tempdir().unwrap();
     let path = repository(dir.path());
     let mut harness = Harness::new(&path, launch());
-    let takes = |n: usize, expected: bool| {
+    let takes = |numbers: &'static [usize]| {
         check(move |app| {
-            let taken = app.view.keys().takes(UserEvent::FocusPanel(n));
-            assert_eq!(taken, expected, "{n}");
+            let keys = app.view.keys();
+            let taken = (1..=5).filter(|n| keys.takes(UserEvent::FocusPanel(*n)));
+            assert_eq!(taken.collect::<Vec<_>>(), numbers);
         })
     };
     harness.run(vec![
-        keys("4"),
-        takes(4, false),
-        takes(5, true),
-        takes(2, true),
-    ]);
-    harness.run(vec![
-        keys("j shift-d"),
-        takes(3, false),
-        takes(4, false),
-        takes(5, false),
-        takes(2, true),
+        keys("2"),
+        takes(&[3]),
+        keys("3"),
+        detail_focus(DetailFocus::Info, DetailTab::Info),
+        takes(&[2]),
+        // the tabs with ] and [, 3 back to the one left; no key of old
+        keys("] 2"),
+        takes(&[3]),
+        keys("4 5"),
+        detail_focus(DetailFocus::List, DetailTab::Changes),
+        keys("3"),
+        detail_focus(DetailFocus::Files, DetailTab::Changes),
+        keys("]"),
+        detail_focus(DetailFocus::Files, DetailTab::Files),
+        keys("]"),
+        detail_focus(DetailFocus::Info, DetailTab::Info),
+        keys("esc j shift-d"),
+        takes(&[2]),
     ]);
 }
 
@@ -3053,7 +3060,7 @@ fn test_half_page_jump_in_the_sidebar() {
         })
     };
     harness.run(vec![
-        keys("1 g j"),
+        keys("1 g"),
         selected("b00"),
         // half of the 36 rows shown
         keys("ctrl-d"),
@@ -3119,7 +3126,7 @@ fn test_half_page_jump_in_the_details_changes() {
     let back = first.clone();
     harness.run(vec![
         // the files of the changes tab, focused
-        keys("4"),
+        keys("3 ]"),
         check(move |app| *record_first.borrow_mut() = detail_path(app)),
         keys("ctrl-d"),
         check(move |app| *record_jumped.borrow_mut() = detail_path(app)),
@@ -3155,7 +3162,7 @@ fn test_page_keys_move_the_details_files() {
     let compare = (first.clone(), jumped.clone());
     harness.run(vec![
         // the files tab, its tree focused: the page keys move the files, not the hidden info tab
-        keys("5"),
+        keys("3 ["),
         draw(),
         check(move |app| *record_first.borrow_mut() = detail_path(app)),
         keys("ctrl-f"),
@@ -3184,16 +3191,16 @@ fn test_details_keep_their_tree_view() {
     };
     let both = (TreeView::List, TreeView::List);
     harness.run(vec![
-        keys("4"),
+        keys("3 ]"),
         keys("`"),
-        keys("5"),
+        keys("]"),
         keys("`"),
         check(move |app| assert_eq!(views(app), both)),
         keys("ctrl-r"),
         check(move |app| assert_eq!(views(app), both)),
         keys("esc"),
         check(|app| assert!(matches!(app.view, View::List(_)))),
-        keys("5"),
+        keys("3 ["),
         check(move |app| assert_eq!(views(app), both)),
     ]);
 }
@@ -3210,7 +3217,7 @@ fn test_details_keep_their_filter() {
     };
     let kept = || Some("f".to_string());
     harness.run(vec![
-        keys("4"),
+        keys("3 ]"),
         keys("/"),
         keys("f"),
         keys("enter"),
@@ -3241,15 +3248,15 @@ fn test_details_keep_their_filters_on_another_commit() {
         })
     };
     harness.run(vec![
-        keys("4 / f enter"),
+        keys("3 ] / f enter"),
         filters(Some("f"), None),
         keys("2 j"),
         filters(Some("f"), None),
-        keys("5 / x enter"),
+        keys("3 ] / x enter"),
         keys("2 k"),
         filters(Some("f"), Some("x")),
         // esc clears the filter of the tab shown only
-        keys("5 esc"),
+        keys("3 esc"),
         filters(Some("f"), None),
     ]);
 }
@@ -3547,8 +3554,8 @@ fn test_enter_on_a_ref_unfolds_the_merge_hiding_it() {
         // feat1 goes with the merge folded, though feat points at it
         keys("h"),
         shown(3, 1),
-        // moving to feat in the sidebar leaves the merge folded
-        keys("1 j"),
+        // feat, first in the sidebar, leaves the merge folded
+        keys("1"),
         check(|app| {
             assert_eq!(
                 app.shell.sidebar.selected_git_name().as_deref(),
@@ -3782,14 +3789,14 @@ fn test_blame_shows_a_commit_on_the_graph_and_checks_one_out() {
     };
     harness.run(vec![
         // f.txt in the files of c2, the latest commit
-        keys("5 shift-b"),
+        keys("3 [ shift-b"),
         overlay("blame"),
         // the commit of its first line, c1, on the graph, the details still open
         keys("enter"),
         overlay("none"),
         selected("c1"),
         // checking out the commit shown, c1 again, closes the blame once confirmed
-        keys("k 5 shift-b ["),
+        keys("k 3 [ shift-b ["),
         keys("1 space"),
         overlay("blame"),
         keys("enter"),
@@ -3885,7 +3892,7 @@ fn test_keys_popup_over_the_blame_and_the_timeline() {
         })
     };
     harness.run(vec![
-        keys("5 shift-b shift-h"),
+        keys("3 [ shift-b shift-h"),
         popup_has(&[
             "older/newer commit",
             "show on graph",
@@ -3933,7 +3940,7 @@ fn test_search_options_toggled_in_any_search() {
     };
     harness.run(vec![
         // in the files tree, both
-        keys("5 / ctrl-g ctrl-x"),
+        keys("3 [ / ctrl-g ctrl-x"),
         options(true, true),
         // in the preview, searched as text, only smart case
         keys("esc enter / ctrl-g ctrl-x"),
@@ -3947,7 +3954,7 @@ fn test_keys_over_everything_work_over_the_blame_and_the_timeline() {
     let path = repository(dir.path());
     let mut harness = Harness::new(&path, launch());
     harness.run(vec![
-        keys("5 shift-b l"),
+        keys("3 [ shift-b l"),
         vec![Step::Event(Box::new(AppEvent::NotifyWarn("warned".into())))],
         check(|app| assert_notice(app, "warned")),
         // dismissed, and the long lines wrapped, without closing the blame
@@ -4284,12 +4291,12 @@ fn test_clicks_in_the_sidebar() {
         double_click("feat"),
         check(|app| assert_eq!(popup_command(app), "checkout feat")),
         keys("esc"),
-        // a section closes, the sidebar keeping the focus, which enter leaves where it doesn't
-        mouse_on("Branches", TestGesture::Click),
+        // the icon of another tab shows it, the sidebar keeping the focus
+        mouse_on("\u{f04f9}", TestGesture::Click),
         check(|app| assert!(app.shell.sidebar_focused())),
         check(|app| {
-            let branches = RefSelection::Section(crate::widget::ref_list::RefSection::Branches);
-            assert_eq!(app.shell.sidebar.selection(), branches);
+            let tags = RefSelection::Section(crate::widget::ref_list::RefSection::Tags);
+            assert_eq!(app.shell.sidebar.selection(), tags);
         }),
     ]);
 }
@@ -4438,22 +4445,23 @@ fn test_sidebar_menu_fetch_pull_push() {
     use UserEvent::{Fetch, Pull, Push};
     harness.run(vec![
         // feat, then master, checked out
-        mouse_at("Branches", (2, 1), TestGesture::RightClick),
+        mouse_at("Branches", (0, 1), TestGesture::RightClick),
         has(&[Fetch, Push], &[Pull]),
         keys("esc"),
-        mouse_at("Branches", (2, 2), TestGesture::RightClick),
+        mouse_at("Branches", (0, 2), TestGesture::RightClick),
         has(&[Fetch, Pull, Push], &[]),
         keys("esc"),
-        // nothing acting on a header, opening it being a click's
-        mouse_on("Tags", TestGesture::RightClick),
+        // nothing works in a tab without rows
+        mouse_on("\u{f04f9}", TestGesture::RightClick),
         check(|app| assert!(app.shell.menu.is_none())),
+        keys("[ ["),
         // pushing feat from its menu
-        mouse_at("Branches", (2, 1), TestGesture::RightClick),
+        mouse_at("Branches", (0, 1), TestGesture::RightClick),
         mouse_on("Push", TestGesture::Click),
         draw(),
         screen(|s| assert!(s.contains("‹ feat ›"), "{s}")),
         keys("esc"),
-        mouse_on("Remotes", TestGesture::Click),
+        mouse_on("\u{f015f}", TestGesture::Click),
         mouse_on("origin", TestGesture::RightClick),
         has(&[Fetch], &[Pull, Push]),
     ]);
@@ -4537,7 +4545,7 @@ fn test_sidebar_menu_lists_what_works() {
     let mut harness = Harness::new(&path, launch());
     harness.run(vec![
         // feat, then master
-        mouse_at("Branches", (2, 1), TestGesture::RightClick),
+        mouse_at("Branches", (0, 1), TestGesture::RightClick),
         // the commands on a commit are the commit list's, no ref's
         menu_has(
             &[Checkout, Merge, Rebase, DeleteRef, ThisBranchOnly],
@@ -4552,7 +4560,7 @@ fn test_sidebar_menu_lists_what_works() {
             ],
         ),
         keys("esc"),
-        mouse_at("Branches", (2, 2), TestGesture::RightClick),
+        mouse_at("Branches", (0, 2), TestGesture::RightClick),
         menu_has(
             &[ThisBranchOnly],
             &[Checkout, Merge, Rebase, DeleteRef, Squash, Revert, Reset],
@@ -4564,11 +4572,8 @@ fn test_sidebar_menu_lists_what_works() {
         keys("A"),
         keys("C"),
         check(|app| assert!(app.shell.dialog.is_none())),
-        // opening a node is a click's: no menu on a header
-        mouse_on("Branches", TestGesture::RightClick),
-        check(|app| assert!(app.shell.menu.is_none())),
-        mouse_on("Tags", TestGesture::Click),
-        mouse_at("Tags", (2, 1), TestGesture::RightClick),
+        mouse_on("\u{f04f9}", TestGesture::Click),
+        mouse_at("Tags", (0, 1), TestGesture::RightClick),
         menu_has(
             &[Checkout],
             &[ActiveBranchOnly, ThisBranchOnly, CherryPick, Revert, Reset],
@@ -4655,10 +4660,10 @@ fn test_branch_only_of_a_remote_branch() {
         screen(|s| assert!(s.contains("origin/feat only"), "{s}")),
         mouse_on("[x]", TestGesture::Click),
         filter("All"),
-        // the remotes, origin under them, origin/feat first under it
-        mouse_on("Remotes", TestGesture::Click),
-        mouse_at("Remotes", (2, 1), TestGesture::Click),
-        mouse_at("Remotes", (4, 2), TestGesture::RightClick),
+        // the tab of the remotes by its icon, origin, origin/feat first under it
+        mouse_on("\u{f015f}", TestGesture::Click),
+        mouse_at("Remotes", (0, 1), TestGesture::Click),
+        mouse_at("Remotes", (0, 2), TestGesture::RightClick),
         check(|app| {
             let feat = RefSelection::Ref(NamedRef::RemoteBranch("origin/feat".into()));
             assert_eq!(app.shell.sidebar.selection(), feat);
@@ -4724,7 +4729,7 @@ fn test_copy_keys_alike_in_the_diffs() {
     };
     harness.run(vec![
         // the diff of the commit's file
-        keys("enter 4 j enter"),
+        keys("enter 3 ] j enter"),
         keys("y"),
         next(&[
             ("f", "copy full path"),
@@ -4869,7 +4874,7 @@ fn test_wheel_scrolls_the_panel_under_the_pointer() {
         keys("1"),
         check(move |app| *before.borrow_mut() = Some(app.shell.sidebar.selection())),
         keys("2"),
-        mouse_on("Branches", TestGesture::WheelDown),
+        mouse_at("Branches", (0, 1), TestGesture::WheelDown),
         check(|app| assert!(app.shell.sidebar_focused())),
         // the wheel scrolls the rows shown, not the selection
         check(move |app| assert_eq!(Some(app.shell.sidebar.selection()), *selection.borrow())),
@@ -5064,7 +5069,7 @@ fn test_click_on_a_detail_tab_switches_to_it() {
         mouse_on("c1", TestGesture::Click),
         detail_focus(DetailFocus::List, DetailTab::Info),
         // the top bar says Local Changes too
-        mouse_on("[4]", TestGesture::Click),
+        mouse_at("Info", (6, 0), TestGesture::Click),
         detail_focus(DetailFocus::Files, DetailTab::Changes),
         mouse_on("Files", TestGesture::Click),
         detail_focus(DetailFocus::Files, DetailTab::Files),
@@ -5079,7 +5084,7 @@ fn test_click_on_a_file_opens_its_diff() {
     let path = repository(dir.path());
     let mut harness = Harness::new(&path, launch());
     harness.run(vec![
-        keys("enter 4"),
+        keys("enter 3 ]"),
         detail_focus(DetailFocus::Files, DetailTab::Changes),
         // its diff beside it, the focus staying on the files, a click on the diff going in
         mouse_on("f.txt", TestGesture::Click),
@@ -5087,7 +5092,7 @@ fn test_click_on_a_file_opens_its_diff() {
         mouse_on("MASTER", TestGesture::Click),
         detail_focus(DetailFocus::Pane, DetailTab::Changes),
         // the preview of the files tab
-        keys("5"),
+        keys("]"),
         mouse_on("f.txt", TestGesture::Click),
         detail_focus(DetailFocus::Files, DetailTab::Files),
         // a line of the preview, the focus staying in it
@@ -5102,7 +5107,7 @@ fn test_click_in_the_commit_list_over_the_details() {
     let path = repository(dir.path());
     let mut harness = Harness::new(&path, launch());
     harness.run(vec![
-        keys("enter 4"),
+        keys("enter 3 ]"),
         // that commit's details, the focus staying on the list, unlike enter
         mouse_on("c1", TestGesture::Click),
         check(|app| assert_eq!(selected_subject(app), "c1")),
@@ -5124,7 +5129,7 @@ fn test_double_click_on_a_diff_line_applies_it() {
     let applied = path.join("h.txt");
     harness.run(vec![
         mouse_on("feat2", TestGesture::Click),
-        keys("4"),
+        keys("3 ]"),
         // the line clicked, not its hunk
         double_click("two"),
         check(move |_| assert_eq!(std::fs::read_to_string(&applied).unwrap(), "two\n")),
@@ -5161,12 +5166,12 @@ fn test_right_click_on_an_unpicked_line_clears_the_picks() {
         steps.extend(copies("copy line"));
         steps
     };
-    for (open, pick) in [("enter 5 shift-b", "v j v"), ("enter 5 shift-t", "v v")] {
+    for (open, pick) in [("enter 3 [ shift-b", "v j v"), ("enter 3 [ shift-t", "v v")] {
         let mut harness = Harness::new(&path, launch());
         harness.run(vec![pick_then_right_click(keys(open), pick)]);
     }
     let mut harness = Harness::new(&path, launch());
-    let mut preview = keys("enter 5");
+    let mut preview = keys("enter 3 [");
     preview.extend(mouse_on("f.txt", TestGesture::Click));
     harness.run(vec![pick_then_right_click(preview, "v j v")]);
 }
@@ -5213,9 +5218,9 @@ fn test_right_click_off_the_rows_clears_the_picks() {
         mouse_at("c1", (0, 3), TestGesture::RightClick),
         keys("esc"),
         picks(false),
-        keys("1 j v j v"),
+        keys("1 v j v"),
         picks(true),
-        mouse_at("Stashes", (0, 3), TestGesture::RightClick),
+        mouse_at("Branches", (0, 5), TestGesture::RightClick),
         keys("esc"),
         picks(false),
     ]);
@@ -5253,10 +5258,10 @@ fn test_right_click_in_another_panel_clears_the_picks() {
         // the commits, then the refs; the refs, then the commits
         keys("tab 2 v j v"),
         picks(true),
-        mouse_on("Tags", TestGesture::RightClick),
+        mouse_on("\u{f04f9}", TestGesture::RightClick),
         keys("esc"),
         picks(false),
-        keys("1 g j v j v"),
+        keys("1 [ [ g v j v"),
         picks(true),
         mouse_on("c1", TestGesture::RightClick),
         keys("esc"),
@@ -5285,7 +5290,7 @@ fn test_double_click_on_an_unpicked_diff_line_clears_the_picks() {
     let applied = path.join("h.txt");
     harness.run(vec![
         mouse_on("feat2", TestGesture::Click),
-        keys("4"),
+        keys("3 ]"),
         mouse_on("one", TestGesture::Drag(&["two"])),
         double_click("three"),
         check(move |_| assert_eq!(std::fs::read_to_string(&applied).unwrap(), "three\n")),
@@ -5305,7 +5310,7 @@ fn test_click_on_a_diff_line_selects_it() {
     let applied = path.join("h.txt");
     harness.run(vec![
         mouse_on("feat2", TestGesture::Click),
-        keys("4"),
+        keys("3 ]"),
         // into the lines of its hunk, on the line clicked rather than the first
         mouse_on("two", TestGesture::Click),
         keys("space"),
@@ -5320,7 +5325,7 @@ fn test_drag_in_a_hunk_diff_picks_lines() {
     let mut harness = Harness::new(&path, launch());
     harness.run(vec![
         mouse_on("feat1", TestGesture::Click),
-        keys("4"),
+        keys("3 ]"),
         // from FEAT up to the b it replaces, the diff in its hunks
         mouse_at("FEAT", (0, 0), TestGesture::DragBy(0, -1)),
         detail_focus(DetailFocus::Pane, DetailTab::Changes),
@@ -5494,7 +5499,7 @@ fn test_files_show_the_lines_changed() {
         shows("M f.txt +2 -3 ", 1),
         shows("M f.txt +1 ", 1),
         // a commit's files
-        keys("tab 2 j enter 4"),
+        keys("tab 2 j enter 3 ]"),
         shows("M f.txt +1 -1 ", 1),
     ]);
 }
@@ -5514,7 +5519,7 @@ fn test_zoom_fills_the_window_with_the_focused_panel() {
         "[1] Unstaged",
         "[2] Staged",
         "[3] Commit",
-        "[1] Refs",
+        "[1] Branches",
         "[2] Commits",
         "Info",
     ];
@@ -5555,7 +5560,7 @@ fn test_zoom_fills_the_window_with_the_focused_panel() {
         zoomed(None),
         keys("z"),
         zoomed(Some(ZoomPanel::Sidebar)),
-        only(&["[1] Refs"]),
+        only(&["[1] Branches"]),
         keys("esc 2 z"),
         zoomed(Some(ZoomPanel::Commits)),
         only(&["[2] Commits"]),
@@ -5569,7 +5574,7 @@ fn test_zoom_fills_the_window_with_the_focused_panel() {
         only(&["Info"]),
         keys("esc"),
         check(|app| assert!(matches!(app.view, View::Detail(_)))),
-        only(&["[1] Refs", "[2] Commits", "Info"]),
+        only(&["[1] Branches", "[2] Commits", "Info"]),
     ]);
 }
 
@@ -5648,7 +5653,7 @@ fn test_sidebar_shrinks_on_a_narrow_screen() {
             let frame = terminal.draw(|f| app.render(f, &[])).unwrap();
             let text: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
             assert!(text.contains("[1]"));
-            text.contains("[1] Refs")
+            text.contains("[1] Branches")
         };
         for (width, wide) in [(80, false), (99, false), (100, true)] {
             assert_eq!(shown(app, width), wide, "{width}");
@@ -5917,7 +5922,7 @@ fn test_clicks_in_the_blame() {
     let path = repository(dir.path());
     let mut harness = Harness::new(&path, launch());
     harness.run(vec![
-        keys("enter 5 shift-b"),
+        keys("enter 3 [ shift-b"),
         // a line's text, the commit shown at the top
         mouse_on("MASTER", TestGesture::Click),
         local_scope(Scope::FileHistoryPane),
@@ -5944,7 +5949,7 @@ fn test_click_in_the_timeline_selects_a_commit() {
     let path = repository(dir.path());
     let mut harness = Harness::new(&path, launch());
     harness.run(vec![
-        keys("enter 5 shift-t"),
+        keys("enter 3 [ shift-t"),
         // a line of the diff of the selected commit, c2
         mouse_on("MASTER", TestGesture::Click),
         local_scope(Scope::FileHistoryPane),
@@ -6017,10 +6022,10 @@ fn test_right_click_menu_in_every_panel() {
         // c2, whose diff and blame have MASTER
         right_click("c2"),
         menu(),
-        mouse_at("Branches", (2, 1), TestGesture::RightClick),
+        mouse_at("Branches", (0, 1), TestGesture::RightClick),
         menu(),
         // the details: the files and the diff of the changes tab, the preview of the files tab
-        keys("esc enter 4"),
+        keys("esc enter 3 ]"),
         right_click("f.txt"),
         // selecting the hunks or the lines is a click's
         menu_has(&[], &[UserEvent::Confirm]),
@@ -6028,7 +6033,7 @@ fn test_right_click_menu_in_every_panel() {
         right_click("MASTER"),
         menu_has(&[], &[UserEvent::Confirm]),
         menu(),
-        keys("5"),
+        keys("]"),
         right_click("f.txt"),
         menu_has(&[], &[UserEvent::Confirm]),
         menu(),
@@ -6100,7 +6105,7 @@ fn test_wheel_over_the_bars_switches_nothing() {
         mouse_on("Local", TestGesture::WheelDown),
         check(|app| assert!(matches!(app.view, View::List(_)))),
         keys("enter"),
-        mouse_on("[4]", TestGesture::WheelDown),
+        mouse_at("Info", (6, 0), TestGesture::WheelDown),
         detail_focus(DetailFocus::Info, DetailTab::Info),
     ]);
 }
@@ -6200,9 +6205,9 @@ fn test_no_match_said_alike_on_every_page() {
     let pages = [
         ("", StartPage::Graph),
         // the file trees are filtered, their diff or preview searched
-        ("5 enter", StartPage::Graph),
-        ("5 shift-b l", StartPage::Graph),
-        ("5 shift-t", StartPage::Graph),
+        ("3 [ enter", StartPage::Graph),
+        ("3 [ shift-b l", StartPage::Graph),
+        ("3 [ shift-t", StartPage::Graph),
         ("enter", StartPage::LocalChanges),
         // the refs sidebar
         ("1", StartPage::Graph),
@@ -6241,12 +6246,12 @@ fn test_found_match_counted_alike_on_every_page() {
     let pages = [
         ("", StartPage::Graph, "feat1", 1),
         // the file trees are filtered, their diff or preview searched: c2's
-        ("4 enter", StartPage::Graph, "MASTER", 1),
-        ("5 enter", StartPage::Graph, "MASTER", 1),
+        ("3 ] enter", StartPage::Graph, "MASTER", 1),
+        ("3 [ enter", StartPage::Graph, "MASTER", 1),
         // the graph selects c2 first, whose file has an "a" line
-        ("5 shift-b l", StartPage::Graph, "a", 2),
+        ("3 [ shift-b l", StartPage::Graph, "a", 2),
         // from feat1, whose file's history has it
-        ("j 5 shift-t", StartPage::Graph, "feat1", 1),
+        ("j 3 [ shift-t", StartPage::Graph, "feat1", 1),
         ("enter", StartPage::LocalChanges, "changed", 1),
     ];
     for (to_search, page, query, total) in pages {
@@ -6283,8 +6288,8 @@ fn test_found_match_counted_alike_on_every_page() {
 fn test_diff_keys_alike_on_every_page() {
     // the keys into a diff, at its hunks, and the page they are on
     let pages = [
-        ("4 enter", StartPage::Graph),
-        ("5 shift-t l", StartPage::Graph),
+        ("3 ] enter", StartPage::Graph),
+        ("3 [ shift-t l", StartPage::Graph),
         ("enter", StartPage::LocalChanges),
     ];
     // what the keys popup names enter and y y
@@ -6322,10 +6327,10 @@ fn test_diff_keys_alike_on_every_page() {
 fn test_search_shown_in_the_title_of_its_panel() {
     // the keys to the panel searched, the page they are on, and its title
     let panels = [
-        ("4 enter", StartPage::Graph, "[3] Info"),
-        ("5 shift-t", StartPage::Graph, "[1] Commits"),
-        ("5 shift-t l", StartPage::Graph, "[2] Diff"),
-        ("5 shift-b l", StartPage::Graph, "[2] Blame"),
+        ("3 ] enter", StartPage::Graph, "[3] Info"),
+        ("3 [ shift-t", StartPage::Graph, "[1] Commits"),
+        ("3 [ shift-t l", StartPage::Graph, "[2] Diff"),
+        ("3 [ shift-b l", StartPage::Graph, "[2] Blame"),
         ("enter", StartPage::LocalChanges, "╭ / "),
     ];
     for (to, page, label) in panels {
@@ -6356,7 +6361,7 @@ fn test_timeline_shows_a_commit_on_the_graph() {
     let mut harness = Harness::new(&path, launch());
     harness.run(vec![
         // f.txt in the files of c2, then c1, the commit before changing it
-        keys("5 shift-t"),
+        keys("3 [ shift-t"),
         overlay("timeline"),
         keys("j enter"),
         overlay("none"),
@@ -6379,7 +6384,7 @@ fn test_timeline_diff_applies_to_the_working_tree() {
     let mut harness = Harness::new(&path, launch());
     harness.run(vec![
         // f.txt in the files of c2, then the hunk of c2 applied from its diff
-        keys("5 shift-t"),
+        keys("3 [ shift-t"),
         overlay("timeline"),
         keys("l space"),
         wait_for(|path| std::fs::read_to_string(path.join("f.txt")).unwrap() == "a\nMASTER\nc\n"),
@@ -6959,7 +6964,7 @@ fn test_edit_branch_upstream_only_chosen() {
     let dir = tempfile::tempdir().unwrap();
     let path = with_remote(dir.path());
     let mut harness = Harness::new(&path, launch());
-    let mut steps = vec![keys("1 j e")];
+    let mut steps = vec![keys("1 e")];
     // renamed; e doesn't type into the upstream, l chooses a remote branch
     steps.push(typing("x"));
     steps.push(keys("esc j e l enter"));
@@ -7210,7 +7215,7 @@ fn test_fold_merge_keeps_the_focus_of_the_commit_list_in_the_details() {
     };
     harness.run(vec![
         // the details on the changes tab, the commit list above them focused
-        keys("4 2"),
+        keys("3 ] 2"),
         focused(DetailFocus::List),
         // folding the merge draws the graph again, a new page from the same context
         keys("h"),
@@ -7241,14 +7246,14 @@ fn test_edit_opens_the_files_of_the_details() {
         // not on the commits
         edits(false),
         // the files of the changes tab, and the diff beside them
-        keys("4"),
+        keys("3 ]"),
         edits(true),
         keys("enter"),
         edits(true),
         keys("e"),
         check(|app| assert_notice(app, "f.txt does not exist in the working tree")),
         // the files tab
-        keys("esc 5"),
+        keys("esc ]"),
         edits(true),
     ]);
 }
@@ -7268,12 +7273,12 @@ fn test_refresh_keeps_the_focus_of_the_panels_in_the_details() {
     };
     harness.run(vec![
         // the diff beside the files of the changes tab, then refreshed
-        keys("4 enter"),
+        keys("3 ] enter"),
         focused(DetailFocus::Pane),
         keys("ctrl-r"),
         focused(DetailFocus::Pane),
         // and the preview beside the files of the files tab
-        keys("esc 5 enter"),
+        keys("esc ] enter"),
         focused(DetailFocus::Pane),
         keys("ctrl-r"),
         focused(DetailFocus::Pane),
@@ -7329,9 +7334,9 @@ fn test_clearing_a_search_clears_its_status_line() {
     let pages = [
         ("", StartPage::Graph),
         // the file trees are filtered, their diff or preview searched
-        ("4 enter", StartPage::Graph),
-        ("5 shift-b l", StartPage::Graph),
-        ("5 shift-t", StartPage::Graph),
+        ("3 ] enter", StartPage::Graph),
+        ("3 [ shift-b l", StartPage::Graph),
+        ("3 [ shift-t", StartPage::Graph),
         ("enter", StartPage::LocalChanges),
         // the refs sidebar
         ("1", StartPage::Graph),
@@ -7679,7 +7684,7 @@ fn test_details_keep_the_filter_of_their_files() {
     let path = repository(dir.path());
     let mut harness = Harness::new(&path, launch());
     harness.run(vec![
-        keys("4 5 / x enter"),
+        keys("3 ] ] / x enter"),
         keys("ctrl-r"),
         check(|app| {
             let View::Detail(view) = &app.view else {
@@ -8066,7 +8071,7 @@ fn test_moving_in_the_details_diff_reloading_waits_for_it() {
     };
     let mut harness = Harness::new(&path, launch());
     harness.run(vec![
-        keys("4"),
+        keys("3 ]"),
         keys("enter"),
         detail_focus(DetailFocus::Pane, DetailTab::Changes),
         // on the second hunk, then back up to the first while the diff reloads
@@ -8109,10 +8114,10 @@ fn test_details_trees_say_how_many_are_picked() {
         screen(move |screen| assert!(screen.contains(text), "{text:?} not in\n{screen}"))
     };
     harness.run(vec![
-        keys("4 v v"),
+        keys("3 ] v v"),
         draw(),
         shown("1 picked"),
-        keys("esc 5 v v"),
+        keys("esc ] v v"),
         draw(),
         shown("1 picked"),
     ]);
@@ -8151,7 +8156,7 @@ fn test_esc_clears_the_picked_files_before_the_filter_of_the_details() {
         })
     };
     harness.run(vec![
-        keys("4 /"),
+        keys("3 ] /"),
         typing("f"),
         keys("enter v v"),
         draw(),
@@ -8164,7 +8169,7 @@ fn test_esc_clears_the_picked_files_before_the_filter_of_the_details() {
         keys("esc"),
         filter(None),
         // the files tab alike
-        keys("5 /"),
+        keys("] /"),
         typing("f"),
         keys("enter v v esc"),
         draw(),
@@ -8207,12 +8212,12 @@ fn test_edit_opens_the_picked_local_changes_from_anywhere() {
 #[test]
 fn test_full_path_copied_in_every_diff_and_text() {
     let pages = [
-        ("4 enter", StartPage::Graph),
-        ("5 enter", StartPage::Graph),
+        ("3 ] enter", StartPage::Graph),
+        ("3 [ enter", StartPage::Graph),
         ("shift-g enter", StartPage::LocalChanges),
-        ("5 shift-t l", StartPage::Graph),
+        ("3 [ shift-t l", StartPage::Graph),
         // into the text, the blame opening on the commits
-        ("5 shift-b l", StartPage::Graph),
+        ("3 [ shift-b l", StartPage::Graph),
     ];
     for (to, page) in pages {
         let dir = tempfile::tempdir().unwrap();
@@ -8263,14 +8268,14 @@ fn test_full_path_in_a_folder_diff_is_the_file_of_its_hunk() {
     // o and y l on the folder in the files open no file: they aren't offered, as e isn't; they
     // were, doing nothing
     harness.run(vec![
-        keys("4 k"),
+        keys("3 ] k"),
         check(|app| {
             let keys = app.view.keys();
             assert!(!keys.takes(UserEvent::OpenInBrowser) && !keys.takes(UserEvent::CopyLink));
         }),
     ]);
     // the folder, above its first file the details open on
-    harness.run(vec![keys("4 k enter shift-g y f")]);
+    harness.run(vec![keys("3 ] k enter shift-g y f")]);
     let expected = path.join("d/b.txt").canonicalize().unwrap();
     assert_eq!(std::path::Path::new(&read(&copied)), expected);
 }
@@ -8340,7 +8345,7 @@ fn test_title_notes_in_one_order_on_every_panel() {
 fn test_full_path_in_a_diff_is_its_file_even_with_files_picked() {
     for (page, to) in [
         (StartPage::LocalChanges, "1 shift-g k v v j enter"),
-        (StartPage::Graph, "4 v v enter"),
+        (StartPage::Graph, "3 ] v v enter"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = repository(dir.path());
@@ -8645,10 +8650,10 @@ fn test_newest_commits_show_before_the_others_load() {
         (2, "j", false, "feat1"),
         (2, "k", false, "c2"),
         // the branches: feat, then master
-        (1, "1 g j", false, "feat1"),
-        (1, "1 g j enter", true, "feat1"),
+        (1, "1 g", false, "feat1"),
+        (1, "1 g enter", true, "feat1"),
         // moved on since, the list keeps its own selection
-        (1, "1 g j esc k", false, "c2"),
+        (1, "1 g esc k", false, "c2"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = repository(dir.path());

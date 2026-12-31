@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ratatui::{
     buffer::Buffer,
-    layout::{Constraint, Rect},
+    layout::{Constraint, Margin, Rect},
     style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
     widgets::{Block, BorderType, Clear, Padding, Paragraph, Widget},
@@ -114,6 +114,38 @@ pub fn title_notes(
         spans.push(note(" ".into()));
     }
     spans
+}
+
+// The title of the panel `area` with tabs, like "[3] Info  Changes  Files", the `current` one drawn
+// as the title of a panel is; and where each tab is drawn on the border, for the clicks.
+pub fn tabs_title<T: Copy + PartialEq>(
+    number: usize,
+    tabs: impl IntoIterator<Item = (T, &'static str)>,
+    current: T,
+    focused: bool,
+    theme: &ColorTheme,
+    area: Rect,
+) -> (Line<'static>, Vec<(T, Rect)>) {
+    let shown = |text: String| match focused {
+        true => focused_title(text, theme),
+        false => Span::raw(text).fg(theme.fg),
+    };
+    // the border between the corners
+    let border = Rect { height: 1, ..area }.inner(Margin::new(1, 0));
+    let mut title = Line::from(shown(format!(" [{number}]")));
+    let mut areas = vec![];
+    for (tab, name) in tabs {
+        let x = border.x.saturating_add(title.width() as u16);
+        let name = format!(" {name} ");
+        let name = match tab == current {
+            true => shown(name),
+            false => Span::raw(name).fg(theme.muted_fg),
+        };
+        let area = Rect::new(x, border.y, name.width() as u16, 1);
+        areas.push((tab, area.intersection(border)));
+        title.push_span(name);
+    }
+    (title, areas)
 }
 
 // A panel after lazygit's: a rounded border all around, in the accent color while it has the

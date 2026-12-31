@@ -22,11 +22,13 @@ use crate::{
     pointer::OnPicks,
     search::{SearchOptions, SearchOutcome},
     widget::{
+        commit_list::{REMOTE_BRANCH_ICON, STASH_ICON, TAG_ICON},
         file_tree::{keep_guide_color, tree_guides, Guide},
         picks::Picks,
         style::{
             fold_marker, mark_picked_row, mark_selected_bar, mark_selected_row, panel_title,
-            picked_note, render_panel, render_panel_scrollbar, spinner, tabs_shown, ListCursor,
+            picked_note, render_panel, render_panel_scrollbar, spinner, tabs_shown, tabs_title,
+            ListCursor,
         },
         tree_query::{find_around, highlighted_text, name_matches, SearchDirection, TreeQuery},
     },
@@ -52,6 +54,7 @@ impl NodeId {
     }
 }
 
+const BRANCH_ICON: &str = "\u{e725}";
 const TREE_BRANCH_ROOT_TEXT: &str = "Branches";
 const TREE_REMOTE_ROOT_TEXT: &str = "Remotes";
 const TREE_TAG_ROOT_TEXT: &str = "Tags";
@@ -67,6 +70,32 @@ pub enum RefSection {
 }
 
 impl RefSection {
+    const ALL: [RefSection; 4] = [
+        RefSection::Branches,
+        RefSection::Remotes,
+        RefSection::Tags,
+        RefSection::Stashes,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            RefSection::Branches => TREE_BRANCH_ROOT_TEXT,
+            RefSection::Remotes => TREE_REMOTE_ROOT_TEXT,
+            RefSection::Tags => TREE_TAG_ROOT_TEXT,
+            RefSection::Stashes => TREE_STASH_ROOT_TEXT,
+        }
+    }
+
+    // In place of its title while another tab is shown, the sidebar being too narrow for all.
+    fn icon(self) -> &'static str {
+        match self {
+            RefSection::Branches => BRANCH_ICON,
+            RefSection::Remotes => REMOTE_BRANCH_ICON,
+            RefSection::Tags => TAG_ICON,
+            RefSection::Stashes => STASH_ICON,
+        }
+    }
+
     fn of_root(identifier: &NodeId) -> Option<RefSection> {
         match identifier {
             NodeId::Section(section) => Some(*section),
@@ -159,12 +188,6 @@ impl RefPicks {
         picks.start_visual();
     }
 
-    fn end_visual(&mut self) {
-        if let Some((_, picks)) = &mut self.0 {
-            picks.end_visual();
-        }
-    }
-
     // The visual selection ended with `v`, see `Picks::finish_visual`.
     fn finish_visual(&mut self) {
         if let Some((_, picks)) = &mut self.0 {
@@ -207,7 +230,10 @@ pub struct RefListState {
     visible_rows: Vec<VisibleRefRow>,
     // the indent markers of the visible rows, see `tree_guides`, made with them
     guides: Vec<Guide>,
+    // its section is the tab shown; the section alone when the tab has no rows
     selected: Vec<NodeId>,
+    // what was selected in the other tabs, to come back to
+    left: FxHashMap<RefSection, Vec<NodeId>>,
     opened: HashSet<Vec<NodeId>>,
     // the row of `selected` and the rows shown, see `sync_cursor`
     cursor: ListCursor,
@@ -226,13 +252,13 @@ impl RefListState {
     // the config.
     pub fn new(refs: &[&Ref], remotes: &[String], order: &RefOrder) -> Self {
         let selected = vec![NodeId::Section(RefSection::Branches)];
-        let opened = HashSet::from([selected.clone()]);
         let mut state = Self {
             roots: build_ref_tree_nodes(refs, remotes, order),
             visible_rows: Vec::new(),
             guides: Vec::new(),
             selected,
-            opened,
+            left: FxHashMap::default(),
+            opened: HashSet::new(),
             cursor: ListCursor::default(),
             picked: RefPicks::default(),
             branches: LocalBranches::default(),
@@ -245,6 +271,7 @@ impl RefListState {
             query: TreeQuery::default(),
         };
         state.rebuild_visible_rows();
+        state.sync_cursor();
         state
     }
 
@@ -276,6 +303,7 @@ impl RefListState {
                 branches.children.insert(0, node);
             }
             self.rebuild_visible_rows();
+            self.sync_cursor();
         }
         self.head = id;
         // the checked-out branch's dot takes a column of the lines
@@ -318,22 +346,6 @@ impl RefListState {
         self.picked.start_visual(section);
         self.sync_visual_picks();
         Ok(())
-    }
-
-    // Stops a visual selection that left its section, keeping what it picked there; None while it
-    // is still inside the section or isn't visual.
-    pub fn visual_outside_section(&mut self) -> Option<String> {
-        let section = self.visual_section()?;
-        let row = self.visible_rows.get(self.cursor.selected())?;
-        if RefSection::of_root(&row.identifier[0]) == Some(section) {
-            return None;
-        }
-        self.cursor.cancel_visual();
-        self.picked.end_visual();
-        Some(format!(
-            "Selection stopped at the {} section",
-            section.plural()
-        ))
     }
 
     // The section of the visual selection running, the one its picks are of, see `toggle_visual`;
@@ -453,10 +465,9 @@ impl RefListState {
     pub fn close_node(&mut self) {
         if self.opened.remove(&self.selected) {
             self.rebuild_visible_rows();
-        } else if self.selected.len() > 1 {
+        } else if self.selected.len() > 2 {
             self.selected.pop();
         }
-        // The category roots always remain selectable.
         self.sync_cursor();
         self.sync_visual_picks();
     }
@@ -472,34 +483,37 @@ impl RefListState {
         }
     }
 
-    // Selects and opens the section after (or before) the selected one, round.
+    // Shows the tab after (or before) the one shown, round.
     pub fn select_section(&mut self, toward: Toward) {
-        let sections: Vec<&NodeId> = self
-            .roots
-            .iter()
-            .map(|root| &root.identifier)
-            .filter(|id| RefSection::of_root(id).is_some())
-            .collect();
-        let n = sections.len();
-        if n == 0 {
-            return;
-        }
-        let current = sections.iter().position(|s| **s == self.selected[0]);
-        let next = toward.around(current, n);
-        self.open_section(sections[next].clone());
+        let sections = RefSection::ALL;
+        let current = sections.iter().position(|s| *s == self.section());
+        self.open_section(sections[toward.around(current, sections.len())]);
     }
 
-    fn open_section(&mut self, identifier: NodeId) {
-        self.selected = vec![identifier];
-        self.opened.insert(self.selected.clone());
+    // The tab shown.
+    fn section(&self) -> RefSection {
+        // the selection is never empty, see `sync_cursor`
+        RefSection::of_root(&self.selected[0]).unwrap_or(RefSection::Branches)
+    }
+
+    pub fn open_section(&mut self, section: RefSection) {
+        if section == self.section() {
+            return;
+        }
+        let selected = self.left.remove(&section);
+        let selected = selected.unwrap_or_else(|| vec![NodeId::Section(section)]);
+        self.left.insert(
+            self.section(),
+            std::mem::replace(&mut self.selected, selected),
+        );
         self.rebuild_visible_rows();
+        self.cursor.select(0, self.visible_rows.len());
         self.sync_cursor();
         self.sync_visual_picks();
     }
 
     pub fn selection(&self) -> RefSelection {
-        // the selection is never empty, see `reset_tree_status`
-        let section = RefSection::of_root(&self.selected[0]).unwrap_or(RefSection::Branches);
+        let section = self.section();
         let is_ref = self.selected.len() > 1
             && self
                 .visible_rows
@@ -524,6 +538,7 @@ impl RefListState {
         let mut cursor = self.cursor;
         let mut picked = std::mem::take(&mut self.picked);
         let query = std::mem::take(&mut self.query);
+        let left = std::mem::take(&mut self.left);
         // a picked stash by its commit, as stash@{0} names another once one is stashed
         if picked.section() == Some(RefSection::Stashes) {
             let targets: Vec<_> = picked
@@ -539,6 +554,7 @@ impl RefListState {
             picked = RefPicks::new(RefSection::Stashes, names);
         }
         *self = Self::new(refs, remotes, order);
+        self.left = left;
         cursor.cancel_visual();
         // the row of a detached HEAD, before the selection looks for it
         self.set_head(head);
@@ -628,14 +644,8 @@ impl RefListState {
 
     fn reset_tree_status(&mut self, selected: Vec<NodeId>, opened: Vec<Vec<NodeId>>) {
         self.opened = opened.into_iter().collect();
-        self.rebuild_visible_rows();
         self.selected = selected;
-        while !self.selected.is_empty() && self.selected_index().is_none() {
-            self.selected.pop();
-        }
-        if self.selected.is_empty() {
-            self.selected = vec![NodeId::Section(RefSection::Branches)];
-        }
+        self.rebuild_visible_rows();
         self.sync_cursor();
     }
 
@@ -652,8 +662,21 @@ impl RefListState {
         }
     }
 
-    // Keeps the cursor on the row of `selected`, scrolling to it, once it moved or the rows changed.
+    // Keeps the cursor on the row of `selected`, scrolling to it, once it moved or the rows
+    // changed: gone, on the folder it was in, else on the row now in its place.
     fn sync_cursor(&mut self) {
+        while self.selected.len() > 1 && self.selected_index().is_none() {
+            self.selected.pop();
+        }
+        if self.selected.len() == 1 {
+            let at = self
+                .cursor
+                .selected()
+                .min(self.visible_rows.len().saturating_sub(1));
+            if let Some(row) = self.visible_rows.get(at) {
+                self.selected.clone_from(&row.identifier);
+            }
+        }
         if let Some(index) = self.selected_index() {
             self.cursor.select(index, self.visible_rows.len());
         }
@@ -665,7 +688,12 @@ impl RefListState {
         let start = self.cursor.visual_start();
         let before = start.map(|_| std::mem::take(&mut self.visible_rows));
         self.visible_rows.clear();
-        collect_visible_rows(&self.roots, Some(&self.opened), &[], &mut self.visible_rows);
+        let tab = &self.selected[..1];
+        let root = self.roots.iter().find(|root| root.identifier == tab[0]);
+        if let Some(root) = root {
+            let opened = Some(&self.opened);
+            collect_visible_rows(&root.children, opened, tab, &mut self.visible_rows);
+        }
         self.rebuild_guides();
         let Some(before) = before else {
             return;
@@ -697,7 +725,13 @@ impl RefListState {
         self.guides = tree_guides(
             self.visible_rows
                 .iter()
-                .map(|row| (row.depth, row.kind == RowKind::Folder || is_head(row, head))),
+                // the refs of the tab, right under its section, are its top level
+                .map(|row| {
+                    (
+                        row.depth - 1,
+                        row.kind == RowKind::Folder || is_head(row, head),
+                    )
+                }),
         );
     }
 }
@@ -786,20 +820,41 @@ impl StatefulWidget for RefList {
         let focused = self.mode == SidebarMode::Focused;
         // only the title is shown
         let collapsed = self.mode == SidebarMode::Collapsed;
-        let label = if collapsed { "[1]" } else { "[1] Refs" };
-        // only the count while collapsed, the title being as narrow
-        let picked = match collapsed {
-            true => (!state.picked.is_empty()).then(|| state.picked.len().to_string()),
-            false => picked_note(state.picked.len()),
+        let current = state.section();
+        let picked = picked_note(state.picked.len()).map(|note| match state.picked.section() {
+            // those of another tab, which the commands work on too
+            Some(section) if section != current => {
+                format!("{} in {}", state.picked.len(), section.title())
+            }
+            _ => note,
+        });
+        let (title, tabs) = match picked {
+            // only the count while collapsed, the title being as narrow
+            _ if collapsed => {
+                let picked = (!state.picked.is_empty()).then(|| state.picked.len().to_string());
+                (panel_title("[1]", picked, focused, theme), vec![])
+            }
+            // no room for the other tabs beside it
+            Some(picked) => {
+                let title = panel_title(current.title(), Some(picked), focused, theme);
+                (title, vec![])
+            }
+            // the others by their icons, the sidebar being too narrow for their names
+            None => {
+                let tabs = RefSection::ALL.map(|section| match section == current {
+                    true => (section, section.title()),
+                    false => (section, section.icon()),
+                });
+                tabs_title(1, tabs, current, focused, theme, area)
+            }
         };
-        let inner = render_panel(
-            buf,
-            area,
-            panel_title(label, picked, focused, theme),
-            focused,
-            theme,
-        );
-        self.ctx.layout.borrow_mut().frame(Target::Sidebar, area);
+        let inner = render_panel(buf, area, title, focused, theme);
+        let mut layout = self.ctx.layout.borrow_mut();
+        layout.frame(Target::Sidebar, area);
+        for (section, area) in tabs {
+            layout.record(Target::RefsTab(section), area, RowMap::None);
+        }
+        drop(layout);
         if collapsed || inner.width == 0 || inner.height == 0 {
             return;
         }
@@ -823,8 +878,6 @@ impl StatefulWidget for RefList {
             .record(Target::Sidebar, inner, rows);
 
         let item_style = Style::default().fg(theme.fg);
-        // the sections stand out from the refs in them
-        let root_style = item_style.add_modifier(Modifier::BOLD);
 
         let branches = NodeId::Section(RefSection::Branches);
         let options = self.ctx.search_options.get();
@@ -869,15 +922,17 @@ impl StatefulWidget for RefList {
             let (text_x, _) = buf.set_stringn(guide_x, y, symbol, room, symbol_style);
             let remaining = inner.width.saturating_sub(text_x - inner.x);
             let picked = state.is_picked(row);
-            let style = if row.depth == 0 {
-                root_style
-            } else if head {
-                root_style.fg(theme.list_ref_head_fg)
+            let style = if head {
+                item_style
+                    .fg(theme.list_ref_head_fg)
+                    .add_modifier(Modifier::BOLD)
+            } else if row.kind != RowKind::Ref {
+                item_style.fg(theme.file_tree_dir_fg)
             } else {
                 item_style
             };
             // a local branch: the commits to push and to pull, after its name
-            let branch = (row.depth > 0 && row.identifier[0] == branches)
+            let branch = (row.identifier[0] == branches)
                 .then(|| row.identifier.last().and_then(NodeId::name))
                 .flatten();
             let running = statuses
@@ -1173,8 +1228,8 @@ mod tests {
     use crate::{
         color::ColorTheme,
         test_support::ui::{
-            assert_guides_keep_color, assert_row_bg, assert_selected_keeps_text, find_row,
-            panel_row, test_ctx,
+            assert_guides_keep_color, assert_row_bg, assert_selected_keeps_text, column_of,
+            find_row, panel_row, test_ctx,
         },
     };
 
@@ -1221,7 +1276,7 @@ mod tests {
             select(&mut state, "feature/one");
             let selected = draw(&mut state, focused);
             let y = find_row(&selected, "one");
-            let row = panel_row(&selected, "Refs", y, 1);
+            let row = panel_row(&selected, "Branches", y, 1);
             // the background across the row, focused or not; the text as it was
             assert_row_bg(&selected, row, theme.list_selected_bg);
             assert_selected_keeps_text(&plain, &selected, row);
@@ -1234,7 +1289,7 @@ mod tests {
         select(&mut state, "main");
         let buf = draw(&mut state, true);
         let y = find_row(&buf, "one");
-        let row = panel_row(&buf, "Refs", y, 1);
+        let row = panel_row(&buf, "Branches", y, 1);
         assert_row_bg(&buf, row, theme.list_picked_bg);
         assert_guides_keep_color(&buf, row, &theme);
     }
@@ -1276,7 +1331,6 @@ mod tests {
         let (a, b) = (branch("a"), branch("b"));
         let refs = [&a, &b, &tag];
         let mut state = RefListState::new(&refs, &[], &RefOrder::default());
-        state.handle_move(UserEvent::NavigateDown);
         state.toggle_visual().unwrap();
         state.handle_move(UserEvent::NavigateDown);
         state.toggle_visual().unwrap();
@@ -1287,10 +1341,9 @@ mod tests {
         state.toggle_visual().unwrap();
         assert_eq!(state.picked().names(), ["b"]);
 
-        // it stops at the next section, keeping the refs picked in this one
+        // it stops in another tab, keeping the refs picked in this one
         state.toggle_visual().unwrap();
         state.select_section(Toward::Next);
-        assert!(state.visual_outside_section().is_some());
         assert!(!state.is_visual());
         assert_eq!(state.picked().names(), ["b", "a"]);
         // a tag can't be picked with branches
@@ -1321,9 +1374,9 @@ mod tests {
         };
         state.set_head(&head);
         let names: Vec<&str> = state.visible_rows.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names[..3], ["Branches", "fresh", "main"]);
+        assert_eq!(names, ["fresh", "main"]);
         assert_eq!(state.head, Some(NodeId::Unborn));
-        state.handle_move(UserEvent::NavigateDown);
+        state.handle_move(UserEvent::NavigateUp);
         assert_eq!(state.selection(), RefSelection::Unborn);
         assert_eq!(state.selected_git_name(), None);
         // and stays selected through a reload
@@ -1351,7 +1404,7 @@ mod tests {
         let head = Head::Detached { target };
         state.set_head(&head);
         assert!(names(&state).contains(&"HEAD (detached at aaaaaaa)".to_string()));
-        state.handle_move(UserEvent::NavigateDown);
+        state.handle_move(UserEvent::NavigateUp);
         let selection = RefSelection::DetachedHead;
         assert_eq!(state.selected_git_name().as_deref(), Some("HEAD"));
         assert_eq!(state.selection(), selection);
@@ -1456,43 +1509,170 @@ mod tests {
 
         // a remote not fetched yet is still a folder, to edit or remove it
         let mut state = RefListState::new(&[], &["new".to_string()], &RefOrder::default());
-        while !matches!(
-            state.selection(),
-            RefSelection::Section(RefSection::Remotes)
-        ) {
-            state.handle_move(UserEvent::NavigateDown);
-        }
-        state.open_node();
-        state.handle_move(UserEvent::NavigateDown);
+        state.select_section(Toward::Next);
         assert!(matches!(
             state.selection(),
             RefSelection::Folder(RefSection::Remotes, name) if name == "new"
         ));
     }
 
+    // Each section is a tab with rows of its own, which comes back on the row it was left on.
     #[test]
-    fn test_select_section() {
-        let mut state = RefListState::new(&[], &["origin".to_string()], &RefOrder::default());
-        let section = |state: &RefListState| match state.selection() {
-            RefSelection::Section(section) => Some(section),
-            _ => None,
+    fn test_tabs() {
+        let target = || -> CommitHash { "a".repeat(40).as_str().into() };
+        let branch = |name: &str| Ref::Branch {
+            name: name.into(),
+            target: target(),
         };
-        // from the local changes, round both ways
-        state.select_section(Toward::Previous);
-        assert_eq!(section(&state), Some(RefSection::Stashes));
-        state.select_section(Toward::Next);
-        assert_eq!(section(&state), Some(RefSection::Branches));
-        state.select_section(Toward::Next);
-        assert_eq!(section(&state), Some(RefSection::Remotes));
-        // opened: the remote under it is the next row
+        let tag = |name: &str| Ref::Tag {
+            name: name.into(),
+            target: target(),
+        };
+        let refs = [branch("a"), branch("b"), branch("c"), tag("v1"), tag("v2")];
+        let refs: Vec<&Ref> = refs.iter().collect();
+        let remotes = ["origin".to_string()];
+        let mut state = RefListState::new(&refs, &remotes, &RefOrder::default());
+        let shown = |state: &RefListState| -> (Vec<String>, RefSelection) {
+            let names = state.visible_rows.iter().map(|row| row.name.clone());
+            (names.collect(), state.selection())
+        };
+        let on = |names: &[&str], selection| {
+            let names = names.iter().map(|name| name.to_string()).collect();
+            (names, selection)
+        };
+        let on_branch = |name: &str| {
+            let selection = RefSelection::Ref(NamedRef::Branch(name.into()));
+            on(&["a", "b", "c"], selection)
+        };
+        assert_eq!(shown(&state), on_branch("a"));
+        state.handle_move(UserEvent::GoToBottom);
+        // no further than the rows of the tab
         state.handle_move(UserEvent::NavigateDown);
-        assert!(matches!(
-            state.selection(),
-            RefSelection::Folder(RefSection::Remotes, name) if name == "origin"
-        ));
-        // from a row in the section
+        assert_eq!(shown(&state), on_branch("c"));
+        // round both ways; a tab without rows is on its section
         state.select_section(Toward::Previous);
-        assert_eq!(section(&state), Some(RefSection::Branches));
+        let stashes = RefSelection::Section(RefSection::Stashes);
+        assert_eq!(shown(&state), on(&[], stashes));
+        // no key moves there, or breaks
+        for event in [
+            UserEvent::NavigateDown,
+            UserEvent::HalfPageDown,
+            UserEvent::GoToTop,
+        ] {
+            state.handle_move(event);
+        }
+        state.close_node();
+        state.toggle_visual().unwrap();
+        draw(&mut state, true);
+        state.select_section(Toward::Next);
+        assert_eq!(shown(&state), on_branch("c"));
+        state.select_section(Toward::Next);
+        let origin = RefSelection::Folder(RefSection::Remotes, "origin".into());
+        assert_eq!(shown(&state), on(&["origin"], origin));
+        state.open_section(RefSection::Tags);
+        state.handle_move(UserEvent::NavigateDown);
+        let tag = |name: &str| RefSelection::Ref(NamedRef::Tag(name.into()));
+        assert_eq!(shown(&state), on(&["v1", "v2"], tag("v2")));
+
+        // the row of the other tab is kept by a reload; gone, the one in its place is selected
+        let refs = [
+            branch("a"),
+            branch("c"),
+            Ref::Tag {
+                name: "v1".into(),
+                target: target(),
+            },
+        ];
+        let refs: Vec<&Ref> = refs.iter().collect();
+        state.set_refs(&refs, &remotes, &RefOrder::default(), &Head::None);
+        assert_eq!(shown(&state), on(&["v1"], tag("v1")));
+        state.open_section(RefSection::Branches);
+        let c = RefSelection::Ref(NamedRef::Branch("c".into()));
+        assert_eq!(shown(&state), on(&["a", "c"], c));
+
+        // a search goes to the tab of its match
+        state.start_search();
+        for c in "v1".chars() {
+            state
+                .query_mut()
+                .handle_key(ratatui::crossterm::event::KeyEvent::from(
+                    ratatui::crossterm::event::KeyCode::Char(c),
+                ));
+        }
+        state.search(
+            SearchDirection::from(Toward::Next),
+            SearchOptions::default(),
+        );
+        assert_eq!(shown(&state), on(&["v1"], tag("v1")));
+    }
+
+    // Folders and remotes look like the folders of the file trees, unlike the refs.
+    #[test]
+    fn test_folders_look_like_the_file_trees() {
+        let folded = Ref::Branch {
+            name: "feature/one".into(),
+            target: "a".repeat(40).as_str().into(),
+        };
+        let main = Ref::Branch {
+            name: "main".into(),
+            target: "a".repeat(40).as_str().into(),
+        };
+        let remotes = ["origin".to_string()];
+        let mut state = RefListState::new(&[&folded, &main], &remotes, &RefOrder::default());
+        let theme = ColorTheme::default();
+        let mut color = |section, text: &str| {
+            state.open_section(section);
+            let buf = draw(&mut state, true);
+            let y = find_row(&buf, text);
+            buf[(column_of(&buf, y, text), y)].fg
+        };
+        let dir = theme.file_tree_dir_fg;
+        assert_eq!(color(RefSection::Branches, "feature"), dir);
+        assert_eq!(color(RefSection::Remotes, "origin"), dir);
+        assert_eq!(color(RefSection::Branches, "main"), theme.fg);
+    }
+
+    // The title names the tab shown, the others by their icons, or what is picked, in which tab.
+    #[test]
+    fn test_title_of_the_tabs() {
+        let branch = |name: &str| Ref::Branch {
+            name: name.into(),
+            target: "a".repeat(40).as_str().into(),
+        };
+        let (a, b) = (branch("a"), branch("b"));
+        let mut state = RefListState::new(&[&a, &b], &[], &RefOrder::default());
+        let icons = [BRANCH_ICON, REMOTE_BRANCH_ICON, TAG_ICON, STASH_ICON];
+        let [_, remote, tag, stash] = icons;
+        let has = |state: &mut RefListState, title: &str| {
+            find_row(&draw(state, true), title);
+        };
+        has(
+            &mut state,
+            &format!("[1] Branches  {remote}  {tag}  {stash} "),
+        );
+        state.toggle_visual().unwrap();
+        state.handle_move(UserEvent::NavigateDown);
+        has(&mut state, " Branches  2 picked ");
+        state.select_section(Toward::Previous);
+        assert!(!state.is_visual());
+        has(&mut state, " Stashes  2 in Branches ");
+        // no room for it, down to nothing
+        for (width, height) in (0..30).flat_map(|w| (0..4).map(move |h| (w, h))) {
+            let area = Rect::new(0, 0, width, height);
+            for picks in [true, false] {
+                let mut state = RefListState::new(&[&a, &b], &[], &RefOrder::default());
+                if picks {
+                    state.toggle_visual().unwrap();
+                }
+                let list = RefList::new(test_ctx(), SidebarMode::Focused);
+                list.render(area, &mut Buffer::empty(area), &mut state);
+            }
+        }
+        state.clear_picks();
+        has(
+            &mut state,
+            &format!("[1] {BRANCH_ICON}  {remote}  {tag}  Stashes "),
+        );
     }
 
     // Tags in a folder are sorted as those at the top, newest version first: only the top was, the
@@ -1630,7 +1810,6 @@ mod tests {
         state.handle_move(UserEvent::NavigateDown);
         assert!(state.is_visual());
         assert_eq!(state.picked().len(), 21);
-        assert_eq!(state.visual_outside_section(), None);
     }
 
     #[test]
@@ -1664,6 +1843,5 @@ mod tests {
         assert_eq!(state.picked().len(), 20);
         // ended, it isn't said to stop again once out of the section
         state.handle_move(UserEvent::GoToBottom);
-        assert_eq!(state.visual_outside_section(), None);
     }
 }

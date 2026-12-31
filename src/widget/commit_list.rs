@@ -63,9 +63,9 @@ impl FilterNote {
 // before the labels of refs (Nerd Font): a branch whose upstream is on the same commit, a remote
 // branch, a tag and a stash; a plain branch has none
 const UPSTREAM_ICON: &str = "\u{f1616}";
-const REMOTE_BRANCH_ICON: &str = "\u{f015f}";
-const TAG_ICON: &str = "\u{f04f9}";
-const STASH_ICON: &str = "\u{f01c}";
+pub const REMOTE_BRANCH_ICON: &str = "\u{f015f}";
+pub const TAG_ICON: &str = "\u{f04f9}";
+pub const STASH_ICON: &str = "\u{f01c}";
 
 #[derive(Debug)]
 pub struct CommitInfo<'a> {
