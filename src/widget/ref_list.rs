@@ -302,12 +302,14 @@ impl RefListState {
             {
                 branches.children.insert(0, node);
             }
-            self.rebuild_visible_rows();
-            self.sync_cursor();
         }
         self.head = id;
-        // the checked-out branch's dot takes a column of the lines
-        self.rebuild_guides();
+        // selected first, its folders open
+        let rows = self.all_rows();
+        match rows.into_iter().find(|row| is_head(row, &self.head)) {
+            Some(row) => self.reveal(row.identifier),
+            None => self.rebuild_visible_rows(),
+        }
     }
 
     pub fn picked(&self) -> &RefPicks {
@@ -606,14 +608,18 @@ impl RefListState {
         let Some(found) = found else {
             return;
         };
-        let identifier = rows[found].identifier.clone();
+        self.reveal(rows[found].identifier.clone());
+        self.sync_visual_picks();
+    }
+
+    // Selects the row of `identifier`, opening the folders it is in.
+    fn reveal(&mut self, identifier: Vec<NodeId>) {
         for n in 1..identifier.len() {
             self.opened.insert(identifier[..n].to_vec());
         }
         self.selected = identifier;
         self.rebuild_visible_rows();
         self.sync_cursor();
-        self.sync_visual_picks();
     }
 
     // How the search went, over every row, in closed folders too; None without one.

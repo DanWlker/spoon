@@ -86,7 +86,7 @@ demo:
     k '<tab>'; shot local-changes
     k P; shot popup
     # tab focuses the sidebar: 2 the commits, to search them
-    k '<escape>' '<tab>' 2 / '(#2818)' '<enter>' '<enter>' 3 j; shot details
+    k '<escape>' '<tab>' 2 / '(#2818)' '<enter>' '<enter>' 3; shot details
     k '<escape>' '<escape>' 1 l j; shot refs
     # the blame and the timeline of a file, found in the files of the selected commit
     k '<escape>' 3 ']' / 'ratatui-widgets/src/scrollbar.rs' '<enter>' B; sleep 1

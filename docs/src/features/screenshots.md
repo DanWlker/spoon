@@ -12,7 +12,7 @@ A commit's changes:
 
 <img src="https://raw.githubusercontent.com/DanWlker/spoon/spoon/img/details.png" width=800>
 
-Branches, remotes and tags in the sidebar:
+Branches in the sidebar, with tabs for remotes, tags and stashes:
 
 <img src="https://raw.githubusercontent.com/DanWlker/spoon/spoon/img/refs.png" width=800>
 
