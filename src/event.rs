@@ -138,7 +138,8 @@ pub enum AppEvent {
     UpdateStatusInput {
         message: String,
         cursor_byte_index: usize,
-        metadata: String,
+        // how the search typed so far went, None for a filter or until known
+        outcome: Option<SearchOutcome>,
     },
     UpdateSearchResult {
         outcome: SearchOutcome,

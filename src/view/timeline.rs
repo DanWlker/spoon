@@ -527,7 +527,7 @@ impl TimelineView {
 
     pub fn keys(&self) -> KeyList {
         if self.query.is_editing() {
-            return typing_keys(self.query_kind());
+            return typing_keys(self.ctx.search_options.get(), self.query_kind());
         }
         let mut keys = Keys::of(self);
         Self::register_keys(&mut keys);

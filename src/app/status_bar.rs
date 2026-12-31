@@ -78,11 +78,19 @@ impl App<'_> {
     fn next_step(&self, count: usize) -> Option<Line<'static>> {
         let theme = &self.ctx.color_theme;
         let (conflicts, scope) = match &self.view {
-            View::LocalChanges(view) => (view.has_conflicts(), Scope::LocalChanges),
+            View::LocalChanges(view) => (view.conflicts(), Scope::LocalChanges),
             _ => (self.repository.loaded_conflicts(), Scope::CommitList),
         };
         let (step, event) = match self.repository.operation_in_progress() {
-            Some(_) if conflicts => return None,
+            // where they are, the files say so
+            _ if conflicts > 0 && scope == Scope::LocalChanges => return None,
+            _ if conflicts > 0 => {
+                let conflicts = match conflicts {
+                    1 => "1 conflict".into(),
+                    n => format!("{n} conflicts"),
+                };
+                (format!("{conflicts} to resolve"), UserEvent::SwitchPage)
+            }
             Some(operation) => {
                 let (step, event) = match operation.continues_without_commit() {
                     true => ("waits to be continued", UserEvent::Continue),
@@ -204,7 +212,7 @@ impl App<'_> {
             StatusLine::Input {
                 message,
                 cursor_byte_index,
-                metadata,
+                outcome,
             } => {
                 let input = status_input_line(
                     message,
@@ -214,7 +222,19 @@ impl App<'_> {
                     Style::default().fg(theme.virtual_cursor_fg),
                 );
                 left.extend(input.spans);
-                right.push(Span::raw(format!("{metadata} ")).fg(theme.muted_fg));
+                // the options are with their keys
+                left.extend(match outcome {
+                    Some(SearchOutcome::Found { total: 1, .. }) => {
+                        Some(Span::raw("  1 match").fg(theme.status_info_fg))
+                    }
+                    Some(SearchOutcome::Found { total, .. }) => {
+                        Some(Span::raw(format!("  {total} matches")).fg(theme.status_info_fg))
+                    }
+                    Some(SearchOutcome::NotFound { .. }) => {
+                        Some(Span::raw("  no matches").fg(theme.status_warn_fg).bold())
+                    }
+                    Some(SearchOutcome::Searching { .. }) | None => None,
+                });
             }
             StatusLine::SearchResult { outcome, options } => {
                 let span = Span::raw(outcome.to_string());
@@ -289,11 +309,18 @@ impl App<'_> {
     // The keys for the status bar (see `keys_are_local`), as many as fit in `width`, the first
     // ones being the most useful.
     pub(super) fn fit_key_hints(&self, width: usize) -> Line<'static> {
-        let keys = self.shown_keys(if self.keys_are_local() {
-            self.local_hints()
-        } else {
-            self.app_keys().hints()
-        });
+        let mut hints = match self.keys_are_local() {
+            true => self.local_hints(),
+            false => self.app_keys().hints(),
+        };
+        // while an operation waits, the way out of it, where its key works, rather than fetching
+        if !self.keys_are_local() && self.repository.operation_in_progress().is_some() {
+            hints.retain(|(events, _)| !events.contains(&UserEvent::Fetch));
+            let panel = self.panel_keys().hints().into_iter();
+            let abort = panel.filter(|(events, _)| events.contains(&UserEvent::Abort));
+            hints.splice(0..0, abort);
+        }
+        let keys = self.shown_keys(hints);
         let theme = &self.ctx.color_theme;
         // each hint and the " • " before it, see `key_hints`
         let mut used = 0;

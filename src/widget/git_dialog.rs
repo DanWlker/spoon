@@ -3087,9 +3087,10 @@ impl GitDialog {
         k.quiet(&[Quit], "Quit app").when(idle);
     }
 
-    pub fn keys(&self) -> KeyList {
+    // `options` are those of every search, which filtering the files has too.
+    pub fn keys(&self, options: SearchOptions) -> KeyList {
         if self.is_typing_filter() {
-            return typing_keys(SearchKind::Names);
+            return typing_keys(options, SearchKind::Names);
         }
         let mut keys = Keys::of(self);
         Self::register_keys(&mut keys);
@@ -4582,7 +4583,10 @@ mod tests {
         press(&mut dialog, UserEvent::NavigateDown);
         press(&mut dialog, UserEvent::Search);
         assert!(dialog.is_editing());
-        assert_eq!(dialog.keys(), typing_keys(SearchKind::Names));
+        assert_eq!(
+            dialog.keys(SearchOptions::default()),
+            typing_keys(SearchOptions::default(), SearchKind::Names)
+        );
         for c in "a".chars() {
             assert!(dialog.type_filter(&ctx, key(KeyCode::Char(c))));
         }
@@ -4682,10 +4686,13 @@ mod tests {
         files_of(&mut dialog).tree.scroll(FILES_HEIGHT, 0);
         let cursor = |dialog: &mut GitDialog| files_of(dialog).tree.cursor();
         // the keys of the files work in them only
-        assert!(!dialog.keys().takes(HalfPageDown));
+        assert!(!dialog.keys(SearchOptions::default()).takes(HalfPageDown));
         press(&mut dialog, NavigateDown);
         assert_eq!((dialog.selected, cursor(&mut dialog)), (1, 0));
-        assert!(dialog.keys().takes(HalfPageDown) && dialog.keys().takes(ToggleTreeView));
+        assert!(
+            dialog.keys(SearchOptions::default()).takes(HalfPageDown)
+                && dialog.keys(SearchOptions::default()).takes(ToggleTreeView)
+        );
         // half of the 10 rows shown
         press(&mut dialog, HalfPageDown);
         assert_eq!(cursor(&mut dialog), 5);
@@ -4704,7 +4711,7 @@ mod tests {
         press(&mut dialog, GoToTop);
         press(&mut dialog, NavigateUp);
         assert_eq!(dialog.selected, 0);
-        assert!(!dialog.keys().takes(GoToTop));
+        assert!(!dialog.keys(SearchOptions::default()).takes(GoToTop));
         // and around into the files from their last row, down from it back to the message
         press(&mut dialog, NavigateUp);
         assert_eq!((dialog.selected, cursor(&mut dialog)), (1, 14));

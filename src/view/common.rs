@@ -391,19 +391,19 @@ pub fn query_or_search_status(
     outcome: impl FnOnce() -> Option<SearchOutcome>,
 ) -> AppEvent {
     match query.is_editing() {
-        true => query_status(ctx, query, kind),
+        true => query_status(query, outcome()),
         false => search_status(kind, ctx.search_options.get(), outcome()),
     }
 }
 
-// The status line showing the `query` being typed, a search of `kind`, with its cursor and its
-// options on the right; cleared when nothing is typed.
-pub fn query_status(ctx: &AppContext, query: &TreeQuery, kind: SearchKind) -> AppEvent {
+// The status line showing the `query` being typed with its cursor, and how the search of it goes
+// (see `AppEvent::UpdateStatusInput`); cleared when nothing is typed.
+pub fn query_status(query: &TreeQuery, outcome: Option<SearchOutcome>) -> AppEvent {
     match query.status_input() {
         Some((message, cursor_byte_index)) => AppEvent::UpdateStatusInput {
             message,
             cursor_byte_index,
-            metadata: ctx.search_options.get().status_string(kind),
+            outcome,
         },
         None => AppEvent::ClearStatusLine,
     }

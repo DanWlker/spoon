@@ -1094,7 +1094,7 @@ fn test_hint_of_the_next_step_without_local_changes() {
         keys("m c"),
         wait_for(|path| !path.join(".git/rebase-merge").exists()),
     ]);
-    // not while conflicts are left
+    // while conflicts are left, on the graph only: the files say so on their page
     git(&path, &["reset", "-q", "--hard", "origin/master~1"]);
     let rebase = crate::git::git_command()
         .args(["rebase", "-q", "feat"])
@@ -1102,9 +1102,88 @@ fn test_hint_of_the_next_step_without_local_changes() {
         .output()
         .unwrap();
     assert!(!rebase.status.success(), "{rebase:?}");
-    open(vec![hint(""), keys("tab"), hint("")]);
+    open(vec![
+        hint(""),
+        keys("tab"),
+        hint("Hint: 1 conflict to resolve: tab"),
+    ]);
     git(&path, &["add", "f.txt"]);
     open(vec![hint("Hint: the rebase waits to be continued: mc")]);
+}
+
+// While an operation waits, the status bar has the key aborting it first, where it works, and no
+// fetch.
+#[test]
+fn test_status_bar_says_how_to_abort() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = with_remote(dir.path());
+    let bar = |has: &'static [&'static str], lacks: &'static [&'static str]| {
+        screen(move |s| {
+            let bar = s.trim_end().lines().last().unwrap();
+            assert!(has.iter().all(|text| bar.contains(text)), "{bar}");
+            assert!(!lacks.iter().any(|text| bar.contains(text)), "{bar}");
+        })
+    };
+    let run = |steps| Harness::new(&path, launch()).run(steps);
+    run(vec![keys("tab"), bar(&["f fetch"], &["abort"])]);
+    let merge = crate::git::git_command()
+        .args(["merge", "-q", "feat"])
+        .current_dir(&path)
+        .output()
+        .unwrap();
+    assert!(!merge.status.success(), "{merge:?}");
+    run(vec![
+        bar(&["? keys list"], &["abort", "fetch"]),
+        keys("tab"),
+        bar(&["ma abort • ? keys list"], &["fetch"]),
+    ]);
+}
+
+// Typing a search counts its matches on every page; a filter, whose rows show, doesn't. The keys
+// of the options say how they are set.
+#[test]
+fn test_typing_a_search_counts_the_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path());
+    std::fs::write(path.join("f.txt"), "changed\n").unwrap();
+    let bar = |has: &'static str| {
+        screen(move |s| {
+            let bar = s.trim_end().lines().last().unwrap();
+            assert!(bar.contains(has), "{has}\n{bar}");
+        })
+    };
+    let found = || sleep(400);
+    let mut harness = Harness::new(&path, launch());
+    harness.run(vec![
+        // the commits, searched on another thread, by their subjects: hashes hold any letter
+        keys("2 / ctrl-t"),
+        typing("c"),
+        found(),
+        bar("/c  2 matches"),
+        bar("ctrl-t subject • ctrl-g smart-case • ctrl-x substring • enter apply"),
+        typing("1"),
+        found(),
+        bar("/c1  1 match "),
+        typing("zz"),
+        found(),
+        bar("/c1zz  no matches"),
+        keys("ctrl-x ctrl-g"),
+        bar("ctrl-g case-sensitive • ctrl-x fuzzy"),
+        keys("ctrl-x ctrl-g esc"),
+        // the refs
+        keys("1 /"),
+        typing("feat"),
+        bar("/feat  1 match "),
+        typing("x"),
+        bar("/featx  no matches"),
+        keys("esc 2 tab /"),
+        typing("zz"),
+        screen(|s| assert!(!s.contains("no matches"), "{s}")),
+        // the diff
+        keys("esc enter /"),
+        typing("changed"),
+        bar("/changed  1 match "),
+    ]);
 }
 
 // Committing with nothing staged says how to stage, when there is a file to.

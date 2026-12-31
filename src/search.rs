@@ -99,7 +99,7 @@ impl SearchTarget {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::All => "all",
             Self::Subject => "subject",
@@ -146,21 +146,29 @@ pub struct SearchOptions {
 }
 
 impl SearchOptions {
+    pub fn case_name(&self) -> &'static str {
+        match self.smart_case {
+            true => "smart-case",
+            false => "case-sensitive",
+        }
+    }
+
+    pub fn matcher_name(&self) -> &'static str {
+        match self.fuzzy {
+            true => "fuzzy",
+            false => "substring",
+        }
+    }
+
     // The options that apply to a search of `kind`, for the status line.
     pub fn status_string(&self, kind: SearchKind) -> String {
-        let case = if self.smart_case {
-            "smart-case"
-        } else {
-            "case-sensitive"
-        };
-        let matcher = if self.fuzzy { "fuzzy" } else { "substring" };
         let mut parts = vec![];
         if kind.has_target() {
             parts.push(self.target.as_str());
         }
-        parts.push(case);
+        parts.push(self.case_name());
         if kind.has_fuzzy() {
-            parts.push(matcher);
+            parts.push(self.matcher_name());
         }
         parts
             .iter()

@@ -38,12 +38,9 @@ impl Repository {
         lock(&self.loaded_local_changes).files.count
     }
 
-    // Whether some of them are in conflict.
-    pub fn loaded_conflicts(&self) -> bool {
-        lock(&self.loaded_local_changes)
-            .files
-            .changes
-            .has_conflicts()
+    // How many of them are in conflict.
+    pub fn loaded_conflicts(&self) -> usize {
+        lock(&self.loaded_local_changes).files.changes.conflicts()
     }
 
     // The local changes loaded again after the working tree changed, for the page bar to count
@@ -290,9 +287,12 @@ pub struct LocalChanges {
 }
 
 impl LocalChanges {
-    pub fn has_conflicts(&self) -> bool {
-        let mut files = self.unstaged.iter();
-        files.any(|f| f.status == LocalChangeStatus::Conflicted)
+    // The number of files in conflict.
+    pub fn conflicts(&self) -> usize {
+        let files = self.unstaged.iter();
+        files
+            .filter(|f| f.status == LocalChangeStatus::Conflicted)
+            .count()
     }
 
     // Number of distinct paths with uncommitted changes, counting a path that is both staged and unstaged once.

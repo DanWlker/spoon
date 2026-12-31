@@ -463,32 +463,37 @@ pub fn match_ranges(
     ranges
 }
 
-// The keys while typing a search or filter, of what `kind` is searched.
-pub fn register_typing_keys(k: &mut Keys<SearchKind>) {
+// The keys while typing a search or filter, of what the kind says is searched; those of the options
+// say how they are set.
+pub fn register_typing_keys(k: &mut Keys<(SearchKind, SearchOptions)>) {
     use UserEvent::*;
     k.add(
         &[SearchTargetToggle],
         "target",
         "Toggle what the search of the commit list looks in",
     )
-    .when(|kind| kind.has_target());
+    .when(|(kind, _)| kind.has_target())
+    .short(|(_, options)| options.target.as_str().into());
     k.add(
         &[SmartCaseToggle],
         "smart case",
         "Toggle smart case or case-sensitive, for every search",
-    );
+    )
+    .short(|(_, options)| options.case_name().into());
     k.add(
         &[FuzzyToggle],
         "fuzzy",
         "Toggle fuzzy match, for every search but of text",
     )
-    .when(|kind| kind.has_fuzzy());
+    .when(|(kind, _)| kind.has_fuzzy())
+    .short(|(_, options)| options.matcher_name().into());
     k.add(&[Confirm], "apply", "Keep the query");
     k.add(&[Cancel], "cancel", "Clear the query");
 }
 
-pub fn typing_keys(kind: SearchKind) -> KeyList {
-    let mut keys = Keys::of(&kind);
+pub fn typing_keys(options: SearchOptions, kind: SearchKind) -> KeyList {
+    let view = (kind, options);
+    let mut keys = Keys::of(&view);
     register_typing_keys(&mut keys);
     keys.list()
 }

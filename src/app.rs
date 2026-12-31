@@ -81,7 +81,7 @@ enum StatusLine {
     Input {
         message: String,
         cursor_byte_index: usize,
-        metadata: String,
+        outcome: Option<SearchOutcome>,
     },
     SearchResult {
         outcome: SearchOutcome,
@@ -1116,12 +1116,12 @@ impl App<'_> {
             AppEvent::UpdateStatusInput {
                 message,
                 cursor_byte_index,
-                metadata,
+                outcome,
             } => {
                 self.shell.app_status.status_line = StatusLine::Input {
                     message,
                     cursor_byte_index,
-                    metadata,
+                    outcome,
                 };
             }
             AppEvent::UpdateSearchResult { outcome, options } => {
@@ -1314,7 +1314,7 @@ impl App<'_> {
     // The keys of what has the focus: the popup, the sidebar or the view.
     fn local_hints(&self) -> Vec<KeyHint> {
         if let Some(dialog) = self.visible_dialog() {
-            dialog.keys().hints()
+            dialog.keys(self.ctx.search_options.get()).hints()
         } else if self.shell.menu.is_some() {
             ActionMenu::keys().hints()
         } else if let Some(mut keys) = self.overlay_keys() {
@@ -1330,7 +1330,7 @@ impl App<'_> {
     // app's, the most useful first for the keys list.
     fn focused_keys(&self) -> KeyList {
         if let Some(Popup { dialog, .. }) = &self.shell.dialog {
-            return dialog.keys();
+            return dialog.keys(self.ctx.search_options.get());
         }
         if self.shell.menu.is_some() {
             return ActionMenu::keys();
@@ -2291,7 +2291,7 @@ impl App<'_> {
 
     fn sidebar_keys(&self) -> KeyList {
         if self.shell.sidebar.query().is_editing() {
-            return typing_keys(SearchKind::Names);
+            return typing_keys(self.ctx.search_options.get(), SearchKind::Names);
         }
         let mut keys = Keys::of(self);
         Self::register_sidebar_keys(&mut keys);
@@ -2730,7 +2730,9 @@ impl App<'_> {
             return;
         };
         // only its keys working there, while not typing, which takes every key
-        let event = event.filter(|event| dialog.is_editing() || dialog.keys().takes(*event));
+        let event = event.filter(|event| {
+            dialog.is_editing() || dialog.keys(self.ctx.search_options.get()).takes(*event)
+        });
         let outcome = dialog.handle_key(event, key);
         self.end_dialog(outcome);
         // any other key shows the popup it acts on

@@ -723,9 +723,9 @@ impl<'a> CommitListState<'a> {
         true
     }
 
-    // How the applied search went, None without one.
+    // How the search went, typed or kept, None without one.
     pub fn search_outcome(&self) -> Option<SearchOutcome> {
-        let query = self.query.search().filter(|_| self.search_applied())?;
+        let query = self.query.search()?;
         // the matches are still those of the search before
         if self.is_search_pending() {
             let query = query.to_string();

@@ -428,8 +428,8 @@ impl<'a> LocalChangesState<'a> {
         self.change_count
     }
 
-    pub fn has_conflicts(&self) -> bool {
-        self.changes.has_conflicts()
+    pub fn conflicts(&self) -> usize {
+        self.changes.conflicts()
     }
 
     pub fn focus_section(&mut self, section: LocalChangesSection) {
@@ -1138,7 +1138,10 @@ impl<'a> LocalChangesState<'a> {
     // The keys of what has the focus, for the status bar; not the ones moving around.
     pub fn keys(&self) -> KeyList {
         if self.is_typing_query() {
-            return crate::widget::tree_query::typing_keys(self.query_kind());
+            return crate::widget::tree_query::typing_keys(
+                self.ctx.search_options.get(),
+                self.query_kind(),
+            );
         }
         let mut keys = Keys::of(self);
         if self.is_editing() {

@@ -584,10 +584,10 @@ impl<'a> DetailView<'a> {
 
     pub fn keys(&self) -> KeyList {
         if self.is_typing_query() {
-            return typing_keys(self.query_kind());
+            return typing_keys(self.ctx.search_options.get(), self.query_kind());
         }
         if self.list_focused && self.as_list_state().is_typing_search() {
-            return typing_keys(SearchKind::Commits);
+            return typing_keys(self.ctx.search_options.get(), SearchKind::Commits);
         }
         let mut keys = Keys::of(self);
         Self::register_keys(&mut keys);
@@ -862,7 +862,7 @@ impl<'a> DetailView<'a> {
             } else if event == UserEvent::Cancel && picked {
                 false
             } else {
-                handle_search_event(state, &ctx, &tx, event)
+                handle_search_event(state, &tx, event)
             };
             if handled {
                 if *self.as_list_state().selected_commit_hash() != before {

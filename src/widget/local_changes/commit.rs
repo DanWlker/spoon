@@ -398,7 +398,7 @@ impl LocalChangesState<'_> {
     // going on with it, like lazygit; git's message gone means the rebase went on to another stop,
     // like `m s` to one to edit, which has nothing resolved to commit.
     pub(super) fn offer_resolved_commit(&mut self) {
-        let conflicted = self.changes.has_conflicts();
+        let conflicted = self.changes.conflicts() > 0;
         let resolved = std::mem::replace(&mut self.draft.conflicted, conflicted) && !conflicted;
         if resolved
             && self.repository.operation_in_progress() == Some(Operation::Rebase)

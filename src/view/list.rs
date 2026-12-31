@@ -50,8 +50,8 @@ pub fn searching_waits(state: &CommitListState, event: UserEvent) -> bool {
 // Before drawing: the search of `state` starts once typing settles, or right away when `now`,
 // before a key acting on its matches; once found, the status line says how it went.
 pub fn poll_commit_search(state: &mut CommitListState, tx: &Sender, now: bool) {
-    if state.poll_search(tx, now) && !state.is_typing_search() {
-        update_matched_message(state, tx);
+    if state.poll_search(tx, now) {
+        send_search_status(state, tx);
     }
 }
 
@@ -92,7 +92,7 @@ impl<'a> ListView<'a> {
             self.as_mut_list_state().clear_picks();
             return;
         }
-        if handle_search_event(self.as_mut_list_state(), &ctx, &tx, event) {
+        if handle_search_event(self.as_mut_list_state(), &tx, event) {
             return;
         }
         match event {
@@ -186,7 +186,7 @@ impl<'a> ListView<'a> {
 
     pub fn keys(&self) -> KeyList {
         if self.as_list_state().is_typing_search() {
-            return typing_keys(SearchKind::Commits);
+            return typing_keys(self.ctx.search_options.get(), SearchKind::Commits);
         }
         let mut keys = Keys::of(self);
         Self::register_keys(&mut keys);
@@ -512,26 +512,25 @@ pub fn type_commit_search(
     if type_query(ctx, state.query_mut(), key, SearchKind::Commits).is_some() {
         state.search_changed();
     }
-    if state.is_typing_search() {
-        tx.send(query_status(ctx, state.query(), SearchKind::Commits));
-    } else {
-        update_matched_message(state, tx);
+    send_search_status(state, tx);
+}
+
+// The search being typed, else how the one kept went.
+fn send_search_status(state: &CommitListState, tx: &Sender) {
+    match state.is_typing_search() {
+        true => tx.send(query_status(state.query(), state.search_outcome())),
+        false => update_matched_message(state, tx),
     }
 }
 
 // The keys of the search of the commit list while not typing it: starting it and going through
 // its matches; its options toggle only while it is typed, as in every search. Returns whether `event` was one.
-pub fn handle_search_event(
-    state: &mut CommitListState,
-    ctx: &AppContext,
-    tx: &Sender,
-    event: UserEvent,
-) -> bool {
+pub fn handle_search_event(state: &mut CommitListState, tx: &Sender, event: UserEvent) -> bool {
     let applied = state.search_applied();
     match event {
         UserEvent::Search => {
             state.start_search();
-            tx.send(query_status(ctx, state.query(), SearchKind::Commits));
+            tx.send(query_status(state.query(), state.search_outcome()));
         }
         UserEvent::GoToNext | UserEvent::GoToPrevious if applied => {
             state.select_next_match(Toward::of(event, UserEvent::GoToNext));

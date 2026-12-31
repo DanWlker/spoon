@@ -221,7 +221,7 @@ impl HelpView {
 
     pub fn keys(&self) -> KeyList {
         if self.query.is_editing() {
-            return typing_keys(SearchKind::Names);
+            return typing_keys(self.ctx.search_options.get(), SearchKind::Names);
         }
         let mut keys = Keys::of(self);
         Self::register_keys(&mut keys);
@@ -238,8 +238,7 @@ impl HelpView {
             self.filter = self.query.typed_filter().map(String::from);
             self.apply_filter();
         }
-        self.tx
-            .send(query_status(&self.ctx, &self.query, SearchKind::Names));
+        self.tx.send(query_status(&self.query, None));
     }
 
     pub fn handle_event(&mut self, event: UserEvent) {
@@ -251,8 +250,7 @@ impl HelpView {
             }
             UserEvent::Search => {
                 self.query.start_filter(self.filter.as_deref());
-                self.tx
-                    .send(query_status(&self.ctx, &self.query, SearchKind::Names));
+                self.tx.send(query_status(&self.query, None));
             }
             // the filter first
             UserEvent::Cancel if self.filter.is_some() => {
