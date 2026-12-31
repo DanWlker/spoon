@@ -254,6 +254,8 @@ struct AppStatus {
     // the keys pressed while what they act on loads, in order, see `App::run_kept`
     kept: VecDeque<Kept>,
     view_area: Rect,
+    // of the last layout, see `App::prepare_render`
+    screen_width: u16,
     pending_clear: PendingClear,
     // the graph images of the last frame, see `App::draw`
     images: crate::protocol::DrawnImages,
@@ -586,10 +588,6 @@ enum GraphFilter {
 impl AppShell {
     fn sidebar_focused(&self) -> bool {
         self.sidebar_mode == SidebarMode::Focused
-    }
-
-    fn sidebar_collapsed(&self) -> bool {
-        self.sidebar_mode == SidebarMode::Collapsed
     }
 
     // The revisions whose history the graph shows, None for all.
@@ -1177,6 +1175,7 @@ impl App<'_> {
     // Lays the page out in the screen's `area` before handling the next events and drawing; the
     // keys kept run once what they act on is loaded, see `Kept`.
     fn prepare_render(&mut self, area: Rect) {
+        self.shell.app_status.screen_width = area.width;
         let [_, view_area, _] = split_app_areas(area);
         let [sidebar_area, view_area] = self.split_sidebar(view_area);
         let scrolloff = self.ctx.ui_config.common.scrolloff as usize;
@@ -1417,7 +1416,7 @@ impl App<'_> {
     fn frame_clear(&mut self) -> PendingClear {
         let layout = FrameLayout {
             view: self.view.kind(),
-            sidebar_collapsed: self.shell.sidebar_collapsed(),
+            sidebar_collapsed: self.sidebar_collapsed(),
             panels: self.ctx.layout.borrow().version(),
         };
         let clear = match self.shell.last_frame.replace(layout) {
@@ -1467,7 +1466,7 @@ impl App<'_> {
         }
         self.render_page_bar(f, page_bar_area);
         let [sidebar_area, view_area] = self.split_sidebar(app_area);
-        if self.sidebar_shown() && !self.shell.sidebar_collapsed() {
+        if self.sidebar_shown() && !self.sidebar_collapsed() {
             self.ctx
                 .layout
                 .borrow_mut()
@@ -1478,7 +1477,7 @@ impl App<'_> {
 
         // views are replaced while switching pages, they take the focus as they are drawn
         if self.sidebar_shown() {
-            let sidebar = RefList::new(self.ctx.clone(), self.shell.sidebar_mode);
+            let sidebar = RefList::new(self.ctx.clone(), self.sidebar_mode());
             f.render_stateful_widget(sidebar, sidebar_area, &mut self.shell.sidebar);
         }
         self.view
@@ -1567,11 +1566,25 @@ impl App<'_> {
         !matches!(self.view, View::LocalChanges(_))
     }
 
+    // How the sidebar shows: on a narrow screen it makes room for the page unless it has the focus.
+    fn sidebar_mode(&self) -> SidebarMode {
+        match self.shell.sidebar_mode {
+            SidebarMode::Shown if self.shell.app_status.screen_width < NARROW_WIDTH => {
+                SidebarMode::Collapsed
+            }
+            mode => mode,
+        }
+    }
+
+    fn sidebar_collapsed(&self) -> bool {
+        self.sidebar_mode() == SidebarMode::Collapsed
+    }
+
     // The sidebar on the left and the page.
     fn split_sidebar(&self, area: Rect) -> [Rect; 2] {
         let width = if !self.sidebar_shown() {
             0
-        } else if self.shell.sidebar_collapsed() {
+        } else if self.sidebar_collapsed() {
             COLLAPSED_SIDEBAR_WIDTH.min(area.width)
         } else {
             sidebar_width(&self.ctx, area.width)
@@ -1587,6 +1600,9 @@ pub fn sidebar_width(ctx: &AppContext, total: u16) -> u16 {
     let width = ctx.layout.borrow().size(Panel::Sidebar, default);
     fit_size(width, total, 10, 20)
 }
+
+// a screen narrower than this has little room for the subjects of the commits beside the sidebar
+const NARROW_WIDTH: u16 = 100;
 
 // " [1] " and the border on its right
 const COLLAPSED_SIDEBAR_WIDTH: u16 = 7;
@@ -1815,6 +1831,13 @@ impl App<'_> {
                 Some(_) => short.into(),
             }
         };
+        // first, as the status bar cuts the last ones: it has all the others
+        k.add(
+            &[HelpToggle],
+            "keys list",
+            "Search the actions of the focused panel and run one",
+        )
+        .when(page);
         k.add(
             &[KeysToggle],
             "keys",
@@ -1852,12 +1875,6 @@ impl App<'_> {
         k.quiet(
             &[CommandLog],
             "Show the git commands run that changed the repository, with their output",
-        )
-        .when(page);
-        k.add(
-            &[HelpToggle],
-            "keys list",
-            "Search the actions of the focused panel and run one",
         )
         .when(page);
         k.add(
@@ -2384,7 +2401,7 @@ impl App<'_> {
         // the graph page opens on the sidebar, [1], unless it was shrunk out of the way
         if matches!(self.view, View::LocalChanges(_)) {
             self.show_graph_page();
-            if !self.shell.sidebar_collapsed() {
+            if !self.sidebar_collapsed() {
                 self.focus_sidebar();
             }
         } else {
@@ -3024,8 +3041,7 @@ impl App<'_> {
             Direction::Up => (Size::Height, -1),
             Direction::Down => (Size::Height, 1),
         };
-        let sidebar =
-            (!self.shell.sidebar_collapsed() && size == Size::Width).then_some(Panel::Sidebar);
+        let sidebar = (!self.sidebar_collapsed() && size == Size::Width).then_some(Panel::Sidebar);
         // the window over everything, else the sidebar or the page with the focus
         let panel = match &self.shell.overlay {
             Some(Overlay::File(window)) => window.resizable_panel(size),

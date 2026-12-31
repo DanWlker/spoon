@@ -1404,7 +1404,7 @@ impl<'a> LocalChangesState<'a> {
         if self.submodule().is_none() {
             return;
         }
-        let diff = local_changes_areas(&self.ctx, area, &self.changes.staged).diff;
+        let diff = local_changes_areas(&self.ctx, area, self).diff;
         if let Some(submodule) = self.submodule_mut() {
             // the panel's borders and the note line
             submodule.set_list_height(diff.height.saturating_sub(3) as usize);
@@ -2301,7 +2301,7 @@ impl<'a> StatefulWidget for LocalChangesPanel<'a> {
     type State = LocalChangesState<'a>;
 
     fn render(self, area: Rect, buf: &mut Buffer, state: &mut Self::State) {
-        let areas = local_changes_areas(&self.ctx, area, &state.changes.staged);
+        let areas = local_changes_areas(&self.ctx, area, state);
         self.render_file_section(state, LocalChangesSection::Unstaged, areas.unstaged, buf);
         self.render_file_section(state, LocalChangesSection::Staged, areas.staged, buf);
         if let Beside::Conflict(_) | Beside::ConflictLoading(..) = state.beside {
@@ -2326,12 +2326,16 @@ struct LocalChangesAreas {
     commit: Rect,
 }
 
-// With nothing staged, the staged files are a box of one row, the unstaged ones taking the room.
+// What has nothing to show is a box of one row, leaving the room to the panel above it: the staged
+// files with none, and the message until there is one or it takes the focus.
 fn local_changes_areas(
     ctx: &AppContext,
     area: Rect,
-    staged: &[LocalChangeFile],
+    state: &LocalChangesState,
 ) -> LocalChangesAreas {
+    const EMPTY_HEIGHT: u16 = 3;
+    let none_staged = state.changes.staged.is_empty();
+    let no_message = state.draft.is_empty() && !state.is_commit_focused();
     let mut layout = ctx.layout.borrow_mut();
     // each keeps some room
     let files_width = fit_size(
@@ -2342,16 +2346,15 @@ fn local_changes_areas(
     );
     let [files_area, right_area] =
         Layout::horizontal([Constraint::Length(files_width), Constraint::Min(0)]).areas(area);
-    let commit_height = fit_size(
-        layout.size(Panel::Commit, COMMIT_AREA_HEIGHT),
-        right_area.height,
-        3,
-        3,
-    );
+    let commit_height = match no_message {
+        true => EMPTY_HEIGHT,
+        false => layout.size(Panel::Commit, COMMIT_AREA_HEIGHT),
+    };
+    let commit_height = fit_size(commit_height, right_area.height, 3, 3);
     let [diff_area, commit_area] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(commit_height)]).areas(right_area);
-    let unstaged_height = match staged.is_empty() {
-        true => files_area.height.saturating_sub(3),
+    let unstaged_height = match none_staged {
+        true => files_area.height.saturating_sub(EMPTY_HEIGHT),
         false => fit_size(
             layout.size(Panel::Unstaged, files_area.height / 2),
             files_area.height,
@@ -2363,11 +2366,13 @@ fn local_changes_areas(
         Layout::vertical([Constraint::Length(unstaged_height), Constraint::Min(0)])
             .areas(files_area);
     layout.place(Panel::Files, files_area, Edge::Right);
-    // no border to move with nothing staged
-    if !staged.is_empty() {
+    // the border of an empty box doesn't move
+    if !none_staged {
         layout.place(Panel::Unstaged, unstaged_area, Edge::Bottom);
     }
-    layout.place(Panel::Commit, commit_area, Edge::Top);
+    if !no_message {
+        layout.place(Panel::Commit, commit_area, Edge::Top);
+    }
     LocalChangesAreas {
         unstaged: unstaged_area,
         staged: staged_area,
@@ -3134,6 +3139,34 @@ mod tests {
         assert!(state.keys().takes(UserEvent::GoToBottom));
         state.step(Step::Last);
         assert_eq!(state.commit_field(), Some(CommitField::Description));
+        Ok(())
+    }
+
+    // The commit message is a box of one row while empty; it grows with the focus, or a message.
+    #[test]
+    fn test_an_empty_message_is_a_small_box() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::test_support::ui::{find_row, test_ctx};
+        use ratatui::buffer::Buffer;
+
+        let dir = tempfile::tempdir()?;
+        GitRepository::new(dir.path()).init();
+        let repository = Repository::load(dir.path(), SortCommit::Chronological, None)?;
+        let mut state = LocalChangesState::load(&repository);
+        // the row the box starts at, of 20
+        let top = |state: &mut LocalChangesState| {
+            let area = Rect::new(0, 0, 90, 20);
+            let mut buf = Buffer::empty(area);
+            LocalChangesPanel::new(test_ctx(), true).render(area, &mut buf, state);
+            assert_eq!(find_row(&buf, "[Commit]"), 19);
+            find_row(&buf, "[3] Commit")
+        };
+        assert_eq!(top(&mut state), 17);
+        state.chosen = Focus::Commit(CommitField::Summary);
+        assert_eq!(top(&mut state), 20 - COMMIT_AREA_HEIGHT);
+        state.chosen = Focus::Files;
+        assert_eq!(top(&mut state), 17);
+        state.draft.description = TextArea::new("why");
+        assert_eq!(top(&mut state), 20 - COMMIT_AREA_HEIGHT);
         Ok(())
     }
 

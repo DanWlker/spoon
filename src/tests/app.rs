@@ -1341,7 +1341,7 @@ fn test_sidebar_focused_shrunk_and_grown_back() {
     let mode = |focused, collapsed| {
         check(move |app: &App| {
             assert_eq!(app.shell.sidebar_focused(), focused);
-            assert_eq!(app.shell.sidebar_collapsed(), collapsed);
+            assert_eq!(app.sidebar_collapsed(), collapsed);
         })
     };
     harness.run(vec![
@@ -5111,6 +5111,34 @@ fn test_click_on_the_message_box_types_in_it() {
     ]);
 }
 
+// On a narrow screen the sidebar shrinks to its number, leaving the room to the commits, and grows
+// back while it has the focus; on a wide one it always shows.
+#[test]
+fn test_sidebar_shrinks_on_a_narrow_screen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path());
+    let mut harness = Harness::new(&path, launch());
+    harness.run(vec![vec![Step::Act(Box::new(|app: &mut App| {
+        let shown = |app: &mut App, width: u16| {
+            app.prepare_render(Rect::new(0, 0, width, 24));
+            let backend = ratatui::backend::TestBackend::new(width, 24);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            let frame = terminal.draw(|f| app.render(f, &[])).unwrap();
+            let text: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
+            assert!(text.contains("[1]"));
+            text.contains("[1] Refs")
+        };
+        for (width, wide) in [(80, false), (99, false), (100, true)] {
+            assert_eq!(shown(app, width), wide, "{width}");
+        }
+        app.focus_sidebar();
+        assert!(shown(app, 80));
+        app.blur_sidebar();
+        assert!(!shown(app, 80));
+        assert!(shown(app, 160));
+    }))]]);
+}
+
 // The status bar of a page shows the main keys only; those left out are in the keys list, and shown
 // by a window, which has no such list.
 #[test]
@@ -5126,7 +5154,7 @@ fn test_status_bar_shows_the_main_keys() {
     };
     harness.run(vec![
         check(move |app| {
-            let main = ["push", "pull", "fetch", "switch page", "keys list"];
+            let main = ["keys list", "push", "pull", "fetch", "switch page"];
             assert_eq!(actions(app), main);
         }),
         keys("@"),
@@ -7054,14 +7082,14 @@ fn test_thumb_press_goes_into_a_diff_where_it_is() {
     harness.run(vec![
         keys("enter ctrl-d ctrl-d ctrl-d ctrl-d ctrl-d ctrl-d esc"),
         local_scope(Scope::LocalChanges),
-        first_shown("CHANGED200"),
+        first_shown("CHANGED220"),
         vec![Step::Locate("█", (0, 0))],
         mouse_now(MouseEventKind::Down(MouseButton::Left)),
         local_scope(Scope::LocalChangesDiff),
-        first_shown("CHANGED200"),
+        first_shown("CHANGED220"),
         // the hunk after it next, shown already
         keys("j"),
-        first_shown("CHANGED200"),
+        first_shown("CHANGED220"),
     ]);
 }
 

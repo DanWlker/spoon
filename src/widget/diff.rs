@@ -1435,6 +1435,14 @@ impl ParsedDiff {
         shown(text)
     }
 
+    // The line the hunk of the header `row` starts at, in the new file; in the old one of a file
+    // deleted.
+    fn hunk_line(&self, row: &DiffRow) -> usize {
+        let start = self.raw[..row.text.start].rfind('\n').map_or(0, |i| i + 1);
+        let header = parse_hunk_header(&self.raw[start..]);
+        header.map_or(0, |(old, _, new)| if new == 0 { old } else { new })
+    }
+
     // The bytes of the text of `row`, as shown, that differ from the line it replaces, or that
     // replaces it.
     pub fn row_emphasis(&self, row: &DiffRow) -> &[Range<usize>] {
@@ -1629,7 +1637,13 @@ pub fn parse_diff_until(diff: &str, cancel: &Cancel) -> ParsedDiff {
                     old_count,
                     body: end..end,
                 });
-                rows.push(DiffRow::without_numbers(DiffRowKind::Hunk, bytes(0)));
+                // what git says the hunk is in, like a function, after the second "@@"
+                let heading = line
+                    .match_indices("@@")
+                    .nth(1)
+                    .map_or(line.len(), |(i, _)| i + 2);
+                let heading = heading + usize::from(line[heading..].starts_with(' '));
+                rows.push(DiffRow::without_numbers(DiffRowKind::Hunk, bytes(heading)));
                 continue;
             }
         }
@@ -2020,6 +2034,12 @@ fn diff_line<'a>(
         Gutter::Both => format!("{} {} ", number(row.old), number(row.new)),
         Gutter::Old => format!("{} ", number(row.old)),
         Gutter::New => format!("{} ", number(row.new)),
+    };
+    // where a hunk is, before its heading; not part of it, so a search doesn't find it
+    let gutter = match (row.kind, diff.row_text(row).is_empty()) {
+        (DiffRowKind::Hunk, true) => format!("{gutter}line {}", diff.hunk_line(row)),
+        (DiffRowKind::Hunk, false) => format!("{gutter}line {} · ", diff.hunk_line(row)),
+        _ => gutter,
     };
     let text_color = match row.kind {
         DiffRowKind::Hunk => theme.diff_hunk_fg,
@@ -2420,11 +2440,11 @@ mod tests {
             )
         };
         let expected_rows = vec![
-            row(DiffRowKind::Hunk, None, None, "@@ -3,2 +3,2 @@ ctx"),
+            row(DiffRowKind::Hunk, None, None, "ctx"),
             row(DiffRowKind::Context, Some(3), Some(3), "keep"),
             row(DiffRowKind::Removed, Some(4), None, "old"),
             row(DiffRowKind::Added, None, Some(4), "new"),
-            row(DiffRowKind::Hunk, None, None, "@@ -20 +20 @@"),
+            row(DiffRowKind::Hunk, None, None, ""),
             row(DiffRowKind::Removed, Some(20), None, "a"),
             row(DiffRowKind::Added, None, Some(20), "b"),
         ];
@@ -3089,7 +3109,7 @@ diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-x\n+y\n";
         assert_eq!(
             rows,
             [
-                ("@@ -1,5 +1,5 @@", "*"),
+                ("", "*"),
                 ("ctx", "ctx"),
                 ("", "totally new"),
                 ("call(a, 1);", "call(b, 1);"),
@@ -3328,5 +3348,29 @@ diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-x\n+y\n";
 
         let one = parse_diff(&file("one"));
         assert!(one.rows.iter().all(|row| row.kind != Gap));
+    }
+
+    // The header of a hunk says the line it starts at and what it is in, not git's "@@ ... @@"; a
+    // search finds only what it is in, and a patch keeps git's.
+    #[test]
+    fn test_hunk_headers_say_where_they_are() {
+        let diff = parse_diff(concat!(
+            "diff --git a/f b/f\n--- a/f\n+++ b/f\n",
+            "@@ -3,2 +5,2 @@ fn draw() { // @@\n-a\n+b\n",
+            "@@ -20 +22 @@\n-a\n+b\n",
+            "@@ -30,1 +0,0 @@\n-a\n",
+        ));
+        let lines = diff_lines(&diff, &ColorTheme::default(), 0..diff.rows.len(), 60);
+        let headers: Vec<_> = (diff.hunks.iter())
+            .map(|hunk| lines[hunk.rows.start].to_string().trim_start().to_string())
+            .collect();
+        assert_eq!(
+            headers,
+            ["line 5 · fn draw() { // @@", "line 22", "line 30"]
+        );
+        let found = |query| matching_rows(&diff, query, SearchOptions::default());
+        assert_eq!(found("draw"), [0]);
+        assert!(found("line").is_empty());
+        assert_eq!(&diff.raw[diff.hunks[1].header.clone()], "@@ -20 +22 @@\n");
     }
 }

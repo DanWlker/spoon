@@ -1578,7 +1578,7 @@ mod tests {
             // the author and the day shown on each row, "-" for none
             let shown = |state: &mut CommitListState, height: u16| {
                 state.ensure_visible_graph_uploaded();
-                let area = Rect::new(0, 0, 90, height);
+                let area = Rect::new(0, 0, 110, height);
                 let mut buf = Buffer::empty(area);
                 CommitList::new(test_ctx()).render(area, &mut buf, state);
                 let row = |y| {

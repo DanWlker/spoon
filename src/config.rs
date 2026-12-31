@@ -231,7 +231,7 @@ pub struct CoreExternalConfig {
 #[derive(Debug, Clone, PartialEq, Eq, SmartDefault, Validate)]
 pub struct UiListConfig {
     #[garde(range(min = 1))]
-    #[default = 20]
+    #[default = 40]
     pub subject_min_width: u16,
     #[garde(length(min = 1), custom(validate_date_format))]
     #[default = "%Y-%m-%d"]
@@ -394,7 +394,7 @@ mod tests {
                     scrolloff: 0,
                 },
                 list: UiListConfig {
-                    subject_min_width: 20,
+                    subject_min_width: 40,
                     date_format: "%Y-%m-%d".into(),
                     date_width: 10,
                     date_local: true,
@@ -453,7 +453,7 @@ mod tests {
             cursor_type = { virtual = "|" }
             scrolloff = 3
             [ui.list]
-            subject_min_width = 40
+            subject_min_width = 30
             date_format = "%Y/%m/%d"
             date_width = 20
             date_local = false
@@ -516,7 +516,7 @@ mod tests {
                     scrolloff: 3,
                 },
                 list: UiListConfig {
-                    subject_min_width: 40,
+                    subject_min_width: 30,
                     date_format: "%Y/%m/%d".into(),
                     date_width: 20,
                     date_local: false,
@@ -582,7 +582,7 @@ mod tests {
                     scrolloff: 0,
                 },
                 list: UiListConfig {
-                    subject_min_width: 20,
+                    subject_min_width: 40,
                     date_format: "%Y/%m/%d".into(),
                     date_width: 10,
                     date_local: true,

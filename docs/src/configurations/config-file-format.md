@@ -30,7 +30,7 @@ cursor_type = "native"
 scrolloff = 0
 
 [ui.list]
-subject_min_width = 20
+subject_min_width = 40
 date_format = "%Y-%m-%d"
 date_width = 10
 date_local = true
@@ -308,7 +308,7 @@ The minimum number of visible rows to keep above and below the selected row wher
 The minimum width of a subject in the commit list. Each row shows the graph, the subject starting right after that row's graph (like `git log --graph`), then the author name, the hash and the date. When the widest graph, this minimum and the other columns don't fit, the name is left out first, then the date, then the hash.
 
 - type: `u16`
-- default: `20`
+- default: `40`
 
 ### `ui.list.date_format`
 
@@ -365,7 +365,7 @@ Whether to show a author/committer date in the commit detail in local timezone.
 
 ### `ui.refs.width`
 
-The width of the refs sidebar on the left.
+The width of the refs sidebar on the left. On a screen narrower than 100 columns, it shrinks to its number while it doesn't have the focus.
 
 - type: `u16`
 - default: `26`

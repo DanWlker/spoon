@@ -933,7 +933,7 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "         @@ -1,2 +1,2 @@",
+                "         line 1",
                 "   1 a         │  1 a",
                 "▌  2 old one   │  2 new one",
                 "",
