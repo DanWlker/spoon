@@ -48,8 +48,9 @@ pub struct HelpView {
     tx: Sender,
 }
 
-// The width of the column of the keys, which nearly all fit, like "ctrl-d/ctrl-u".
-const KEY_COLUMN: usize = 13;
+// The width of the column of the keys, which nearly all fit, like "ctrl-d/ctrl-u"; the others go on
+// in the lines under theirs, see `Shown::MoreKeys`.
+const KEY_COLUMN: usize = 14;
 
 // A line of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +60,22 @@ enum Shown {
     Heading(String),
     // the index of its row
     Action(usize),
+    // the keys of the action above that its line has no room for; never selected
+    MoreKeys(String),
+}
+
+// The keys in lines of the column, broken after a "/" between two of them.
+fn key_lines(keys: &str) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    for key in keys.split_inclusive('/') {
+        let line = lines.last_mut().expect("never empty");
+        if !line.is_empty() && line.width() + key.width() > KEY_COLUMN {
+            lines.push(key.into());
+        } else {
+            line.push_str(key);
+        }
+    }
+    lines
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,13 +262,14 @@ impl HelpView {
         true
     }
 
-    // The selection moved from the line `from`: past a heading and the gap above it, the way it
-    // moved, but the first heading, which has nothing above it.
+    // The selection moved from the line `from`: past the lines which aren't an action, the way it
+    // moved, or back where the list ends.
     fn leave_heading(&mut self, from: usize) {
+        let last = self.shown.len().saturating_sub(1);
         let mut at = self.cursor.selected();
         let mut up = at < from;
-        while let Some(Shown::Gap | Shown::Heading(_)) = self.shown.get(at) {
-            up &= at > 0;
+        while !matches!(self.shown.get(at), None | Some(Shown::Action(_))) {
+            up = if up { at > 0 } else { at == last };
             at = if up { at - 1 } else { at + 1 };
         }
         self.cursor.select(at, self.shown.len());
@@ -285,6 +303,8 @@ impl HelpView {
                 self.shown.push(Shown::Heading(heading.clone()));
             }
             self.shown.push(Shown::Action(i));
+            let more = key_lines(&row.keys).into_iter().skip(1);
+            self.shown.extend(more.map(Shown::MoreKeys));
         }
         self.cursor.select(0, self.shown.len());
         self.leave_heading(0);
@@ -296,7 +316,7 @@ impl HelpView {
         let theme = &ctx.color_theme;
         let actions = self.shown.iter().filter_map(|line| match line {
             Shown::Action(row) => Some(&self.rows[*row]),
-            Shown::Gap | Shown::Heading(_) => None,
+            _ => None,
         });
         let notes = [actions.clone().count().to_string()]
             .into_iter()
@@ -328,15 +348,13 @@ impl HelpView {
             .borrow_mut()
             .record(Target::KeysList, inner, shown);
 
-        // at most a third of the width, for the text; the few keys longer than the column move
-        // their own text along, rather than everyone's away from its keys
-        let max_width = inner.width as usize / 3;
-        let key_width = actions
-            .map(|row| row.keys.width())
-            .max()
-            .unwrap_or(0)
-            .min(KEY_COLUMN)
-            .min(max_width);
+        // at most a third of the width, for the text
+        let key_width = KEY_COLUMN.min(inner.width as usize / 3);
+        // keys are ASCII names, cut to the column; from the left, under the heading
+        let key_column = |keys: &str| {
+            let keys: String = keys.chars().take(key_width).collect();
+            key_span(format!("  {keys:<key_width$}  "), theme)
+        };
         let filter = self.filter.as_deref();
         let options = ctx.search_options.get();
         for (n, line) in lines {
@@ -353,15 +371,17 @@ impl HelpView {
                     heading.render(area, f.buffer_mut());
                     continue;
                 }
+                Shown::MoreKeys(keys) => {
+                    key_column(keys).render(area, f.buffer_mut());
+                    continue;
+                }
                 Shown::Gap => continue,
             };
             let style = Style::default().fg(match row.place {
                 Place::Here(..) => theme.fg,
                 Place::Elsewhere(_) => theme.muted_fg,
             });
-            // keys are ASCII names; from the left, under the heading
-            let keys: String = row.keys.chars().take(max_width).collect();
-            let mut spans = vec![key_span(format!("  {keys:<key_width$}  "), theme)];
+            let mut spans = vec![key_column(&key_lines(&row.keys)[0])];
             spans.extend(highlighted_text(
                 row.text,
                 row.text.len(),
@@ -609,6 +629,35 @@ mod tests {
         assert_eq!(selected.len(), help.rows.len());
     }
 
+    // More keys than their column holds go on under them, the descriptions all in one column.
+    #[test]
+    fn test_long_keys_leave_the_descriptions_aligned() {
+        assert_eq!(key_lines("/"), ["/"]);
+        assert_eq!(key_lines("ctrl-d/ctrl-u"), ["ctrl-d/ctrl-u"]);
+        let ec = EventController::without_terminal();
+        let mut help = list(&ec);
+        // the only match, so its second line ends the list
+        help.handle_event(UserEvent::Search);
+        type_text(&mut help, "Focus the panel beside");
+        let backend = ratatui::backend::TestBackend::new(60, 10);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let frame = terminal.draw(|f| help.render(f, f.area())).unwrap();
+        let row = |y| -> String { (0..60).map(|x| frame.buffer[(x, y)].symbol()).collect() };
+        assert!(
+            row(2).starts_with("│▌  ctrl-h/ctrl-l/  Focus"),
+            "{}",
+            row(2)
+        );
+        assert!(row(3).starts_with("│   ctrl-k/ctrl-j   "), "{}", row(3));
+        for event in [UserEvent::NavigateDown, UserEvent::GoToBottom] {
+            help.handle_event(event);
+            assert!(matches!(
+                help.shown[help.cursor.selected()],
+                Shown::Action(_)
+            ));
+        }
+    }
+
     #[test]
     fn test_draws_in_a_narrow_terminal() {
         let ec = EventController::without_terminal();
@@ -660,7 +709,7 @@ mod tests {
         );
         assert!(row(1).contains("─── "), "{}", row(1));
         assert!(
-            row(2).starts_with("│▌  r              Rebase"),
+            row(2).starts_with("│▌  r               Rebase"),
             "{}",
             row(2)
         );
