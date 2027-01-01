@@ -1180,7 +1180,7 @@ pub fn highlighted_cut(
 
 // The refs at the commit as labels tinted with their colors, each with its icon: branches and remote
 // branches in the color of their line, tags and stashes, what `search` matches in their names
-// highlighted. What is checked out is bold. The commit list and the details show them alike.
+// highlighted. What is checked out is filled with its color. The commit list and the details show them alike.
 pub fn refs_spans(
     commit_info: &CommitInfo,
     search: Option<&str>,
@@ -1190,7 +1190,7 @@ pub fn refs_spans(
 ) -> Vec<Span<'static>> {
     let mut spans = vec![];
     if matches!(head, Head::Detached { target } if *target == commit_info.commit.commit_hash) {
-        let style = ref_label_style(color_theme.list_ref_head_fg).bold();
+        let style = filled_label_style(color_theme.list_ref_head_fg).bold();
         spans.push(cap(LEFT_CAP, style));
         spans.push(Span::styled("HEAD", style));
         spans.push(cap(RIGHT_CAP, style));
@@ -1202,14 +1202,15 @@ pub fn refs_spans(
     };
     for r in &commit_info.refs {
         let name = r.name();
-        let style = ref_label_style(match r {
-            Ref::Branch { .. } | Ref::RemoteBranch { .. } => commit_info.line_color,
-            Ref::Tag { .. } => color_theme.list_ref_tag_fg,
-            Ref::Stash { .. } => color_theme.list_ref_stash_fg,
-        });
         let style = match r {
-            Ref::Branch { name, .. } if head_branch == Some(name.as_str()) => style.bold(),
-            _ => style,
+            Ref::Branch { name, .. } if head_branch == Some(name.as_str()) => {
+                filled_label_style(commit_info.line_color).bold()
+            }
+            Ref::Branch { .. } | Ref::RemoteBranch { .. } => {
+                ref_label_style(commit_info.line_color)
+            }
+            Ref::Tag { .. } => ref_label_style(color_theme.list_ref_tag_fg),
+            Ref::Stash { .. } => ref_label_style(color_theme.list_ref_stash_fg),
         };
         let icon = match r {
             Ref::Branch { .. } if commit_info.with_upstream.contains(&name) => Some(UPSTREAM_ICON),
@@ -1251,18 +1252,24 @@ fn cap(symbol: &'static str, style: Style) -> Span<'static> {
 // A ref label in `color`, on a dark tint of it; not bold on the selected row either, whose subject
 // is, as bold says what is checked out.
 fn ref_label_style(color: Color) -> Style {
-    let style = Style::default().not_bold();
     match color {
         Color::Rgb(r, g, b) => {
             let [ir, ig, ib] = INK;
             let tint = |c: u8, base: u8| ((u16::from(c) * 3 + u16::from(base) * 7) / 10) as u8;
-            style
-                .fg(color)
-                .bg(Color::Rgb(tint(r, ir), tint(g, ig), tint(b, ib)))
+            Style::default().not_bold().fg(color).bg(Color::Rgb(
+                tint(r, ir),
+                tint(g, ig),
+                tint(b, ib),
+            ))
         }
         // named colors cannot be tinted
-        _ => style.fg(LABEL_INK).bg(color),
+        _ => filled_label_style(color).not_bold(),
     }
+}
+
+// A label filled with `color`, its text dark.
+fn filled_label_style(color: Color) -> Style {
+    Style::default().fg(LABEL_INK).bg(color)
 }
 
 // The cells of the row's graph drawn at the start of `area`, leaving a column of right pad in it.
@@ -1275,7 +1282,7 @@ fn drawn_graph<'s>(
     &cells[..cells.len().min(area.width.saturating_sub(1) as usize)]
 }
 
-// the dark text of a label on a named color, and what a label's tint is mixed with
+// the dark text of a filled label, and what a label's tint is mixed with
 const INK: [u8; 3] = [0x1E, 0x1E, 0x24];
 const LABEL_INK: Color = Color::Rgb(INK[0], INK[1], INK[2]);
 

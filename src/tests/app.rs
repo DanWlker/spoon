@@ -5712,7 +5712,7 @@ fn test_a_popup_dims_the_page() {
 }
 
 // The label of a branch has the color of its line in the graph, in the list and in the details, and
-// only the checked-out one is bold, whatever row is selected.
+// only the checked-out one is filled with it and bold, whatever row is selected.
 #[test]
 fn test_branch_labels_have_the_color_of_their_line() {
     use ratatui::style::{Color, Modifier};
@@ -5722,7 +5722,7 @@ fn test_branch_labels_have_the_color_of_their_line() {
     git(&path, &["update-ref", "refs/remotes/far/feat", "feat"]);
     git(&path, &["tag", "v9", "feat"]);
 
-    // each label on the page: its name, color and whether it is bold
+    // each label on the page: its name, color and whether it is filled with it and bold
     let labels = |details_of: &'static str| {
         vec![Step::Act(Box::new(move |app: &mut App| {
             let graph = crate::graph::calc_graph(app.repository, None, &Default::default());
@@ -5748,7 +5748,8 @@ fn test_branch_labels_have_the_color_of_their_line() {
                     let name: String = label.iter().map(|c| c.symbol()).collect();
                     let name = name.split(' ').next_back().unwrap().to_string();
                     let last = label.last().unwrap();
-                    found.push((name, last.fg, last.modifier.contains(Modifier::BOLD)));
+                    let bold = last.modifier.contains(Modifier::BOLD);
+                    found.push((name, if bold { last.bg } else { last.fg }, bold));
                 }
             }
             let of_c2 = vec![("master".to_string(), line("c2"), true)];
