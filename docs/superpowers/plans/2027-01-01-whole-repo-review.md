@@ -1,6 +1,6 @@
 # Whole-repo review and simplification: plan
 
-**Status:** review done, see `2027-01-01-whole-repo-review-findings.md`; all fixed but 23 and 24, which wait for a choice.
+**Status:** review done, see `2027-01-01-whole-repo-review-findings.md`; all fixed but 23 and 24, which the owner rejected: both stay.
 Nothing in the code has changed.
 
 **Goal:** find the bugs, risks and needless complexity in all of spoon, let the owner choose by number, then fix

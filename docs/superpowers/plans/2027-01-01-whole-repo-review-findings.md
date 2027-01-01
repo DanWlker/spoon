@@ -11,7 +11,7 @@ happening at once. I would do 1-6 and 9 first.
 
 ## Status, 2027-01-02
 
-Done, not committed: 1-22 and 25-29. Not done: 23 and 24, waiting for a choice.
+Done, not committed: 1-22 and 25-29. Rejected by the owner: 23 and 24, the smooth lines and all three styles stay.
 
 - **7:** not caused by duplicated code. A reload built a new sidebar state and copied some fields back by hand, so the
   code keeping a selection through a change of rows never ran.
