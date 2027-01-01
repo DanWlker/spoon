@@ -10,6 +10,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use ratatui::style::Color;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
@@ -183,6 +184,14 @@ impl<'a> GraphImageManager<'a> {
 
     pub fn graph(&self) -> &Graph<'a> {
         &self.graph
+    }
+
+    // The color of the line the commit is on; none when the graph doesn't show it.
+    pub fn line_color(&self, commit_hash: &CommitHash) -> Option<Color> {
+        let layout = &self.graph.layout;
+        let (_, row) = layout.positions.get(commit_hash)?;
+        let [r, g, b, _] = self.branch_colors[layout.branch_of[*row]].0;
+        Some(Color::Rgb(r, g, b))
     }
 
     pub fn graph_cell_width(&self) -> u16 {

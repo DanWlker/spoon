@@ -425,20 +425,10 @@
           "description": "Background color for commits picked with v in the commit list.",
           "default": "#cba6f7"
         },
-        "list_ref_branch_fg": {
-          "type": "string",
-          "description": "Color for local branches in the commit list.",
-          "default": "#89b4fa"
-        },
         "list_ref_head_fg": {
           "type": "string",
-          "description": "Color for the checked-out branch in the commit list and the sidebar.",
+          "description": "Color for the checked-out branch in the sidebar and the status bar, and for the label of a detached HEAD in the commit list.",
           "default": "#a6e3a1"
-        },
-        "list_ref_remote_branch_fg": {
-          "type": "string",
-          "description": "Color for remote branches in the commit list.",
-          "default": "#89b4fa"
         },
         "list_ref_tag_fg": {
           "type": "string",

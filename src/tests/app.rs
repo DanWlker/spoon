@@ -34,6 +34,7 @@ use crate::{
     widget::git_dialog::GitDialog,
     widget::ref_list::RefSelection,
     widget::style::LEFT_CAP,
+    widget::style::RIGHT_CAP,
     widget::style::WHEEL_ROWS,
     CellWidth, Loader, Restart, NEWEST_COMMITS,
 };
@@ -5707,6 +5708,73 @@ fn test_a_popup_dims_the_page() {
         keys("esc esc"),
         check(|app| assert!(app.shell.dialog.is_none())),
         bright(true),
+    ]);
+}
+
+// The label of a branch has the color of its line in the graph, in the list and in the details, and
+// only the checked-out one is bold, whatever row is selected.
+#[test]
+fn test_branch_labels_have_the_color_of_their_line() {
+    use ratatui::style::{Color, Modifier};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path());
+    git(&path, &["update-ref", "refs/remotes/far/feat", "feat"]);
+    git(&path, &["tag", "v9", "feat"]);
+
+    // each label on the page: its name, color and whether it is bold
+    let labels = |details_of: &'static str| {
+        vec![Step::Act(Box::new(move |app: &mut App| {
+            let graph = crate::graph::calc_graph(app.repository, None, &Default::default());
+            let set = crate::color::GraphColorSet::new(&Default::default());
+            let params = crate::graph::ImageParams::new(&set, CellWidthType::Double, true);
+            let colors = params.branch_colors(&graph);
+            let line = |subject: &str| {
+                let row = graph.commits.iter().position(|c| c.subject == subject);
+                let [r, g, b, _] = colors[graph.layout.branch_of[row.unwrap()]].0;
+                Color::Rgb(r, g, b)
+            };
+            assert_ne!(line("c2"), line("feat1"));
+
+            let backend = ratatui::backend::TestBackend::new(SIZE.0, SIZE.1);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            let frame = terminal.draw(|f| app.render(f, &[])).unwrap();
+            let mut found = vec![];
+            // but the page bar and the status bar
+            for y in 1..SIZE.1 - 1 {
+                let row: Vec<_> = (0..SIZE.0).map(|x| &frame.buffer[(x, y)]).collect();
+                for label in row.split(|c| c.symbol() == LEFT_CAP).skip(1) {
+                    let label = label.split(|c| c.symbol() == RIGHT_CAP).next().unwrap();
+                    let name: String = label.iter().map(|c| c.symbol()).collect();
+                    let name = name.split(' ').next_back().unwrap().to_string();
+                    let last = label.last().unwrap();
+                    found.push((name, last.fg, last.modifier.contains(Modifier::BOLD)));
+                }
+            }
+            let of_c2 = vec![("master".to_string(), line("c2"), true)];
+            let of_feat1 = vec![
+                ("feat".to_string(), line("feat1"), false),
+                ("far/feat".to_string(), line("feat1"), false),
+                ("v9".to_string(), app.ctx.color_theme.list_ref_tag_fg, false),
+            ];
+            let details = if details_of == "c2" {
+                &of_c2
+            } else {
+                &of_feat1
+            };
+            found.sort_by_key(|label| label.0.clone());
+            let mut expected = [&of_c2[..], &of_feat1, details].concat();
+            expected.sort_by_key(|label| label.0.clone());
+            assert_eq!(found, expected);
+        }))]
+    };
+    let mut harness = Harness::new(&path, launch());
+    harness.run(vec![
+        mouse_on("c2", TestGesture::Click),
+        detail_focus(DetailFocus::List, DetailTab::Info),
+        labels("c2"),
+        keys("j"),
+        labels("feat1"),
     ]);
 }
 

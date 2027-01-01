@@ -8,7 +8,7 @@ use std::{
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Layout, Rect},
-    style::{Color, Modifier, Style, Stylize},
+    style::{Color, Style, Stylize},
     text::{Line, Span},
     widgets::{List, ListItem, Widget},
     Frame,
@@ -69,12 +69,14 @@ pub const STASH_ICON: &str = "\u{f01c}";
 
 #[derive(Debug)]
 pub struct CommitInfo<'a> {
-    commit: &'a Commit,
-    refs: Vec<&'a Ref>,
+    pub commit: &'a Commit,
+    pub refs: Vec<&'a Ref>,
     // the local branches whose upstream is at the commit too, shown in their label, see `new`
     with_upstream: Vec<&'a str>,
     // on the history of HEAD; the other commits are dimmed
     on_head: bool,
+    // of its line in the graph, which the labels of its branches have too
+    line_color: Color,
 }
 
 impl<'a> CommitInfo<'a> {
@@ -85,6 +87,7 @@ impl<'a> CommitInfo<'a> {
         mut refs: Vec<&'a Ref>,
         tracking: &'a FxHashMap<String, Tracking>,
         on_head: bool,
+        line_color: Color,
     ) -> Self {
         let upstream_of = |r: &Ref| match r {
             Ref::Branch { name, .. } => tracking.get(name).map(|t| t.upstream.as_str()),
@@ -111,6 +114,7 @@ impl<'a> CommitInfo<'a> {
             refs,
             with_upstream,
             on_head,
+            line_color,
         }
     }
 }
@@ -228,7 +232,15 @@ impl<'a> CommitListState<'a> {
             Dimming::None => true,
         };
         let refs = self.repository.refs(&commit.commit_hash).iter().collect();
-        CommitInfo::new(commit, refs, self.repository.branch_tracking(), on_head)
+        let tracking = self.repository.branch_tracking();
+        let line_color = self.line_color(&commit.commit_hash);
+        let line_color = line_color.expect("the rows are the commits of the graph");
+        CommitInfo::new(commit, refs, tracking, on_head, line_color)
+    }
+
+    // The color of the commit's line in the graph; none when the graph doesn't show it.
+    pub fn line_color(&self, commit_hash: &CommitHash) -> Option<Color> {
+        self.graph_image_manager.line_color(commit_hash)
     }
 
     // What the rows drawn show, from the first one shown.
@@ -1166,9 +1178,9 @@ pub fn highlighted_cut(
     spans
 }
 
-// The refs at the commit as labels tinted with their colors, each with its icon: branches, remote
-// branches, tags and stashes, what `search` matches in their names highlighted. The commit list
-// and the details show them alike.
+// The refs at the commit as labels tinted with their colors, each with its icon: branches and remote
+// branches in the color of their line, tags and stashes, what `search` matches in their names
+// highlighted. What is checked out is bold. The commit list and the details show them alike.
 pub fn refs_spans(
     commit_info: &CommitInfo,
     search: Option<&str>,
@@ -1178,7 +1190,7 @@ pub fn refs_spans(
 ) -> Vec<Span<'static>> {
     let mut spans = vec![];
     if matches!(head, Head::Detached { target } if *target == commit_info.commit.commit_hash) {
-        let style = ref_label_style(color_theme.list_ref_head_fg);
+        let style = ref_label_style(color_theme.list_ref_head_fg).bold();
         spans.push(cap(LEFT_CAP, style));
         spans.push(Span::styled("HEAD", style));
         spans.push(cap(RIGHT_CAP, style));
@@ -1190,7 +1202,15 @@ pub fn refs_spans(
     };
     for r in &commit_info.refs {
         let name = r.name();
-        let style = ref_label_style(ref_color(r, head_branch, color_theme));
+        let style = ref_label_style(match r {
+            Ref::Branch { .. } | Ref::RemoteBranch { .. } => commit_info.line_color,
+            Ref::Tag { .. } => color_theme.list_ref_tag_fg,
+            Ref::Stash { .. } => color_theme.list_ref_stash_fg,
+        });
+        let style = match r {
+            Ref::Branch { name, .. } if head_branch == Some(name.as_str()) => style.bold(),
+            _ => style,
+        };
         let icon = match r {
             Ref::Branch { .. } if commit_info.with_upstream.contains(&name) => Some(UPSTREAM_ICON),
             Ref::Branch { .. } => None,
@@ -1228,20 +1248,10 @@ fn cap(symbol: &'static str, style: Style) -> Span<'static> {
     )
 }
 
-// The color of the label of `r`, the checked-out branch's its own.
-pub fn ref_color(r: &Ref, head_branch: Option<&str>, theme: &ColorTheme) -> Color {
-    match r {
-        Ref::Branch { name, .. } if head_branch == Some(name.as_str()) => theme.list_ref_head_fg,
-        Ref::Branch { .. } => theme.list_ref_branch_fg,
-        Ref::RemoteBranch { .. } => theme.list_ref_remote_branch_fg,
-        Ref::Tag { .. } => theme.list_ref_tag_fg,
-        Ref::Stash { .. } => theme.list_ref_stash_fg,
-    }
-}
-
-// A ref label in `color`, on a dark tint of it.
-pub fn ref_label_style(color: Color) -> Style {
-    let style = Style::default().add_modifier(Modifier::BOLD);
+// A ref label in `color`, on a dark tint of it; not bold on the selected row either, whose subject
+// is, as bold says what is checked out.
+fn ref_label_style(color: Color) -> Style {
+    let style = Style::default().not_bold();
     match color {
         Color::Rgb(r, g, b) => {
             let [ir, ig, ib] = INK;
@@ -1469,7 +1479,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let info = CommitInfo::new(&commit, refs.iter().collect(), &tracking, true);
+        let info = CommitInfo::new(&commit, refs.iter().collect(), &tracking, true, Color::Red);
         let theme = ColorTheme::default();
         let label: String = refs_spans(&info, None, SearchOptions::default(), &Head::None, &theme)
             .iter()

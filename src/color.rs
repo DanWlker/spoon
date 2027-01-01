@@ -23,13 +23,9 @@ pub struct ColorTheme {
     pub list_picked_fg: RatatuiColor,
     #[default(MAUVE)]
     pub list_picked_bg: RatatuiColor,
-    #[default(BLUE)]
-    pub list_ref_branch_fg: RatatuiColor,
-    // the checked-out branch
+    // the checked-out branch in the sidebar and the status bar, and the label of a detached HEAD
     #[default(GREEN)]
     pub list_ref_head_fg: RatatuiColor,
-    #[default(BLUE)]
-    pub list_ref_remote_branch_fg: RatatuiColor,
     #[default(YELLOW)]
     pub list_ref_tag_fg: RatatuiColor,
     #[default(MAUVE)]

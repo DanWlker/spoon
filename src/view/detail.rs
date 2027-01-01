@@ -33,7 +33,9 @@ use crate::{
     widget::tree_query::{type_query, typing_keys},
     widget::{
         commit_detail::CommitDetail,
-        commit_list::{commit_list_inner_height, render_commit_list_panel, CommitListState},
+        commit_list::{
+            commit_list_inner_height, render_commit_list_panel, CommitInfo, CommitListState,
+        },
         commit_tabs::{
             changes_side_area, render_changes_tab, render_compare_title, render_files_tab,
             render_tab_titles, CommitChangesState, CommitFiles, CommitFilesState, DetailTab,
@@ -1148,12 +1150,21 @@ impl<'a> DetailView<'a> {
         // the commit shown before stays while the details of the one selected load
         match self.tab {
             DetailTab::Info => {
-                let commit_detail = CommitDetail::new(
+                // the commit shown before may be folded away
+                let line_color = (self.commit_list_state.line_color(&self.commit.commit_hash))
+                    .unwrap_or(self.ctx.color_theme.list_subject_fg);
+                let refs = self.repository.refs(&self.commit.commit_hash);
+                let info = CommitInfo::new(
                     self.commit,
-                    &self.changes,
-                    self.repository.refs(&self.commit.commit_hash),
-                    self.repository.head(),
+                    refs.iter().collect(),
                     self.repository.branch_tracking(),
+                    true,
+                    line_color,
+                );
+                let commit_detail = CommitDetail::new(
+                    info,
+                    &self.changes,
+                    self.repository.head(),
                     focused,
                     self.ctx.clone(),
                 );

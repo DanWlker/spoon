@@ -8,11 +8,10 @@ use ratatui::{
     text::Line,
     widgets::{Block, Padding, Paragraph, StatefulWidget, Widget},
 };
-use rustc_hash::FxHashMap;
 
 use crate::{
     context::AppContext,
-    git::{Commit, FileChange, Head, Ref, Tracking},
+    git::{Commit, FileChange, Head},
     layout::Target,
     widget::{
         commit_list::{refs_spans, CommitInfo},
@@ -21,11 +20,9 @@ use crate::{
 };
 
 pub struct CommitDetail<'a> {
-    commit: &'a Commit,
+    info: CommitInfo<'a>,
     changes: &'a [FileChange],
-    refs: &'a [Ref],
     head: &'a Head,
-    tracking: &'a FxHashMap<String, Tracking>,
     // the details have the focus, the scrollbar in the accent's color
     focused: bool,
     ctx: Rc<AppContext>,
@@ -33,20 +30,16 @@ pub struct CommitDetail<'a> {
 
 impl<'a> CommitDetail<'a> {
     pub fn new(
-        commit: &'a Commit,
+        info: CommitInfo<'a>,
         changes: &'a [FileChange],
-        refs: &'a [Ref],
         head: &'a Head,
-        tracking: &'a FxHashMap<String, Tracking>,
         focused: bool,
         ctx: Rc<AppContext>,
     ) -> Self {
         Self {
-            commit,
+            info,
             changes,
-            refs,
             head,
-            tracking,
             focused,
             ctx,
         }
@@ -97,7 +90,7 @@ impl CommitDetail<'_> {
         let mut label_lines: Vec<Line> = Vec::new();
         let mut value_lines: Vec<Line> = Vec::new();
 
-        let commit = self.commit;
+        let commit = self.info.commit;
         label_lines.push(Line::from("   Author: ").fg(self.ctx.color_theme.detail_label_fg));
         label_lines.push(Line::default());
         value_lines.extend(self.author_committer_lines(
@@ -124,7 +117,7 @@ impl CommitDetail<'_> {
             value_lines.push(self.parents_line());
         }
 
-        if !self.refs.is_empty() || self.detached_here() {
+        if !self.info.refs.is_empty() || self.detached_here() {
             label_lines.push(Line::from("     Refs: ").fg(self.ctx.color_theme.detail_label_fg));
             value_lines.push(self.refs_line());
         }
@@ -164,7 +157,8 @@ impl CommitDetail<'_> {
 
     fn sha_line(&self) -> Line<'_> {
         Line::from(
-            self.commit
+            self.info
+                .commit
                 .commit_hash
                 .as_str()
                 .fg(self.ctx.color_theme.detail_hash_fg),
@@ -172,17 +166,16 @@ impl CommitDetail<'_> {
     }
 
     fn parents_line(&self) -> Line<'_> {
-        let parents = self.commit.parent_commit_hashes.iter();
+        let parents = self.info.commit.parent_commit_hashes.iter();
         let short: Vec<&str> = parents.map(|hash| hash.as_short_hash()).collect();
         Line::from(short.join(" ").fg(self.ctx.color_theme.detail_hash_fg))
     }
 
     // The labels of the commit list.
     fn refs_line(&self) -> Line<'_> {
-        let info = CommitInfo::new(self.commit, self.refs.iter().collect(), self.tracking, true);
         let options = self.ctx.search_options.get();
         Line::from(refs_spans(
-            &info,
+            &self.info,
             None,
             options,
             self.head,
@@ -191,7 +184,7 @@ impl CommitDetail<'_> {
     }
 
     fn detached_here(&self) -> bool {
-        matches!(self.head, Head::Detached { target } if *target == self.commit.commit_hash)
+        matches!(self.head, Head::Detached { target } if *target == self.info.commit.commit_hash)
     }
 
     // The subject and body, each line broken at spaces where it can to fit `width`, else anywhere.
@@ -202,17 +195,24 @@ impl CommitDetail<'_> {
                 .map(String::from)
                 .collect()
         };
-        let mut lines: Vec<Line> = wrapped(&self.commit.subject)
+        let mut lines: Vec<Line> = wrapped(&self.info.commit.subject)
             .into_iter()
             .map(|l| Line::from(l).bold())
             .collect();
 
-        if self.commit.body.is_empty() {
+        if self.info.commit.body.is_empty() {
             return lines;
         }
 
         lines.push(Line::default());
-        lines.extend(self.commit.body.lines().flat_map(wrapped).map(Line::raw));
+        lines.extend(
+            self.info
+                .commit
+                .body
+                .lines()
+                .flat_map(wrapped)
+                .map(Line::raw),
+        );
 
         lines
     }
@@ -249,9 +249,13 @@ fn is_author_committer_different(commit: &Commit) -> bool {
 mod tests {
     use ratatui::style::Color;
     use rstest::rstest;
+    use rustc_hash::FxHashMap;
 
     use super::*;
-    use crate::test_support::ui::{column_of, find_row, row_text, test_ctx};
+    use crate::{
+        git::Ref,
+        test_support::ui::{column_of, find_row, row_text, test_ctx},
+    };
 
     #[test]
     fn test_long_details_scrollbar_on_the_border() {
@@ -264,11 +268,14 @@ mod tests {
         // the border right of the details
         let area = Rect::new(0, 0, 60, 10);
         let mut buf = Buffer::empty(Rect::new(0, 0, 61, 10));
-        CommitDetail::new(&commit, &[], &[], &Head::None, &tracking, true, test_ctx()).render(
-            area,
-            &mut buf,
-            &mut ScrollState::default(),
-        );
+        CommitDetail::new(
+            CommitInfo::new(&commit, vec![], &tracking, true, Color::Red),
+            &[],
+            &Head::None,
+            true,
+            test_ctx(),
+        )
+        .render(area, &mut buf, &mut ScrollState::default());
         let border: String = (0..10).map(|y| buf[(60, y)].symbol()).collect();
         assert!(border.contains('█'), "{border:?}");
     }
@@ -285,11 +292,14 @@ mod tests {
         let area = Rect::new(0, 0, 26, 12);
         // the border right of the details
         let mut buf = Buffer::empty(Rect::new(0, 0, 27, 12));
-        CommitDetail::new(&commit, &[], &[], &Head::None, &tracking, true, test_ctx()).render(
-            area,
-            &mut buf,
-            &mut ScrollState::default(),
-        );
+        CommitDetail::new(
+            CommitInfo::new(&commit, vec![], &tracking, true, Color::Red),
+            &[],
+            &Head::None,
+            true,
+            test_ctx(),
+        )
+        .render(area, &mut buf, &mut ScrollState::default());
         let rows: Vec<String> = (0..12).map(|y| row_text(&buf, y)).collect();
         let message: Vec<&str> = rows.iter().map(|r| r[13..].trim_end()).collect();
         for words in [
@@ -318,11 +328,9 @@ mod tests {
         let draw = |state: &mut ScrollState| {
             let mut buf = Buffer::empty(Rect::new(0, 0, 41, 12));
             CommitDetail::new(
-                &commit,
+                CommitInfo::new(&commit, vec![], &tracking, true, Color::Red),
                 &changes,
-                &[],
                 &Head::None,
-                &tracking,
                 true,
                 test_ctx(),
             )
@@ -342,7 +350,7 @@ mod tests {
     fn test_refs_look_like_the_commit_list() {
         let commit = Commit::default();
         let target = commit.commit_hash.clone();
-        let refs = vec![
+        let refs = [
             Ref::Branch {
                 name: "main".into(),
                 target: target.clone(),
@@ -366,18 +374,16 @@ mod tests {
         let area = Rect::new(0, 0, 100, 20);
         let mut detail = Buffer::empty(area);
         CommitDetail::new(
-            &commit,
+            CommitInfo::new(&commit, refs.iter().collect(), &tracking, true, Color::Red),
             &[],
-            &refs,
             &Head::None,
-            &tracking,
             true,
             ctx.clone(),
         )
         .render(area, &mut detail, &mut ScrollState::default());
 
         // the labels as the commit list draws them, cell for cell
-        let info = CommitInfo::new(&commit, refs.iter().collect(), &tracking, true);
+        let info = CommitInfo::new(&commit, refs.iter().collect(), &tracking, true, Color::Red);
         let spans = refs_spans(
             &info,
             None,
