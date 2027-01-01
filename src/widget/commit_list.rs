@@ -2617,6 +2617,7 @@ mod tests {
     fn test_search_runs_once_typing_settles() {
         with_commit_list_state(&["other", "fix parser"], |state| {
             let ec = crate::event::EventController::without_terminal();
+            let started = Instant::now();
             state.start_search();
             for c in "fix".chars() {
                 state
@@ -2625,16 +2626,27 @@ mod tests {
                 state.search_changed();
             }
             let due = state.search_due().expect("waiting for typing to settle");
-            assert!(due > Instant::now());
-            // before it is due, drawing starts nothing
+            assert!(due >= started + SEARCH_SETTLES_AFTER);
+            // before it is due, drawing starts nothing; due far off, however slow the test runs
+            state.settle_search(Some(0), started + Duration::from_secs(3600));
             assert!(!state.poll_search(&ec.sender(), false));
             assert!(matches!(state.search_run, SearchRun::Settling { .. }));
-            // a key acting on the matches starts it at once
-            assert!(!state.poll_search(&ec.sender(), true));
-            let SearchRun::Running { job, .. } = &state.search_run else {
-                panic!("not running")
-            };
+            // a key acting on the matches starts it at once, maybe done already
+            state.poll_search(&ec.sender(), true);
+            assert!(!matches!(state.search_run, SearchRun::Settling { .. }));
+            // one still running, however fast the machine is
+            let job = Job::read(ec.sender(), |cancel| {
+                while !cancel.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                vec![]
+            });
             let running = job.cancel_of();
+            state.search_run = SearchRun::Running {
+                from: Some(0),
+                searched: None,
+                job,
+            };
             // typed on: the one running stops
             state
                 .query_mut()

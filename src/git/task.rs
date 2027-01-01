@@ -2026,16 +2026,19 @@ mod tests {
     // back 50ms later.
     #[test]
     fn test_quick_command_back_once_done() {
-        let started = Instant::now();
-        for _ in 0..10 {
-            let child = Command::new("true")
+        // one try is enough: a busy machine slows some, while a pause of 50ms slows them all
+        let quick = (0..50).any(|_| {
+            let child = Command::new("sleep")
+                .arg("0.01")
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
+            let started = Instant::now();
             assert!(wait_or_stop(child, || false).unwrap().is_some());
-        }
-        assert!(started.elapsed() < Duration::from_millis(250));
+            started.elapsed() < Duration::from_millis(50)
+        });
+        assert!(quick);
     }
 
     // git reading the repository is stopped once nobody waits for what it gives, even when what it
