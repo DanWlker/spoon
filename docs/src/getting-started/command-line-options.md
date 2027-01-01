@@ -49,7 +49,7 @@ The width is picked when the app starts and kept until it quits: a graph grown w
 
 ## -s, --graph-style \<TYPE\>
 
-The commit graph image edge style.
+The commit graph image edge style. By default, `curved`.
 
 _Possible values:_ `rounded`, `angular`, `curved`
 
@@ -67,9 +67,9 @@ _Possible values:_ `rounded`, `angular`, `curved`
     
 ## --graph-antialias, --no-graph-antialias
 
-`--graph-antialias` enables antialiasing for graph lines and commit circles. It is disabled by default.
+`--graph-antialias` enables antialiasing for graph lines and commit circles, as by default, even when disabled in the config file.
 
-`--no-graph-antialias` disables antialiasing even when enabled in the config file.
+`--no-graph-antialias` disables antialiasing.
 
 These flags cannot be used together.
 

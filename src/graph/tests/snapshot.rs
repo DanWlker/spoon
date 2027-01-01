@@ -92,12 +92,14 @@ fn render_graph_image(path: &Path, option: &GenerateGraphOption) -> image::RgbaI
     );
     let image_params = graph::ImageParams::new(&graph_color_set, cell_width_type, option.antialias);
     let mut drawing_pixels = graph::DrawingPixels::new(&image_params);
+    let branch_colors = image_params.branch_colors(&graph);
     let row_images: Vec<_> = graph
         .commits
         .iter()
         .map(|commit| {
             let graph_row_image = graph::build_single_graph_row_image(
                 &graph,
+                &branch_colors,
                 &image_params,
                 &mut drawing_pixels,
                 option.style,

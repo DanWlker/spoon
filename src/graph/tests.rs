@@ -2494,15 +2494,12 @@ fn complex_002() -> TestResult {
             };
             let side = edges
                 .iter()
-                .find(|e| {
-                    e.edge_type == side_type
-                        && e.associated_line_pos_x == corner.associated_line_pos_x
-                })
+                .find(|e| e.edge_type == side_type && e.branch == corner.branch)
                 .unwrap();
             connections
                 .entry((corner.edge_type, side.pos_x.abs_diff(corner.pos_x)))
                 .or_default()
-                .insert((side.pos_x.min(corner.pos_x), corner.associated_line_pos_x));
+                .insert((side.pos_x.min(corner.pos_x), corner.branch));
         }
     }
     for corner_type in [
@@ -4075,5 +4072,87 @@ fn stash_stored_twice_is_shown_once() -> TestResult {
     hashes.dedup();
     assert_eq!(hashes.len(), count, "a commit listed twice");
     graph::calc_graph(&repository, None, &Default::default());
+    Ok(())
+}
+
+// The color of the branch each commit is drawn in, by subject.
+fn colors_by_subject(path: &std::path::Path) -> FxHashMap<String, usize> {
+    let repository = git::Repository::load(path, git::SortCommit::Chronological, None).unwrap();
+    let graph = graph::calc_graph(&repository, None, &Default::default());
+    let colors = graph.layout.branch_colors(10);
+    (graph.commits.iter().enumerate())
+        .map(|(row, c)| (c.subject.clone(), colors[graph.layout.branch_of[row]]))
+        .collect()
+}
+
+// Branches merged one after another go in the same column, each in its own color: they were all
+// that of the column, as one long branch.
+#[test]
+fn test_branches_in_a_column_have_their_own_colors() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let git = &GitRepository::new(dir.path());
+    git.init();
+    git.commit("root", "2024-01-01");
+    for i in 1..=6 {
+        git.checkout_b(&format!("b{i}"));
+        git.commit(&format!("b{i} first"), &format!("2024-02-{i:02}T01:00:00"));
+        git.commit(&format!("b{i} second"), &format!("2024-02-{i:02}T02:00:00"));
+        git.checkout("master");
+        git.merge(&[&format!("b{i}")], &format!("2024-02-{i:02}T03:00:00"));
+    }
+    let repository = git::Repository::load(dir.path(), git::SortCommit::Chronological, None)?;
+    let graph = graph::calc_graph(&repository, None, &Default::default());
+    assert_eq!(graph.layout.max_pos_x, 1);
+
+    let colors = colors_by_subject(dir.path());
+    for i in 1..=6 {
+        let color = colors[&format!("b{i} first")];
+        assert_eq!(color, colors[&format!("b{i} second")]);
+        assert_ne!(color, colors["root"]);
+        if i > 1 {
+            assert_ne!(color, colors[&format!("b{} first", i - 1)]);
+        }
+    }
+
+    // a commit made since changes no branch's color
+    git.commit("later", "2024-03-01");
+    git.checkout_b("new");
+    git.commit("new one", "2024-03-02");
+    git.checkout("master");
+    git.merge(&["new"], "2024-03-03");
+    let after = colors_by_subject(dir.path());
+    for (subject, color) in colors {
+        assert_eq!(after[&subject], color, "{subject}");
+    }
+    Ok(())
+}
+
+// Lines beside each other never share a color, while the palette has enough; one of fewer colors
+// gives one to each branch too.
+#[test]
+fn test_branches_side_by_side_have_other_colors() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let git = &GitRepository::new(dir.path());
+    git.init();
+    git.commit("root", "2024-01-01");
+    for i in 1..=9 {
+        git.checkout("master");
+        git.checkout_b(&format!("b{i}"));
+        git.commit(&format!("b{i}"), &format!("2024-02-{i:02}"));
+    }
+    let repository = git::Repository::load(dir.path(), git::SortCommit::Chronological, None)?;
+    let graph = graph::calc_graph(&repository, None, &Default::default());
+    assert_eq!(graph.layout.max_pos_x, 8);
+    let mut colors = graph.layout.branch_colors(10);
+    assert_eq!(colors.len(), 9);
+    colors.sort_unstable();
+    colors.dedup();
+    assert_eq!(colors.len(), 9);
+
+    let few = graph.layout.branch_colors(3);
+    assert!(few
+        .windows(3)
+        .all(|c| c[0] != c[1] && c[1] != c[2] && c[0] != c[2]));
+    assert_eq!(graph.layout.branch_colors(1), [0; 9]);
     Ok(())
 }

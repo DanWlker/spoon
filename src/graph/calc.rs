@@ -88,16 +88,22 @@ impl<'a, 'f> Links<'a, 'f> {
 pub struct Edge {
     pub edge_type: EdgeType,
     pub pos_x: usize,
-    pub associated_line_pos_x: usize,
+    // the branch whose line it is part of, see `GraphLayout::branches`
+    pub branch: usize,
 }
 
 impl Edge {
-    pub fn new(edge_type: EdgeType, pos_x: usize, line_pos_x: usize) -> Self {
+    pub fn new(edge_type: EdgeType, pos_x: usize, branch: usize) -> Self {
         Self {
             edge_type,
             pos_x,
-            associated_line_pos_x: line_pos_x,
+            branch,
         }
+    }
+
+    // What the edges of a row are drawn in the order of: branch by branch.
+    pub fn draw_order(&self) -> (usize, usize, EdgeType) {
+        (self.branch, self.pos_x, self.edge_type)
     }
 }
 
@@ -176,6 +182,10 @@ pub struct GraphLayout {
     pub positions: FxHashMap<CommitHash, (usize, usize)>,
     pub edges: GraphEdges,
     pub max_pos_x: usize,
+    // numbered column by column, down each: lines drawn in this order cover those left of them
+    branches: Vec<Branch>,
+    // the branch of the commit on each row
+    pub branch_of: Vec<usize>,
     pub warning: Option<String>,
     // the merge commits shown, those with two parents or more loaded
     pub merges: FxHashMap<CommitHash, Fold>,
@@ -204,7 +214,15 @@ impl GraphLayout {
         let min_col = if primary_spine.is_empty() { 0 } else { 1 };
         let commit_pos_map =
             calc_commit_positions(&commits, &links, &primary_spine, min_col, cancel)?;
-        let (edges, max_pos_x) = calc_edges(&commit_pos_map, &commits, &links, min_col, cancel)?;
+        let (branches, branch_of) = calc_branches(&commit_pos_map, &commits, &links, cancel)?;
+        let (edges, max_pos_x) = calc_edges(
+            &commit_pos_map,
+            &commits,
+            &links,
+            &branch_of,
+            min_col,
+            cancel,
+        )?;
         // a stash has parents not loaded
         let merges = commits
             .iter()
@@ -235,6 +253,8 @@ impl GraphLayout {
             positions,
             edges,
             max_pos_x,
+            branches,
+            branch_of,
             warning,
             merges,
             folded: folded
@@ -243,6 +263,54 @@ impl GraphLayout {
                 .cloned()
                 .collect(),
         })
+    }
+}
+
+// Commits following each other by their first parents in one column: a branch as the graph draws it.
+#[derive(Debug)]
+struct Branch {
+    pos_x: usize,
+    // the rows its line goes from and to: of the newest merge of it, and of the commit it started
+    // from, the last possible when that isn't loaded
+    top: usize,
+    bottom: usize,
+    // what its color is picked by, see `GraphLayout::branch_colors`: its oldest commit, or its column
+    // when it isn't known to start anywhere, like the main branch
+    seed: usize,
+}
+
+impl GraphLayout {
+    // The color of each branch of `branches`, of a palette of `palette` colors: not that of the
+    // branch before it in its column, and of the others the one whose lines are the farthest,
+    // those to its right picking after it. Where several are as good, its oldest commit tells, so
+    // it keeps its color as commits are made above it.
+    pub fn branch_colors(&self, palette: usize) -> Vec<usize> {
+        let mut colors: Vec<usize> = Vec::with_capacity(self.branches.len());
+        let mut distances = vec![usize::MAX; palette];
+        for (index, branch) in self.branches.iter().enumerate() {
+            distances.fill(usize::MAX);
+            if index > 0 && self.branches[index - 1].pos_x == branch.pos_x {
+                distances[colors[index - 1]] = 0;
+            }
+            // farther ones don't matter: as many columns as colors are told apart
+            for distance in 1..palette.min(branch.pos_x + 1) {
+                let pos_x = branch.pos_x - distance;
+                let first =
+                    (self.branches).partition_point(|b| (b.pos_x, b.bottom) < (pos_x, branch.top));
+                let beside = self.branches[first..]
+                    .iter()
+                    .take_while(|b| b.pos_x == pos_x && b.top <= branch.bottom);
+                for (_, &color) in beside.zip(&colors[first..]) {
+                    distances[color] = distances[color].min(distance);
+                }
+            }
+            let color = (0..palette)
+                .map(|i| (branch.seed + i) % palette)
+                .min_by_key(|&color| Reverse(distances[color]))
+                .expect("the palette has a color");
+            colors.push(color);
+        }
+        colors
     }
 }
 
@@ -409,6 +477,70 @@ fn calc_commit_positions<'a>(
     Some(commit_pos_map)
 }
 
+// The branches of the graph, see `GraphLayout::branches`, and that of each row.
+fn calc_branches(
+    commit_pos_map: &CommitPosMap,
+    commits: &[&Commit],
+    links: &Links,
+    cancel: &Cancel,
+) -> Option<(Vec<Branch>, Vec<usize>)> {
+    // down each column
+    let mut columns: Vec<Vec<Branch>> = Vec::new();
+    let mut places = Vec::with_capacity(commits.len());
+    for (pos_y, commit) in commits.iter().enumerate() {
+        if stopped(pos_y, cancel) {
+            return None;
+        }
+        let hash = &commit.commit_hash;
+        let (pos_x, _) = commit_pos_map[hash];
+        if pos_x >= columns.len() {
+            columns.resize_with(pos_x + 1, Vec::new);
+        }
+        let column = &mut columns[pos_x];
+        // the column is left to a branch down to the commit it started from, so its next commit is
+        // the next one there; the last one so far is where it ends, until told below
+        match column.last_mut() {
+            Some(branch) if commits[branch.bottom].parent_commit_hashes.first() == Some(hash) => {
+                branch.bottom = pos_y;
+            }
+            _ => {
+                let children = links
+                    .children_hash(hash)
+                    .map(|child| commit_pos_map[child].1);
+                column.push(Branch {
+                    pos_x,
+                    top: children.min().unwrap_or(pos_y),
+                    bottom: pos_y,
+                    seed: pos_x,
+                });
+            }
+        }
+        places.push((pos_x, column.len() - 1));
+    }
+    for branch in columns.iter_mut().flatten() {
+        let oldest = commits[branch.bottom];
+        let Some(parent) = oldest.parent_commit_hashes.first() else {
+            continue;
+        };
+        branch.bottom = match commit_pos_map.get(parent) {
+            Some(&(_, parent_y)) => {
+                branch.seed = (oldest.commit_hash.as_str().bytes())
+                    .fold(0, |seed, b| seed.wrapping_mul(31).wrapping_add(b.into()));
+                parent_y
+            }
+            None => usize::MAX,
+        };
+    }
+    let firsts: Vec<usize> = columns
+        .iter()
+        .scan(0, |next, column| {
+            Some(std::mem::replace(next, *next + column.len()))
+        })
+        .collect();
+    let branch_of = places.iter().map(|&(x, i)| firsts[x] + i).collect();
+    Some((columns.into_iter().flatten().collect(), branch_of))
+}
+
 // Whether the layout stops at row `y`, looked at every few thousand rows, see `GraphLayout::calc`.
 fn stopped(y: usize, cancel: &Cancel) -> bool {
     y.is_multiple_of(4096) && cancel.is_cancelled()
@@ -425,7 +557,7 @@ const CHUNK: usize = 64;
 struct VerticalRun {
     rows: Range<usize>,
     pos_x: usize,
-    line_pos_x: usize,
+    branch: usize,
     // the row of the commit the line belongs to, its lower end, as merge lines detour around other
     // commits' lines
     parent: usize,
@@ -456,7 +588,7 @@ impl GraphEdges {
     }
 
     // A line of `pos_x` over `rows`, see `VerticalRun`.
-    fn push_run(&mut self, rows: Range<usize>, pos_x: usize, line_pos_x: usize, parent: usize) {
+    fn push_run(&mut self, rows: Range<usize>, pos_x: usize, branch: usize, parent: usize) {
         if rows.is_empty() {
             return;
         }
@@ -467,7 +599,7 @@ impl GraphEdges {
         self.runs.push(VerticalRun {
             rows,
             pos_x,
-            line_pos_x,
+            branch,
             parent,
         });
     }
@@ -495,9 +627,9 @@ impl GraphEdges {
         let runs = self
             .runs_crossing(row..row + 1)
             .filter(|run| run.rows.start != row)
-            .map(|run| Edge::new(EdgeType::Vertical, run.pos_x, run.line_pos_x));
+            .map(|run| Edge::new(EdgeType::Vertical, run.pos_x, run.branch));
         let mut edges: Vec<Edge> = self.rows[row].iter().copied().chain(runs).collect();
-        edges.sort_by_key(|e| (e.associated_line_pos_x, e.pos_x, e.edge_type));
+        edges.sort_by_key(Edge::draw_order);
         edges.dedup();
         edges
     }
@@ -525,6 +657,7 @@ fn calc_edges(
     commit_pos_map: &CommitPosMap,
     commits: &[&Commit],
     links: &Links,
+    branch_of: &[usize],
     min_col: usize,
     cancel: &Cancel,
 ) -> Option<(GraphEdges, usize)> {
@@ -547,8 +680,8 @@ fn calc_edges(
         let mut blocked_children = Vec::new();
         for child_hash in links.children_hash(hash) {
             let child = commit_pos_map[child_hash];
-            let line_x = if commits[child.1].parent_commit_hashes[0] == *hash {
-                child.0
+            let (line_x, branch) = if commits[child.1].parent_commit_hashes[0] == *hash {
+                (child.0, branch_of[child.1])
             } else if last_commit_y[pos_x].is_some_and(|y| y > child.1) {
                 // A reused column is either inherited from a first-parent child
                 // or reserved at the first merge. Only an intervening commit in
@@ -556,9 +689,9 @@ fn calc_edges(
                 blocked_children.push(child);
                 continue;
             } else {
-                pos_x
+                (pos_x, branch_of[pos_y])
             };
-            draw_connections(&mut edges, parent, &[child], line_x, line_x);
+            draw_connections(&mut edges, parent, &[child], line_x, branch);
         }
         last_commit_y[pos_x] = Some(pos_y);
         if !blocked_children.is_empty() {
@@ -574,8 +707,8 @@ fn calc_edges(
             .first()
             .is_some_and(|parent| !commit_pos_map.contains_key(parent))
         {
-            edges.push(pos_y, Edge::new(EdgeType::Down, pos_x, pos_x));
-            edges.push_run(pos_y..commits.len(), pos_x, pos_x, pos_y);
+            edges.push(pos_y, Edge::new(EdgeType::Down, pos_x, branch_of[pos_y]));
+            edges.push_run(pos_y..commits.len(), pos_x, branch_of[pos_y], pos_y);
         }
     }
 
@@ -606,7 +739,7 @@ fn calc_edges(
                 detour.parent,
                 &detour.children,
                 line_x,
-                detour.parent.0,
+                branch_of[detour.parent.1],
             );
             max_pos_x = max_pos_x.max(line_x);
         }
@@ -708,17 +841,17 @@ fn detour_columns(
 }
 
 // The lines from the commit at `parent` up to its `children`, topmost first, going vertically in
-// column `line_x`, in the colour of the lane `color_x`: one line, the children joining it.
+// column `line_x`, as part of `branch`: one line, the children joining it.
 fn draw_connections(
     edges: &mut GraphEdges,
     parent: (usize, usize),
     children: &[(usize, usize)],
     line_x: usize,
-    color_x: usize,
+    branch: usize,
 ) {
     let mut draw_endpoint = |(x, y): (usize, usize), straight, left_corner, right_corner| {
         if line_x == x {
-            edges.push(y, Edge::new(straight, x, color_x));
+            edges.push(y, Edge::new(straight, x, branch));
             return;
         }
         let (side, corner) = if line_x < x {
@@ -726,11 +859,11 @@ fn draw_connections(
         } else {
             (EdgeType::Right, right_corner)
         };
-        edges.push(y, Edge::new(side, x, color_x));
+        edges.push(y, Edge::new(side, x, branch));
         for x in (x.min(line_x) + 1)..x.max(line_x) {
-            edges.push(y, Edge::new(EdgeType::Horizontal, x, color_x));
+            edges.push(y, Edge::new(EdgeType::Horizontal, x, branch));
         }
-        edges.push(y, Edge::new(corner, line_x, color_x));
+        edges.push(y, Edge::new(corner, line_x, branch));
     };
 
     draw_endpoint(
@@ -742,7 +875,7 @@ fn draw_connections(
     for &child in children {
         draw_endpoint(child, EdgeType::Down, EdgeType::LeftTop, EdgeType::RightTop);
     }
-    edges.push_run(children[0].1..parent.1, line_x, color_x, parent.1);
+    edges.push_run(children[0].1..parent.1, line_x, branch, parent.1);
 }
 
 #[cfg(test)]

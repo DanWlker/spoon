@@ -25,9 +25,9 @@ use crate::{
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GraphStyle {
-    #[default]
     Rounded,
     Angular,
+    #[default]
     Curved,
 }
 
@@ -56,6 +56,8 @@ pub struct GraphImageManager<'a> {
     image_width_mode: GraphImageWidthMode,
     image_params: ImageParams,
     drawing_pixels: DrawingPixels,
+    // of each branch of the graph
+    branch_colors: Vec<image::Rgba<u8>>,
     image_protocol: ImageProtocol,
 }
 
@@ -110,6 +112,7 @@ impl<'a> GraphImageManager<'a> {
         image_protocol: ImageProtocol,
     ) -> Self {
         let drawing_pixels = DrawingPixels::new(&image_params);
+        let branch_colors = image_params.branch_colors(&graph);
 
         GraphImageManager {
             prepared_image_map: FxHashMap::default(),
@@ -123,6 +126,7 @@ impl<'a> GraphImageManager<'a> {
             image_width_mode,
             image_params,
             drawing_pixels,
+            branch_colors,
             image_protocol,
         }
     }
@@ -218,6 +222,7 @@ impl<'a> GraphImageManager<'a> {
         }
         let graph_row_image = build_single_graph_row_image(
             &self.graph,
+            &self.branch_colors,
             &self.image_params,
             &mut self.drawing_pixels,
             self.graph_style,
@@ -320,7 +325,10 @@ pub struct ImageParams {
     width: u16,
     height: u16,
     line_width: u16,
+    // a commit's dot is a ring, hollow up to this
+    circle_hole_radius: u16,
     circle_inner_radius: u16,
+    // of the edge around it, where the lines end: the dot's when the edge is transparent
     circle_outer_radius: u16,
     // of a merge commit's node, see `Chevron`
     merge_radius: u16,
@@ -352,10 +360,10 @@ impl ImageParams {
         cell_width_type: CellWidthType,
         antialias: bool,
     ) -> Self {
-        let (width, height, line_width, circle_inner_radius, circle_outer_radius, merge_radius) =
+        let (width, line_width, circle_hole_radius, circle_inner_radius, merge_radius) =
             match cell_width_type {
-                CellWidthType::Double => (50, 50, 5, 10, 13, 20),
-                CellWidthType::Single => (25, 50, 3, 7, 10, 12),
+                CellWidthType::Double => (50, 5, 4, 10, 20),
+                CellWidthType::Single => (25, 3, 3, 7, 12),
             };
         let edge_colors = graph_color_set
             .colors
@@ -363,11 +371,16 @@ impl ImageParams {
             .map(|c| c.to_image_color())
             .collect();
         let circle_edge_color = graph_color_set.edge_color.to_image_color();
+        let circle_outer_radius = match circle_edge_color[3] {
+            0 => circle_inner_radius,
+            _ => circle_inner_radius + 3,
+        };
         let background_color = graph_color_set.background_color.to_image_color();
         Self {
             width,
-            height,
+            height: 50,
             line_width,
+            circle_hole_radius,
             circle_inner_radius,
             circle_outer_radius,
             merge_radius,
@@ -393,8 +406,10 @@ impl ImageParams {
         self
     }
 
-    fn edge_color(&self, index: usize) -> image::Rgba<u8> {
-        self.edge_colors[index % self.edge_colors.len()]
+    // The color of each branch of `graph`, see `GraphLayout::branch_colors`.
+    pub fn branch_colors(&self, graph: &Graph<'_>) -> Vec<image::Rgba<u8>> {
+        let colors = graph.layout.branch_colors(self.edge_colors.len());
+        colors.into_iter().map(|i| self.edge_colors[i]).collect()
     }
 
     fn corner_radius(&self) -> u16 {
@@ -404,6 +419,7 @@ impl ImageParams {
 
 pub fn build_single_graph_row_image(
     graph: &Graph<'_>,
+    branch_colors: &[image::Rgba<u8>],
     image_params: &ImageParams,
     drawing_pixels: &mut DrawingPixels,
     graph_style: GraphStyle,
@@ -421,17 +437,29 @@ pub fn build_single_graph_row_image(
     let cell_count = max_pos_x + 1;
 
     calc_graph_row_image(
-        pos_x,
+        CommitNode {
+            pos_x,
+            branch: graph.layout.branch_of[pos_y],
+            merge: graph.layout.merges.get(commit_hash).copied(),
+        },
         cell_count,
         edges,
+        branch_colors,
         image_params,
         drawing_pixels,
         graph_style,
-        graph.layout.merges.get(commit_hash).copied(),
     )
 }
 
-// The node of a merge commit, larger than a commit's dot: a ring with a chevron in it, pointing to
+// The commit drawn on a row: a dot, or larger for a merge, see `Chevron`.
+#[derive(Debug, Clone, Copy)]
+pub struct CommitNode {
+    pos_x: usize,
+    branch: usize,
+    merge: Option<Fold>,
+}
+
+// The node of a merge commit, larger than a commit's dot: a disk with a chevron cut out, pointing to
 // the side the merged line comes in from, or down once the merge is folded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Chevron {
@@ -468,20 +496,14 @@ fn merge_center(params: &ImageParams) -> Point {
     )
 }
 
-// Whether `p` is in the node of a merge commit, cleared of the lines under it.
-fn merge_disk_contains(p: Point, params: &ImageParams) -> bool {
-    (p - merge_center(params)).length() <= f64::from(params.merge_radius) + 0.5
-}
-
-// Whether `p` is on the ring of a merge commit's node or on its chevron, see `Chevron`.
-fn merge_mark_contains(p: Point, params: &ImageParams, chevron: Chevron) -> bool {
+// Whether `p` is in the node of a merge commit, but not on its chevron, see `Chevron`.
+fn merge_node_contains(p: Point, params: &ImageParams, chevron: Chevron) -> bool {
     let center = merge_center(params);
     let width = f64::from(params.line_width);
     let outer = f64::from(params.merge_radius) + 0.5;
     let inner = outer - width;
-    let distance = (p - center).length();
-    if inner < distance && distance <= outer {
-        return true;
+    if (p - center).length() > outer {
+        return false;
     }
     let at = |(x, y): (f64, f64)| center + Vector::new(x * inner, y * inner);
     let [start, tip, end] = match chevron {
@@ -495,7 +517,7 @@ fn merge_mark_contains(p: Point, params: &ImageParams, chevron: Chevron) -> bool
         let t = ((p - a).dot(ab) / ab.dot(ab)).clamp(0.0, 1.0);
         (p - (a + ab * t)).length() <= width / 2.0
     };
-    near(start, tip) || near(tip, end)
+    !near(start, tip) && !near(tip, end)
 }
 
 type Pixels = FxHashSet<(i32, i32)>;
@@ -536,8 +558,7 @@ pub struct DrawingPixels {
     circle: Pixels,
     circle_edge: Pixels,
     // the node of a merge commit instead of the circle, see `Chevron`
-    merge_disk: Pixels,
-    merge_marks: FxHashMap<Chevron, Pixels>,
+    merge_nodes: FxHashMap<Chevron, Pixels>,
     vertical_edge: Pixels,
     horizontal_edge: Pixels,
     up_edge: Pixels,
@@ -561,6 +582,7 @@ impl DrawingPixels {
         let lane_y = cy - line_width / 2..cy - line_width / 2 + line_width;
         let inner = disk_pixels(cx, cy, image_params.circle_inner_radius as i32);
         let outer = disk_pixels(cx, cy, r);
+        let hole = disk_pixels(cx, cy, image_params.circle_hole_radius as i32);
 
         Self {
             diagonal_connections: FxHashMap::default(),
@@ -569,15 +591,14 @@ impl DrawingPixels {
                 .antialias
                 .then(|| antialias::Masks::new(image_params)),
             circle_edge: outer.difference(&inner).copied().collect(),
-            circle: inner,
-            merge_disk: shape_pixels(image_params, |p| merge_disk_contains(p, image_params)),
-            merge_marks: Chevron::ALL
+            circle: inner.difference(&hole).copied().collect(),
+            merge_nodes: Chevron::ALL
                 .into_iter()
                 .map(|chevron| {
-                    let marks = shape_pixels(image_params, |p| {
-                        merge_mark_contains(p, image_params, chevron)
+                    let node = shape_pixels(image_params, |p| {
+                        merge_node_contains(p, image_params, chevron)
                     });
-                    (chevron, marks)
+                    (chevron, node)
                 })
                 .collect(),
             vertical_edge: rect_pixels(lane_x.clone(), 0..h),
@@ -712,39 +733,40 @@ fn corner_pixels(image_params: &ImageParams, base_x: i32, base_y: i32) -> Pixels
     pixels
 }
 
+// The row of `commit` in an image of `cell_count` columns, each branch in its color of
+// `branch_colors`.
 pub fn calc_graph_row_image(
-    commit_pos_x: usize,
+    commit: CommitNode,
     cell_count: usize,
     edges: &[Edge],
+    branch_colors: &[image::Rgba<u8>],
     image_params: &ImageParams,
     drawing_pixels: &mut DrawingPixels,
     graph_style: GraphStyle,
-    merge: Option<Fold>,
 ) -> GraphRowImage {
     let image_width = (image_params.width as usize * cell_count) as u32;
     let image_height = image_params.height as u32;
-    let chevron = merge.map(|fold| Chevron::of(fold, edges, commit_pos_x));
+    let chevron = (commit.merge).map(|fold| Chevron::of(fold, edges, commit.pos_x));
 
-    // Paint whole lanes from left to right, so higher lane indices cover lower ones.
-    let draw_order_key = |e: &Edge| (e.associated_line_pos_x, e.pos_x, e.edge_type);
-    let ordered_edges = if edges.is_sorted_by_key(draw_order_key) {
+    // Paint whole branches from left to right, so those on the right cover those on the left.
+    let ordered_edges = if edges.is_sorted_by_key(Edge::draw_order) {
         Cow::Borrowed(edges)
     } else {
         let mut ordered_edges = edges.to_vec();
-        ordered_edges.sort_unstable_by_key(draw_order_key);
+        ordered_edges.sort_unstable_by_key(Edge::draw_order);
         Cow::Owned(ordered_edges)
     };
     let edges = ordered_edges.as_ref();
 
     if image_params.antialias {
         let image = antialias::render(
-            commit_pos_x,
+            commit,
             cell_count,
             edges,
+            branch_colors,
             image_params,
             drawing_pixels,
             graph_style,
-            chevron,
         );
         return GraphRowImage {
             bytes: build_image(&image, image_width, image_height),
@@ -755,20 +777,29 @@ pub fn calc_graph_row_image(
     let mut img_buf = image::ImageBuffer::new(image_width, image_height);
 
     draw_background(&mut img_buf, image_params);
+    let color = branch_colors[commit.branch];
     if chevron.is_none() {
-        draw_commit_circle(&mut img_buf, commit_pos_x, image_params, drawing_pixels);
+        draw_commit_circle(
+            &mut img_buf,
+            commit.pos_x,
+            color,
+            image_params,
+            drawing_pixels,
+        );
     }
 
-    for lane_edges in edges.chunk_by(|a, b| a.associated_line_pos_x == b.associated_line_pos_x) {
-        for edge in lane_edges {
+    for branch_edges in edges.chunk_by(|a, b| a.branch == b.branch) {
+        let color = branch_colors[branch_edges[0].branch];
+        for edge in branch_edges {
             if graph_style == GraphStyle::Rounded || edge.edge_type.is_vertically_related() {
-                draw_edge(&mut img_buf, edge, image_params, drawing_pixels);
+                draw_edge(&mut img_buf, edge, color, image_params, drawing_pixels);
             }
         }
         if graph_style != GraphStyle::Rounded {
             draw_connected_edges(
                 &mut img_buf,
-                lane_edges,
+                branch_edges,
+                color,
                 image_params,
                 drawing_pixels,
                 graph_style,
@@ -776,16 +807,11 @@ pub fn calc_graph_row_image(
         }
     }
 
-    // over the lines, which it hides under it
+    // over the lines, which end under it, clear of its chevron
     if let Some(chevron) = chevron {
-        let x_offset = (commit_pos_x * image_params.width as usize) as i32;
-        let color = image_params.edge_color(commit_pos_x);
-        for (pixels, color) in [
-            (&drawing_pixels.merge_disk, image_params.background_color),
-            (&drawing_pixels.merge_marks[&chevron], color),
-        ] {
-            draw_pixels(&mut img_buf, pixels, x_offset, color);
-        }
+        let x_offset = (commit.pos_x * image_params.width as usize) as i32;
+        let pixels = &drawing_pixels.merge_nodes[&chevron];
+        draw_pixels(&mut img_buf, pixels, x_offset, color);
     }
 
     let bytes = build_image(&img_buf, image_width, image_height);
@@ -809,22 +835,20 @@ fn draw_background(
 fn draw_commit_circle(
     img_buf: &mut image::RgbaImage,
     circle_pos_x: usize,
+    color: image::Rgba<u8>,
     image_params: &ImageParams,
     drawing_pixels: &DrawingPixels,
 ) {
     let x_offset = (circle_pos_x * image_params.width as usize) as i32;
-    let color = image_params.edge_color(circle_pos_x);
     draw_pixels(img_buf, &drawing_pixels.circle, x_offset, color);
-    // a transparent edge isn't drawn
-    if image_params.circle_edge_color[3] != 0 {
-        let color = image_params.circle_edge_color;
-        draw_pixels(img_buf, &drawing_pixels.circle_edge, x_offset, color);
-    }
+    let color = image_params.circle_edge_color;
+    draw_pixels(img_buf, &drawing_pixels.circle_edge, x_offset, color);
 }
 
 fn draw_edge(
     img_buf: &mut image::RgbaImage,
     edge: &Edge,
+    color: image::Rgba<u8>,
     image_params: &ImageParams,
     drawing_pixels: &DrawingPixels,
 ) {
@@ -841,10 +865,11 @@ fn draw_edge(
         EdgeType::LeftBottom => &drawing_pixels.left_bottom_edge,
     };
     let x_offset = (edge.pos_x * image_params.width as usize) as i32;
-    let color = image_params.edge_color(edge.associated_line_pos_x);
     draw_pixels(img_buf, pixels, x_offset, color);
 }
 
+// The side and the corner of each line going from the commit to another column, in `edges`, of one
+// branch.
 fn edge_connections(edges: &[Edge]) -> impl Iterator<Item = (&Edge, &Edge)> {
     edges.iter().filter_map(|corner| {
         let side_type = match corner.edge_type {
@@ -852,9 +877,7 @@ fn edge_connections(edges: &[Edge]) -> impl Iterator<Item = (&Edge, &Edge)> {
             EdgeType::LeftBottom | EdgeType::LeftTop => EdgeType::Left,
             _ => return None,
         };
-        let side = edges.iter().find(|e| {
-            e.edge_type == side_type && e.associated_line_pos_x == corner.associated_line_pos_x
-        })?;
+        let side = edges.iter().find(|e| e.edge_type == side_type)?;
         Some((side, corner))
     })
 }
@@ -862,12 +885,12 @@ fn edge_connections(edges: &[Edge]) -> impl Iterator<Item = (&Edge, &Edge)> {
 fn draw_connected_edges(
     img_buf: &mut image::ImageBuffer<image::Rgba<u8>, Vec<u8>>,
     edges: &[Edge],
+    color: image::Rgba<u8>,
     image_params: &ImageParams,
     drawing_pixels: &mut DrawingPixels,
     graph_style: GraphStyle,
 ) {
     for (side, corner) in edge_connections(edges) {
-        let color = image_params.edge_color(side.associated_line_pos_x);
         let x_offset = (side.pos_x.min(corner.pos_x) * image_params.width as usize) as i32;
         let pixels = drawing_pixels.connection_pixels(side, corner, image_params, graph_style);
         draw_pixels(img_buf, pixels, x_offset, color);
@@ -980,7 +1003,7 @@ fn curved_connection_points(side: &Edge, corner: &Edge, image_params: &ImagePara
     let start_x = (side.pos_x * image_params.width as usize) as f64
         + f64::from(image_params.width / 2)
         + 0.5
-        + direction * (f64::from(image_params.circle_outer_radius) + 1.0);
+        + direction * (f64::from(image_params.circle_outer_radius) + 0.5);
     let end_x = (corner.pos_x * image_params.width as usize) as f64
         + f64::from(image_params.width / 2)
         + pixel_offset;
@@ -1178,7 +1201,21 @@ mod tests {
                     let mut pixels = DrawingPixels::new(&params);
                     for style in [GraphStyle::Rounded, GraphStyle::Angular, GraphStyle::Curved] {
                         for merge in [None, Some(Fold::Unfolded)] {
-                            calc_graph_row_image(1, 3, &edges, &params, &mut pixels, style, merge);
+                            let commit = CommitNode {
+                                pos_x: 1,
+                                branch: 1,
+                                merge,
+                            };
+                            let colors = &params.edge_colors;
+                            calc_graph_row_image(
+                                commit,
+                                3,
+                                &edges,
+                                colors,
+                                &params,
+                                &mut pixels,
+                                style,
+                            );
                         }
                     }
                 }
@@ -1404,7 +1441,20 @@ mod tests {
         let params = ImageParams::new(&colors, cell_width_type, antialias);
         let mut pixels = DrawingPixels::new(&params);
         let render = |edges: &[Edge], pixels: &mut DrawingPixels| {
-            calc_graph_row_image(5, 6, edges, &params, pixels, style, None)
+            let commit = CommitNode {
+                pos_x: 5,
+                branch: 5,
+                merge: None,
+            };
+            calc_graph_row_image(
+                commit,
+                6,
+                edges,
+                &params.edge_colors,
+                &params,
+                pixels,
+                style,
+            )
         };
         let left_connection = vec![
             Edge::new(LeftTop, 0, 0),
@@ -1439,8 +1489,8 @@ mod tests {
             let higher_image = image::load_from_memory(&render(&higher, &mut pixels).bytes)
                 .unwrap()
                 .to_rgba8();
-            let lower_color = params.edge_color(lower[0].associated_line_pos_x);
-            let higher_color = params.edge_color(higher[0].associated_line_pos_x);
+            let lower_color = params.edge_colors[lower[0].branch];
+            let higher_color = params.edge_colors[higher[0].branch];
             let mut edges = lower;
             edges.extend(higher);
             let combined = render(&edges, &mut pixels);
@@ -1451,7 +1501,7 @@ mod tests {
                     assert_eq!(
                         *combined_image.get_pixel(x, y),
                         higher_color,
-                        "higher lane must cover lower lane at ({x}, {y})"
+                        "a branch must cover those before it at ({x}, {y})"
                     );
                     overlap_count += 1;
                 }
@@ -1491,6 +1541,13 @@ mod tests {
         let mut pixels = DrawingPixels::new(&params);
         assert!(pixels.diagonal_connections.is_empty());
         assert!(pixels.curved_connections.is_empty());
+        let branch_colors: Vec<_> = params
+            .edge_colors
+            .iter()
+            .copied()
+            .cycle()
+            .take(10)
+            .collect();
 
         for offset in [0, 3, 1] {
             let (side_type, side_x, corner_x) = match corner_type {
@@ -1501,26 +1558,31 @@ mod tests {
                 Edge::new(side_type, side_x, offset + 1),
                 Edge::new(corner_type, corner_x, offset + 1),
             ];
+            let commit = CommitNode {
+                pos_x: side_x,
+                branch: side_x,
+                merge: None,
+            };
             // Reuse the shape across colors, placements and image widths,
             // including after a first rendering that clips the connection.
             for cell_count in [side_x + 1, offset + distance + 1, offset + distance + 4] {
                 let cached = calc_graph_row_image(
-                    side_x,
+                    commit,
                     cell_count,
                     &edges,
+                    &branch_colors,
                     &params,
                     &mut pixels,
                     style,
-                    None,
                 );
                 let fresh = calc_graph_row_image(
-                    side_x,
+                    commit,
                     cell_count,
                     &edges,
+                    &branch_colors,
                     &params,
                     &mut DrawingPixels::new(&params),
                     style,
-                    None,
                 );
                 assert_eq!(cached.bytes, fresh.bytes);
                 let cache = match style {
@@ -1544,25 +1606,30 @@ mod tests {
         for (commit_pos_x, edges) in simple_test_params() {
             let edges: Vec<Edge> = edges
                 .into_iter()
-                .map(|(t, x, line)| Edge::new(t, x, line))
+                .map(|(t, x, branch)| Edge::new(t, x, branch))
                 .collect();
+            let commit = CommitNode {
+                pos_x: commit_pos_x,
+                branch: commit_pos_x,
+                merge: None,
+            };
             let rounded = calc_graph_row_image(
-                commit_pos_x,
+                commit,
                 4,
                 &edges,
+                &params.edge_colors,
                 &params,
                 &mut pixels,
                 GraphStyle::Rounded,
-                None,
             );
             let curved = calc_graph_row_image(
-                commit_pos_x,
+                commit,
                 4,
                 &edges,
+                &params.edge_colors,
                 &params,
                 &mut pixels,
                 GraphStyle::Curved,
-                None,
             );
             assert_eq!(rounded.cell_count, curved.cell_count);
             let rounded = image::load_from_memory(&rounded.bytes).unwrap().to_rgba8();
@@ -1612,10 +1679,18 @@ mod tests {
         for (pos, edges) in simple_test_params() {
             let edges: Vec<_> = edges
                 .into_iter()
-                .map(|(t, x, line)| Edge::new(t, x, line))
+                .map(|(t, x, branch)| Edge::new(t, x, branch))
                 .collect();
-            let aliased = calc_graph_row_image(pos, 4, &edges, &params, &mut pixels, style, None);
-            let aa = calc_graph_row_image(pos, 4, &edges, &aa_params, &mut aa_pixels, style, None);
+            let commit = CommitNode {
+                pos_x: pos,
+                branch: pos,
+                merge: None,
+            };
+            let colors = &params.edge_colors;
+            let aliased =
+                calc_graph_row_image(commit, 4, &edges, colors, &params, &mut pixels, style);
+            let aa =
+                calc_graph_row_image(commit, 4, &edges, colors, &aa_params, &mut aa_pixels, style);
             assert_eq!(aliased.cell_count, aa.cell_count);
             let aliased = image::load_from_memory(&aliased.bytes).unwrap().to_rgba8();
             let aa_image = image::load_from_memory(&aa.bytes).unwrap().to_rgba8();
@@ -1652,42 +1727,98 @@ mod tests {
         assert_eq!(Chevron::of(Fold::Folded, &[], 0), Chevron::Down);
 
         let mut pixel = |merge, pos_x, edges: &[Edge], (x, y)| {
-            let row = calc_graph_row_image(
+            let commit = CommitNode {
                 pos_x,
+                branch: pos_x,
+                merge,
+            };
+            let row = calc_graph_row_image(
+                commit,
                 2,
                 edges,
+                &params.edge_colors,
                 &params,
                 &mut pixels,
                 GraphStyle::Rounded,
-                merge,
             );
             *image::load_from_memory(&row.bytes)
                 .unwrap()
                 .to_rgba8()
                 .get_pixel(x, y)
         };
-        let color = params.edge_color(0);
-        // a commit's dot is filled, a merge's ring hollow, larger than the dot
-        assert_eq!(pixel(None, 0, &[], (25, 25)), color);
-        assert_ne!(pixel(Some(Fold::Folded), 0, &[], (25, 25)), color);
+        let color = params.edge_colors[0];
+        // a commit's dot is a ring, a merge's a disk larger than it
+        assert_ne!(pixel(None, 0, &[], (25, 25)), color);
+        assert_eq!(pixel(None, 0, &[], (25, 25 - 8)), color);
         assert_ne!(pixel(None, 0, &[], (25, 25 - 16)), color);
         assert_eq!(pixel(Some(Fold::Folded), 0, &[], (25, 25 - 16)), color);
-        // the starts of the chevrons, up the left of `>`, the right of `<`, the left of `v`
+        // the starts of the chevrons, up the left of `>`, the right of `<`, the left of `v`, cut
+        // out of it
         let (right, left, down) = ((22, 19), (28, 19), (19, 22));
-        assert_eq!(pixel(Some(Fold::Unfolded), 0, &from_right, right), color);
-        assert_ne!(pixel(Some(Fold::Unfolded), 0, &from_right, down), color);
-        assert_eq!(pixel(Some(Fold::Folded), 0, &[], down), color);
-        assert_ne!(pixel(Some(Fold::Folded), 0, &[], right), color);
-        let color = params.edge_color(1);
+        assert_eq!(pixel(Some(Fold::Unfolded), 0, &from_right, right)[3], 0);
+        assert_eq!(pixel(Some(Fold::Unfolded), 0, &from_right, down), color);
+        assert_eq!(pixel(Some(Fold::Folded), 0, &[], down)[3], 0);
+        assert_eq!(pixel(Some(Fold::Folded), 0, &[], right), color);
+        let color = params.edge_colors[1];
         let in_second = |(x, y)| (50 + x, y);
-        assert_eq!(
-            pixel(Some(Fold::Unfolded), 1, &from_left, in_second(left)),
-            color
-        );
-        assert_ne!(
-            pixel(Some(Fold::Unfolded), 1, &from_left, in_second(right)),
-            color
-        );
+        let node = Some(Fold::Unfolded);
+        assert_eq!(pixel(node, 1, &from_left, in_second(left))[3], 0);
+        assert_eq!(pixel(node, 1, &from_left, in_second(right)), color);
+    }
+
+    // The lines meet the dot, a gap around it cutting a branch in pieces: every pixel down the
+    // middle of a line is drawn up to the dot, in each style, and along one to another column.
+    #[rstest]
+    fn test_lines_meet_the_dot(
+        #[values(GraphStyle::Rounded, GraphStyle::Angular, GraphStyle::Curved)] style: GraphStyle,
+        #[values(CellWidthType::Double, CellWidthType::Single)] cell_width_type: CellWidthType,
+        #[values(false, true)] antialias: bool,
+        #[values("#00000000", "#ffffff")] edge: &str,
+    ) {
+        let colors = GraphColorSet::new(&GraphColorConfig {
+            edge: edge.into(),
+            ..Default::default()
+        });
+        let params = ImageParams::new(&colors, cell_width_type, antialias);
+        let commit = CommitNode {
+            pos_x: 1,
+            branch: 0,
+            merge: None,
+        };
+        let edges = [
+            Edge::new(Up, 1, 0),
+            Edge::new(Down, 1, 0),
+            Edge::new(Right, 1, 1),
+            Edge::new(RightTop, 2, 1),
+            Edge::new(LeftTop, 0, 2),
+            Edge::new(Left, 1, 2),
+        ];
+        let mut pixels = DrawingPixels::new(&params);
+        let palette = &params.edge_colors;
+        let row = calc_graph_row_image(commit, 3, &edges, palette, &params, &mut pixels, style);
+        let image = image::load_from_memory(&row.bytes).unwrap().to_rgba8();
+        let (center_x, center_y) = (params.width + params.width / 2, params.height / 2);
+        let (hole, outer) = (params.circle_hole_radius, params.circle_outer_radius);
+        for y in (0..center_y - hole).chain(center_y + hole + 1..params.height) {
+            assert_eq!(
+                image.get_pixel(center_x.into(), y.into())[3],
+                255,
+                "row {y}"
+            );
+        }
+        // an angular line leaves it slanted, off the middle
+        if style == GraphStyle::Angular {
+            return;
+        }
+        for x in
+            (center_x - outer - 3..center_x - hole).chain(center_x + hole + 1..center_x + outer + 4)
+        {
+            assert_eq!(
+                image.get_pixel(x.into(), center_y.into())[3],
+                255,
+                "column {x}"
+            );
+        }
     }
 
     #[rstest]
@@ -1700,9 +1831,24 @@ mod tests {
         let colors = GraphColorSet::new(&config);
         let params = ImageParams::new(&colors, CellWidthType::Double, true);
         let mut pixels = DrawingPixels::new(&params);
-        let row = calc_graph_row_image(0, 1, &[], &params, &mut pixels, GraphStyle::Rounded, None);
+        let commit = CommitNode {
+            pos_x: 0,
+            branch: 0,
+            merge: None,
+        };
+        let style = GraphStyle::Rounded;
+        let row = calc_graph_row_image(
+            commit,
+            1,
+            &[],
+            &params.edge_colors,
+            &params,
+            &mut pixels,
+            style,
+        );
         let image = image::load_from_memory(&row.bytes).unwrap().to_rgba8();
-        assert_eq!(*image.get_pixel(25, 25), params.edge_color(0));
+        assert_eq!(*image.get_pixel(25, 25), params.background_color);
+        assert_eq!(*image.get_pixel(25, 17), params.edge_colors[0]);
         let outline = if params.circle_edge_color[3] == 0 {
             params.background_color
         } else {
@@ -1752,21 +1898,33 @@ mod tests {
         graph_style: GraphStyle,
         file_name: &str,
     ) {
+        let branch_colors: Vec<_> = image_params
+            .edge_colors
+            .iter()
+            .copied()
+            .cycle()
+            .take(7)
+            .collect();
         let graph_row_images: Vec<GraphRowImage> = params
             .into_iter()
             .map(|(commit_pos_x, edges)| {
+                let commit = CommitNode {
+                    pos_x: commit_pos_x,
+                    branch: commit_pos_x,
+                    merge: None,
+                };
                 let edges: Vec<Edge> = edges
                     .into_iter()
                     .map(|t| Edge::new(t.0, t.1, t.2))
                     .collect();
                 calc_graph_row_image(
-                    commit_pos_x,
+                    commit,
                     cell_count,
                     &edges,
+                    &branch_colors,
                     &image_params,
                     &mut drawing_pixels,
                     graph_style,
-                    None,
                 )
             })
             .collect();

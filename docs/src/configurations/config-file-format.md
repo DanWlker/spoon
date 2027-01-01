@@ -7,8 +7,8 @@
 protocol = "auto"
 order = "chrono"
 graph_width = "auto"
-graph_style = "rounded"
-graph_antialias = false
+graph_style = "curved"
+graph_antialias = true
 initial_selection = "latest"
 
 [core.git]
@@ -56,6 +56,10 @@ branches = [
   "#89B4FA",
   "#CBA6F7",
   "#94E2D5",
+  "#FAB387",
+  "#F5C2E7",
+  "#74C7EC",
+  "#F5E0DC",
 ]
 edge = "#00000000"
 background = "#00000000"
@@ -164,7 +168,7 @@ The value specified in the command line argument takes precedence.
 The commit graph image edge style.
 
 - type: `string` (enum)
-- default: `rounded`
+- default: `curved`
 - possible values:
   - `rounded`
   - `angular`
@@ -177,7 +181,7 @@ The value specified in the command line argument takes precedence.
 Whether to antialias commit graph images.
 
 - type: `boolean`
-- default: `false`
+- default: `true`
 
 The value specified in the command line argument takes precedence.
 
@@ -389,12 +393,16 @@ Array of colors used for the commit graph.
   - `"#89B4FA"`
   - `"#CBA6F7"`
   - `"#94E2D5"`
+  - `"#FAB387"`
+  - `"#F5C2E7"`
+  - `"#74C7EC"`
+  - `"#F5E0DC"`
 
 Colors should be specified in the format `#RRGGBB` or `#RRGGBBAA`.
 
 ### `graph.color.edge`
 
-Color of the edge surrounding the commit circles in the graph.
+Color of the edge surrounding the commit circles in the graph. Transparent, as by default, the lines meet the circles.
 
 - type: `string`
 - default: `"#00000000"`

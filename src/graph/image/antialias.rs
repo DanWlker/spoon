@@ -5,7 +5,7 @@ use crate::graph::{
     geometry::Point,
     image::{
         curve_pieces, curved_connection_points, diagonal_connection, edge_connections,
-        merge_center, merge_disk_contains, merge_mark_contains, near_piece, Chevron, ConnectionKey,
+        merge_center, merge_node_contains, near_piece, Chevron, CommitNode, ConnectionKey,
         DrawingPixels, GraphStyle, ImageParams, Pixels,
     },
     Edge, EdgeType,
@@ -23,8 +23,7 @@ type Coverage = FxHashMap<(i32, i32), u16>;
 pub struct Masks {
     circle: Coverage,
     circle_edge: Coverage,
-    merge_disk: Coverage,
-    merge_marks: FxHashMap<Chevron, Coverage>,
+    merge_nodes: FxHashMap<Chevron, Coverage>,
     corners: [Coverage; 4],
     diagonal_connections: FxHashMap<ConnectionKey, Coverage>,
     curved_connections: FxHashMap<ConnectionKey, Coverage>,
@@ -52,6 +51,12 @@ impl Masks {
             *mask &= !circle.get(pos).copied().unwrap_or_default();
         }
         outer.retain(|_, mask| *mask != 0);
+        let hole = f64::from(params.circle_hole_radius) + 0.5;
+        let mut circle = Coverage::default();
+        sample_shape(&mut circle, bounds, |p| {
+            let distance = (p - center).length();
+            hole < distance && distance <= f64::from(params.circle_inner_radius) + 0.5
+        });
         let corners = [
             EdgeType::RightTop,
             EdgeType::LeftTop,
@@ -65,14 +70,12 @@ impl Masks {
             });
             mask
         });
-        let mut merge_disk = Coverage::default();
-        sample_shape(&mut merge_disk, bounds, |p| merge_disk_contains(p, params));
-        let merge_marks = Chevron::ALL
+        let merge_nodes = Chevron::ALL
             .into_iter()
             .map(|chevron| {
                 let mut mask = Coverage::default();
                 sample_shape(&mut mask, bounds, |p| {
-                    merge_mark_contains(p, params, chevron)
+                    merge_node_contains(p, params, chevron)
                 });
                 (chevron, mask)
             })
@@ -80,8 +83,7 @@ impl Masks {
         Self {
             circle,
             circle_edge: outer,
-            merge_disk,
-            merge_marks,
+            merge_nodes,
             corners,
             diagonal_connections: FxHashMap::default(),
             curved_connections: FxHashMap::default(),
@@ -143,13 +145,13 @@ fn rounded_corner_contains(p: Point, edge_type: EdgeType, params: &ImageParams) 
 }
 
 pub fn render(
-    commit_pos_x: usize,
+    commit: CommitNode,
     cell_count: usize,
     edges: &[Edge],
+    branch_colors: &[Rgba<u8>],
     params: &ImageParams,
     pixels: &mut DrawingPixels,
     style: GraphStyle,
-    chevron: Option<Chevron>,
 ) -> RgbaImage {
     let background = if params.background_color[3] == 0 {
         Rgba([0; 4])
@@ -162,20 +164,20 @@ pub fn render(
         background,
     );
     let masks = (pixels.antialias.as_mut()).expect("masks made for antialiased params");
-    let offset = (commit_pos_x * params.width as usize) as i32;
+    let chevron = (commit.merge).map(|fold| Chevron::of(fold, edges, commit.pos_x));
+    let offset = (commit.pos_x * params.width as usize) as i32;
+    let color = branch_colors[commit.branch];
     if chevron.is_none() {
-        image.paint(&masks.circle, offset, params.edge_color(commit_pos_x));
-        if params.circle_edge_color[3] != 0 {
-            image.paint(&masks.circle_edge, offset, params.circle_edge_color);
-        }
+        image.paint(&masks.circle, offset, color);
+        image.paint(&masks.circle_edge, offset, params.circle_edge_color);
     }
-    for lane_edges in edges.chunk_by(|a, b| a.associated_line_pos_x == b.associated_line_pos_x) {
-        for edge in lane_edges {
+    for branch_edges in edges.chunk_by(|a, b| a.branch == b.branch) {
+        let color = branch_colors[branch_edges[0].branch];
+        for edge in branch_edges {
             if style != GraphStyle::Rounded && !edge.edge_type.is_vertically_related() {
                 continue;
             }
             let offset = (edge.pos_x * params.width as usize) as i32;
-            let color = params.edge_color(edge.associated_line_pos_x);
             match edge.edge_type {
                 EdgeType::RightTop => image.paint(&masks.corners[0], offset, color),
                 EdgeType::LeftTop => image.paint(&masks.corners[1], offset, color),
@@ -197,25 +199,16 @@ pub fn render(
             }
         }
         if style != GraphStyle::Rounded {
-            for (side, corner) in edge_connections(lane_edges) {
+            for (side, corner) in edge_connections(branch_edges) {
                 let offset = (side.pos_x.min(corner.pos_x) * params.width as usize) as i32;
                 let coverage = masks.connection_coverage(side, corner, params, style);
-                image.paint(
-                    coverage,
-                    offset,
-                    params.edge_color(corner.associated_line_pos_x),
-                );
+                image.paint(coverage, offset, color);
             }
         }
     }
-    // over the lines, which it hides under it
+    // over the lines, which end under it, clear of its chevron
     if let Some(chevron) = chevron {
-        image.paint(&masks.merge_disk, offset, background);
-        image.paint(
-            &masks.merge_marks[&chevron],
-            offset,
-            params.edge_color(commit_pos_x),
-        );
+        image.paint(&masks.merge_nodes[&chevron], offset, color);
     }
     image.resolve()
 }

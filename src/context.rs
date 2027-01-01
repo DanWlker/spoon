@@ -77,9 +77,9 @@ impl Default for GraphRender {
     fn default() -> Self {
         Self {
             color_set: GraphColorSet::new(&GraphColorConfig::default()),
-            style: GraphStyle::Rounded,
-            // off, as the app's default, see `Args::resolve_graph_antialias`
-            antialias: false,
+            style: GraphStyle::default(),
+            // on, as the app's default, see `Args::resolve_graph_antialias`
+            antialias: true,
             image_width_mode: GraphImageWidthMode::Compact,
             cell_width_type: CellWidthType::Double,
             cell_pixels: || None,

@@ -67,11 +67,11 @@ struct Args {
     #[arg(short, long, value_name = "TYPE")]
     graph_width: Option<GraphWidthType>,
 
-    /// Commit graph image edge style [default: rounded]
+    /// Commit graph image edge style [default: curved]
     #[arg(short = 's', long, value_name = "TYPE")]
     graph_style: Option<graph::GraphStyle>,
 
-    /// Enable antialiasing for commit graph images
+    /// Enable antialiasing for commit graph images [default: enabled]
     #[arg(long, conflicts_with = "no_graph_antialias")]
     graph_antialias: bool,
 
@@ -99,7 +99,7 @@ impl Args {
         } else if self.no_graph_antialias {
             false
         } else {
-            configured.unwrap_or(false)
+            configured.unwrap_or(true)
         }
     }
 }
