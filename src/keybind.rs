@@ -196,7 +196,7 @@ impl KeyBind {
         }
     }
 
-    // The keys bound to the event, in any scope: single keys first.
+    // The events bound to a key, in any scope.
     #[cfg(test)]
     pub fn bound_events(&self) -> impl Iterator<Item = UserEvent> + '_ {
         self.bindings.values().copied()
@@ -509,8 +509,8 @@ pub enum UserEvent {
 
 impl UserEvent {
     // Whether it only moves a selection, like the cursor of the files, or the rows shown, like the
-    // wheel: what the selection shows
-    // may load in the background meanwhile, while the other keys may act on it, so wait for it.
+    // wheel: what the selection shows may load in the background meanwhile, while the other keys may
+    // act on it, so wait for it.
     pub fn moves_selection(self) -> bool {
         matches!(
             self,

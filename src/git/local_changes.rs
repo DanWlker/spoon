@@ -12,8 +12,8 @@ use rustc_hash::FxHashSet;
 
 use super::{
     command_line_parts, git_bytes, git_command, git_output, lock, output_result, parse_git_bool,
-    pathspec_parts, pathspecs, text_from_git, work_path, GitArgs, GitCommand, GitFile, GitFiles,
-    Repository, WorkTree,
+    pathspec_parts, pathspecs, text_from_git, untracked_at, work_path, GitArgs, GitCommand,
+    GitFile, GitFiles, Repository, WorkTree,
 };
 
 impl Repository {
@@ -47,17 +47,13 @@ impl Repository {
     // and the local changes page to show; dropped when they started loading before those it has,
     // which a reload after a command of the app can load meanwhile.
     pub fn set_local_changes(&self, files: FilesSnapshot) {
-        {
-            let mut started = lock(&self.local_changes_started);
-            if files.started < *started {
-                return;
-            }
-            *started = files.started;
+        let mut loaded = lock(&self.loaded_local_changes);
+        if files.started >= loaded.files.started {
+            *loaded = LoadedFiles {
+                files,
+                seen: Seen::First,
+            };
         }
-        *lock(&self.loaded_local_changes) = LoadedFiles {
-            files,
-            seen: Seen::First,
-        };
     }
 
     // The local changes last loaded, for the local changes page to open with: as they were when
@@ -78,9 +74,13 @@ impl Repository {
         untracked: &[&str],
         conflicted: &[&str],
     ) -> std::result::Result<Vec<GitArgs>, String> {
-        // git status lists an untracked repository inside as `nested/`, which `clean -f` skips
-        let mut folders = untracked.iter().filter(|path| path.ends_with('/'));
-        if let Some(path) = folders.find(|path| work_path(&self.path, path).join(".git").exists()) {
+        // git status lists a repository inside as `nested/`, like a folder of untracked files with
+        // `status.showUntrackedFiles` at "normal", but `clean -f` skips it
+        let folders: Vec<&str> = (untracked.iter().copied())
+            .filter(|path| path.ends_with('/'))
+            .collect();
+        let listed = untracked_at(&self.path, &folders)?;
+        if let Some(path) = listed.iter().find(|path| folders.contains(&path.as_str())) {
             return Err(format!(
                 "{path} is a repository of its own, delete it yourself"
             ));

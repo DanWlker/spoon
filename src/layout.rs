@@ -375,8 +375,7 @@ impl PanelLayout {
         self.hits.clear();
     }
 
-    // The border of `panel` being drawn in `area`: its right side when `vertical`, else its bottom
-    // side going `forward`, or its top side.
+    // The border of `panel` being drawn in `area`, on its side `edge`, to drag it there.
     pub fn place(&mut self, panel: Panel, area: Rect, edge: Edge) {
         if area.is_empty() {
             return;

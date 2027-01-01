@@ -32,8 +32,8 @@ pub enum ViewKind {
 
 #[derive(Debug, Default)]
 pub enum View<'a> {
-    #[default]
     // none, while the page is taken out to build the next one on its commit list
+    #[default]
     Default,
     List(Box<ListView<'a>>),
     Detail(Box<DetailView<'a>>),
@@ -98,7 +98,7 @@ impl<'a> View<'a> {
     // `running` task doesn't cover, or load again.
     pub fn is_files_loading(&self) -> bool {
         match self {
-            View::LocalChanges(view) => view.is_files_loading(),
+            View::LocalChanges(view) => view.state.is_files_loading(),
             View::Default | View::List(_) | View::Detail(_) => false,
         }
     }
@@ -116,7 +116,7 @@ impl<'a> View<'a> {
     pub fn reload_diff(&mut self) {
         match self {
             View::Detail(view) => view.reload_diff(),
-            View::LocalChanges(view) => view.reload_diff(),
+            View::LocalChanges(view) => view.state.reload_diff(),
             View::Default | View::List(_) => {}
         }
     }
@@ -136,7 +136,7 @@ impl<'a> View<'a> {
     // see `LocalChangesState::diff_due`.
     pub fn settles_at(&self) -> Option<std::time::Instant> {
         match self {
-            View::LocalChanges(view) => view.diff_due(),
+            View::LocalChanges(view) => view.state.diff_due(),
             _ => self.as_list_state()?.search_due(),
         }
     }
@@ -215,16 +215,19 @@ impl<'a> View<'a> {
             View::List(_) => Some(ZoomPanel::Commits),
             View::Detail(view) => Some(match view.focus() {
                 DetailFocus::List => ZoomPanel::Commits,
-                DetailFocus::Info | DetailFocus::Files | DetailFocus::Pane => ZoomPanel::Details,
+                DetailFocus::Info
+                | DetailFocus::Files
+                | DetailFocus::Pane
+                | DetailFocus::Submodule => ZoomPanel::Details,
             }),
-            View::LocalChanges(view) => Some(view.focused_panel()),
+            View::LocalChanges(view) => Some(view.state.focused_panel()),
         }
     }
 
     // Another panel, like the refs sidebar, takes the focus from the page.
     pub fn blur(&mut self) {
         if let View::LocalChanges(view) = self {
-            view.blur();
+            view.state.focus_files();
         }
     }
 
@@ -272,12 +275,12 @@ impl<'a> View<'a> {
 
     // Whether the commit message is typed, where pasted text keeps its lines and tabs.
     pub fn is_typing_message(&self) -> bool {
-        matches!(self, View::LocalChanges(view) if view.is_typing_message())
+        matches!(self, View::LocalChanges(view) if view.state.is_editing())
     }
 
     // Whether the local changes have something to commit.
     pub fn can_commit(&self) -> bool {
-        matches!(self, View::LocalChanges(view) if view.can_commit())
+        matches!(self, View::LocalChanges(view) if view.state.can_commit())
     }
 
     pub fn of_list(

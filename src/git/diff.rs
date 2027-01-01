@@ -531,7 +531,7 @@ fn local_change_diff_work(
     let folder = match (of, targets) {
         (DiffOf::Untracked, [folder]) => Some(folder.to_string()).filter(|folder| {
             let folder = work_path(&path, folder);
-            folder.is_dir() && !folder.is_symlink() && !folder.join(".git").exists()
+            folder.is_dir() && !folder.is_symlink()
         }),
         _ => None,
     };
@@ -543,6 +543,10 @@ fn local_change_diff_work(
             let args = [&args[..], &[specs[0].as_str()]].concat();
             let files = git_output_bytes_until(&path, &args, cancel).unwrap_or_default();
             let files = text_from_git(&files).replace('\0', "\n");
+            // a repository of its own is listed as itself
+            if files.trim_end() == folder {
+                return String::new();
+            }
             return format!("An untracked folder, with these files:\n\n{files}");
         }
         git_run_until(&path, &args, cancel)

@@ -7,7 +7,7 @@ use crate::{
     color::ColorTheme,
     context::AppContext,
     event::Sender,
-    git::{ConvertedPaths, DiffWork, PatchDirection, Repository, Whitespace},
+    git::{ConvertedPaths, DiffWork, PatchDirection, Whitespace},
     keybind::UserEvent,
     keys::Keys,
     layout::{RowMap, Target},
@@ -15,9 +15,9 @@ use crate::{
     search::{SearchOptions, SearchOutcome},
     widget::{
         diff::{
-            diff_lines, matching_rows, parse_diff, parse_diff_until, render_diff_lines,
-            render_split_rows, rewrap, split_widths, DiffCursor, DiffHunk, DiffLayout, DiffPart,
-            DiffRowKind, Measuring, NearScreen, ParsedDiff, Step, WrapMap, ALL_ROWS,
+            diff_lines, matching_rows, parse_diff_until, render_diff_lines, render_split_rows,
+            rewrap, split_widths, DiffCursor, DiffHunk, DiffLayout, DiffPart, DiffRowKind,
+            Measuring, NearScreen, ParsedDiff, Step, WrapMap, ALL_ROWS,
         },
         style::{render_panel, render_scrollbar, ScrollState},
         tree_query::{highlight_match, SearchDirection},
@@ -43,7 +43,7 @@ enum DiffState {
     // no longer the one selected: drawn until the next one is shown, where it was scrolled; no
     // key acts on it
     Outdated(Arc<ParsedDiff>),
-    // loading in the background, shown once loaded, see `load_in_background`; the diff before
+    // loading in the background, shown once loaded, see `load`; the diff before
     // drawn meanwhile, and what to select once it is shown, see `restore` and `enter`
     Loading {
         job: Job<ParsedDiff>,
@@ -54,16 +54,15 @@ enum DiffState {
 
 // A diff beside what picks it: moving into it selects hunks, then lines, to copy, link to, apply or
 // stage; the changes tab, the timeline and the local changes.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DiffPane {
     state: DiffState,
     // the hunks or the lines while the diff has the focus, None while what is beside it does (the
     // files of the changes tab, the commits of the timeline)
     focus: Option<DiffPart>,
     cursor: DiffCursor,
-    // the app's, from the last diff loaded in the background, see `load_in_background`, to measure
-    // a big diff's wrapped rows on another thread too; without it, as in the tests, right away
-    tx: Option<Sender>,
+    // the app's, to load the diff and measure a big one's wrapped rows on another thread
+    tx: Sender,
     // the wrapped rows of a big diff measuring on another thread, see `rewrap`
     measuring: Option<Measuring>,
     // the rows of the diff shown matching the last search, with its query and options, see
@@ -72,6 +71,17 @@ pub struct DiffPane {
 }
 
 impl DiffPane {
+    pub fn new(tx: Sender) -> Self {
+        DiffPane {
+            state: DiffState::default(),
+            focus: None,
+            cursor: DiffCursor::default(),
+            tx,
+            measuring: None,
+            matches: None,
+        }
+    }
+
     // Shows another diff, from the top, the focus beside it.
     pub fn set_diff(&mut self, diff: Option<ParsedDiff>) {
         self.state = diff.map_or(DiffState::Nothing, |diff| DiffState::Shown(Arc::new(diff)));
@@ -111,16 +121,15 @@ impl DiffPane {
     // beside it, parsed there too, which pairing the lines of a big change can take a while for;
     // the one before is only drawn meanwhile, where it was scrolled, so no key acts on it. See
     // `poll_loading`.
-    pub fn load_in_background(&mut self, tx: Sender, converted: ConvertedPaths, work: DiffWork) {
+    pub fn load(&mut self, converted: ConvertedPaths, work: DiffWork) {
         self.outdate();
         let previous = match std::mem::take(&mut self.state) {
             DiffState::Outdated(diff) => Some(diff),
             _ => None,
         };
-        self.tx = Some(tx.clone());
         self.state = DiffState::Loading {
             // stopped once replaced by another, see `Job::read`
-            job: Job::read(tx, move |cancel| {
+            job: Job::read(self.tx.clone(), move |cancel| {
                 let whitespace = work.whitespace;
                 let mut diff = parse_diff_until(&work.run(cancel), cancel);
                 diff.whitespace = whitespace;
@@ -154,15 +163,6 @@ impl DiffPane {
         if let DiffState::Loading { job, pending, .. } = std::mem::take(&mut self.state) {
             self.show(job.wait(), pending);
         }
-    }
-
-    // Shows the diff `work` gives, waiting for it, in place of the one loading.
-    pub fn load(&mut self, work: DiffWork, repository: &Repository) {
-        let whitespace = work.whitespace;
-        let mut diff = parse_diff(&work.run(&Cancel::default()));
-        diff.whitespace = whitespace;
-        diff.drop_converted(&repository.converted_paths());
-        self.show(diff, self.pending());
     }
 
     // Shows `diff`, selecting `pending` in it, see `restore`.
@@ -219,9 +219,12 @@ impl DiffPane {
         }
     }
 
-    // Moves the focus out of the diff, to what is beside it.
+    // Moves the focus out of the diff, to what is beside it, one entered while it loads too.
     pub fn leave(&mut self) {
         self.focus = None;
+        if let DiffState::Loading { pending, .. } = &mut self.state {
+            *pending = None;
+        }
     }
 
     // The scroll of what is shown in place of the diff, like the sides of a conflict.
@@ -650,7 +653,7 @@ impl DiffPane {
         let Some(map) = rewrap(
             self.cursor.wrap(),
             &mut self.measuring,
-            self.tx.as_ref(),
+            &self.tx,
             (width, wrap, layout),
             NearScreen {
                 top,
@@ -789,14 +792,27 @@ mod tests {
         buf
     }
 
+    // Left while the diff entered loads, like by clicking the files, it took the focus back once
+    // loaded.
+    #[test]
+    fn test_diff_left_while_it_loads_stays_left() {
+        let mut pane = DiffPane::new(Sender::unheard());
+        let diff = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n";
+        let work = DiffWork::new(Whitespace::Shown, move |_| diff.to_string());
+        pane.load(ConvertedPaths::default(), work);
+        pane.enter();
+        assert!(pane.is_focused());
+        pane.leave();
+        pane.wait_loading();
+        assert!(!pane.is_focused() && pane.diff().is_some());
+    }
+
     // What to select once the diff loading is shown goes with it: a diff set meanwhile used to
     // leave the pane focused, with no diff to act on.
     #[test]
     fn test_diff_set_while_loading_drops_what_was_to_be_selected() {
-        let ec = crate::event::EventController::without_terminal();
-        let mut pane = DiffPane::default();
-        pane.load_in_background(
-            ec.sender(),
+        let mut pane = DiffPane::new(Sender::unheard());
+        pane.load(
             Default::default(),
             DiffWork::new(Whitespace::Shown, |_| String::new()),
         );
@@ -811,7 +827,7 @@ mod tests {
     #[test]
     fn test_search_outcome_of_the_diff_shown_only() {
         let options = SearchOptions::default();
-        let mut pane = DiffPane::default();
+        let mut pane = DiffPane::new(Sender::unheard());
         pane.set_diff(Some(long_line_diff()));
         assert!(pane.search("old", 0, SearchDirection::Next, options));
         assert!(pane.search_outcome("old", options).is_some());
@@ -823,10 +839,8 @@ mod tests {
     // passing it on to close what it is in, the diff entered once loaded.
     #[test]
     fn test_back_out_of_a_diff_entered_while_it_loads() {
-        let ec = crate::event::EventController::without_terminal();
-        let mut pane = DiffPane::default();
-        pane.load_in_background(
-            ec.sender(),
+        let mut pane = DiffPane::new(Sender::unheard());
+        pane.load(
             Default::default(),
             DiffWork::new(Whitespace::Shown, |_| String::new()),
         );
@@ -850,7 +864,7 @@ mod tests {
             hunk(10),
             hunk(20)
         );
-        let mut pane = DiffPane::default();
+        let mut pane = DiffPane::new(Sender::unheard());
         pane.set_diff(Some(parse_diff(&raw)));
         draw(&mut pane, &ctx, area);
         assert!(pane.enter());
@@ -886,7 +900,7 @@ mod tests {
             hunk(10),
             hunk(20)
         );
-        let mut pane = DiffPane::default();
+        let mut pane = DiffPane::new(Sender::unheard());
         pane.set_diff(Some(parse_diff(&raw)));
         draw(&mut pane, &ctx, area);
         assert!(pane.enter());
@@ -911,7 +925,7 @@ mod tests {
         ctx.diff_layout.set(DiffLayout::Split);
         // one column of the panel's padding, for the selection bar
         let area = Rect::new(1, 0, 29, 4);
-        let mut pane = DiffPane::default();
+        let mut pane = DiffPane::new(Sender::unheard());
         pane.set_diff(Some(parse_diff(
             "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n a\n-old one\n+new one\n",
         )));
@@ -958,7 +972,7 @@ mod tests {
         let theme = &ctx.color_theme;
         // one column of the panel's padding, for the selection bar
         let area = Rect::new(1, 0, 29, 6);
-        let mut pane = DiffPane::default();
+        let mut pane = DiffPane::new(Sender::unheard());
         pane.set_diff(Some(parse_diff(
             "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -0,0 +1,4 @@\n+a\n+b\n+c\n+d\n",
         )));
@@ -997,7 +1011,7 @@ mod tests {
     // lines do. It used to copy them as a diff.
     #[test]
     fn test_hunk_copies_its_lines_as_in_the_file() {
-        let mut pane = DiffPane::default();
+        let mut pane = DiffPane::new(Sender::unheard());
         pane.set_diff(Some(parse_diff(concat!(
             "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n",
             " same\n-old\n+new\n\\ No newline at end of file\n",
@@ -1013,7 +1027,7 @@ mod tests {
     fn test_split_moves_along_a_side_and_across() {
         let ctx = test_ctx();
         let area = Rect::new(0, 0, 60, 10);
-        let mut pane = DiffPane::default();
+        let mut pane = DiffPane::new(Sender::unheard());
         // the rows side by side: (-, totally new), (call(a), call(b)), (zzz, -), (foo baz, foo qux)
         pane.set_diff(Some(parse_diff(concat!(
             "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,3 +1,3 @@\n",
@@ -1068,7 +1082,7 @@ mod tests {
             raw += &format!("+let a{i} = f(y, {i});\n");
         }
         let start = |ctx: &AppContext| {
-            let mut pane = DiffPane::default();
+            let mut pane = DiffPane::new(Sender::unheard());
             pane.set_diff(Some(parse_diff(&raw)));
             assert!(pane.enter() && pane.enter());
             draw(&mut pane, ctx, area);
@@ -1113,13 +1127,11 @@ mod tests {
                 .map(|y| (0..area.width - 1).map(|x| buf[(x, y)].symbol()).collect())
                 .collect()
         };
-        let mut whole = DiffPane::default();
+        let mut whole = DiffPane::new(Sender::unheard());
         whole.set_diff(Some(parse_diff(&raw)));
         let wrapped = text(&draw(&mut whole, &ctx, area));
-        let ec = crate::event::EventController::without_terminal();
-        let mut pane = DiffPane::default();
-        pane.load_in_background(
-            ec.sender(),
+        let mut pane = DiffPane::new(Sender::unheard());
+        pane.load(
             Default::default(),
             DiffWork::new(Whitespace::Shown, move |_| raw),
         );
@@ -1153,7 +1165,7 @@ mod tests {
         let ctx = test_ctx();
         ctx.wrap.set(true);
         let area = Rect::new(0, 0, 20, 5);
-        let mut pane = DiffPane::default();
+        let mut pane = DiffPane::new(Sender::unheard());
         pane.set_diff(Some(long_line_diff()));
 
         let top = draw(&mut pane, &ctx, area);
@@ -1178,7 +1190,7 @@ mod tests {
     fn test_unwrapped_diff_does_not_scroll() {
         let ctx = test_ctx();
         let area = Rect::new(0, 0, 20, 5);
-        let mut pane = DiffPane::default();
+        let mut pane = DiffPane::new(Sender::unheard());
         pane.set_diff(Some(long_line_diff()));
 
         draw(&mut pane, &ctx, area);
@@ -1194,15 +1206,13 @@ mod tests {
     fn test_diff_before_drawn_while_loading() {
         let ctx = test_ctx();
         let area = Rect::new(0, 0, 20, 5);
-        let ec = crate::event::EventController::without_terminal();
-        let mut pane = DiffPane::default();
+        let mut pane = DiffPane::new(Sender::unheard());
         pane.set_diff(Some(long_line_diff()));
         pane.enter();
         assert!(pane.is_focused());
 
         let next = "diff --git a/g b/g\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-gone\n+new\n";
-        pane.load_in_background(
-            ec.sender(),
+        pane.load(
             Default::default(),
             DiffWork::new(Whitespace::Shown, move |_| next.to_string()),
         );
@@ -1220,14 +1230,12 @@ mod tests {
 
     #[test]
     fn test_selects_once_the_diff_loading_is_shown() {
-        let ec = crate::event::EventController::without_terminal();
         let raw =
             "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n@@ -5 +5 @@\n-c\n+d\n";
 
         // the hunk selected before a reload, while the reloaded diff still loads
-        let mut pane = DiffPane::default();
-        pane.load_in_background(
-            ec.sender(),
+        let mut pane = DiffPane::new(Sender::unheard());
+        pane.load(
             Default::default(),
             DiffWork::new(Whitespace::Shown, move |_| raw.to_string()),
         );
@@ -1242,8 +1250,7 @@ mod tests {
         assert_eq!(pane.cursor.hunk, 1);
 
         // entering, its first hunk
-        pane.load_in_background(
-            ec.sender(),
+        pane.load(
             Default::default(),
             DiffWork::new(Whitespace::Shown, move |_| raw.to_string()),
         );
@@ -1255,14 +1262,12 @@ mod tests {
         assert_eq!(pane.cursor.hunk, 0);
 
         // another diff loading instead drops what was to be selected
-        pane.load_in_background(
-            ec.sender(),
+        pane.load(
             Default::default(),
             DiffWork::new(Whitespace::Shown, move |_| raw.to_string()),
         );
         pane.restore(selection);
-        pane.load_in_background(
-            ec.sender(),
+        pane.load(
             Default::default(),
             DiffWork::new(Whitespace::Shown, move |_| raw.to_string()),
         );

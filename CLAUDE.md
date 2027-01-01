@@ -44,5 +44,5 @@ Git's commands are its interface, the files in `.git` its internals: use the int
 - Interactive checks run in tmux with `-L spoontest`. Set `GIT_EDITOR`, because the owner's `core.editor` and `VISUAL` win over `EDITOR`. Run a background race by delaying one side with a temporary probe, and remove the probe afterwards.
 - A test for a bug must fail without the fix. Check that once, by reverting the fix or with a probe.
 - To check drawing at every size, a temporary test can draw each view from 1×1 to 40×16 and catch the panics.
-- Checks: `cargo fmt --all`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo sort-derives --check`, `cargo test`.
+- Checks: `cargo fmt --all`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo sort-derives --check`, `cargo modfmt check .`, `cargo test`.
 - Update README.md and `docs/src` when keys, options or behaviour change. Regenerate the images with `just demo` only when asked.

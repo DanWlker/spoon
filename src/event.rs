@@ -16,8 +16,7 @@ use crate::{
     keybind::UserEvent,
     refresher::{Unhandled, Wake},
     search::SearchOutcome,
-    view::CopyForm,
-    view::RefreshViewContext,
+    view::{CopyForm, RefreshViewContext},
     widget::commit_tabs::DetailTab,
 };
 
@@ -181,6 +180,14 @@ impl Sender {
     // Sends `event` unless the app quit; returns whether it did.
     pub fn try_send(&self, event: AppEvent) -> bool {
         self.tx.send(event).is_ok()
+    }
+
+    // One whose events nobody looks at, for the tests of what loads on another thread.
+    #[cfg(test)]
+    pub fn unheard() -> Self {
+        let (tx, rx) = Self::channel();
+        std::mem::forget(rx);
+        tx
     }
 
     // A sender and the receiver of what it sends, without the app.

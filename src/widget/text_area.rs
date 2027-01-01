@@ -119,8 +119,8 @@ impl TextArea {
             .sum()
     }
 
-    // Draws the text in `style`, that selected in `selected`: while typing with the caret, scrolled to it, else from the last
-    // rows scrolled to by the scroll keys.
+    // Draws the text in `style`, that selected in `selected`: while typing with the caret, scrolled
+    // to it, else from the last rows scrolled to by the scroll keys.
     pub fn render(
         &self,
         area: Rect,

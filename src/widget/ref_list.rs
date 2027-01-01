@@ -122,6 +122,16 @@ impl RefSection {
         }
     }
 
+    // The section listing `r`, a stash included.
+    fn listing(r: &Ref) -> RefSection {
+        match r {
+            Ref::Branch { .. } => RefSection::Branches,
+            Ref::RemoteBranch { .. } => RefSection::Remotes,
+            Ref::Tag { .. } => RefSection::Tags,
+            Ref::Stash { .. } => RefSection::Stashes,
+        }
+    }
+
     // What the refs of the section are, like "branches".
     pub fn plural(self) -> &'static str {
         match self {
@@ -247,6 +257,14 @@ pub struct RefListState {
     query: TreeQuery,
 }
 
+// The commits of the stashes among `refs`, by name.
+fn stash_targets(refs: &[&Ref]) -> FxHashMap<String, CommitHash> {
+    refs.iter()
+        .filter(|r| matches!(r, Ref::Stash { .. }))
+        .map(|r| (r.name().to_string(), r.target().clone()))
+        .collect()
+}
+
 impl RefListState {
     // `remotes` are the names of the remotes, the folders of their branches; `order` is the one of
     // the config.
@@ -263,11 +281,7 @@ impl RefListState {
             picked: RefPicks::default(),
             branches: LocalBranches::default(),
             head: None,
-            stash_targets: refs
-                .iter()
-                .filter(|r| matches!(r, Ref::Stash { .. }))
-                .map(|r| (r.name().to_string(), r.target().clone()))
-                .collect(),
+            stash_targets: stash_targets(refs),
             query: TreeQuery::default(),
         };
         state.rebuild_visible_rows();
@@ -281,9 +295,19 @@ impl RefListState {
         self.branches = branches;
     }
 
+    // Marks the checked-out branch and selects it first, its folders open.
+    pub fn set_head(&mut self, head: &Head) {
+        self.mark_head(head);
+        let rows = self.all_rows();
+        match rows.into_iter().find(|row| is_head(row, &self.head)) {
+            Some(row) => self.reveal(row.identifier),
+            None => self.rebuild_visible_rows(),
+        }
+    }
+
     // Marks the checked-out branch; a detached HEAD, or a branch git doesn't list as it has no
     // commits yet, gets a row of its own, first in the branches, like lazygit.
-    pub fn set_head(&mut self, head: &Head) {
+    fn mark_head(&mut self, head: &Head) {
         let (id, row) = match head {
             Head::Branch { name, .. } => (Some(NodeId::Name(name.clone())), None),
             Head::Detached { target } => (
@@ -304,12 +328,6 @@ impl RefListState {
             }
         }
         self.head = id;
-        // selected first, its folders open
-        let rows = self.all_rows();
-        match rows.into_iter().find(|row| is_head(row, &self.head)) {
-            Some(row) => self.reveal(row.identifier),
-            None => self.rebuild_visible_rows(),
-        }
     }
 
     pub fn picked(&self) -> &RefPicks {
@@ -536,49 +554,47 @@ impl RefListState {
     // Shows the refs of the reloaded repository, keeping the selection, the opened nodes and the
     // picked refs still there.
     pub fn set_refs(&mut self, refs: &[&Ref], remotes: &[String], order: &RefOrder, head: &Head) {
-        let (selected, opened) = self.current_tree_status();
-        let mut cursor = self.cursor;
-        let mut picked = std::mem::take(&mut self.picked);
-        let query = std::mem::take(&mut self.query);
-        let left = std::mem::take(&mut self.left);
-        // a picked stash by its commit, as stash@{0} names another once one is stashed
-        if picked.section() == Some(RefSection::Stashes) {
-            let targets: Vec<_> = picked
-                .names()
+        // a stash by its commit, as stash@{0} names another once one is stashed
+        let stash_targets = stash_targets(refs);
+        if self.stash_targets != stash_targets {
+            let names: FxHashMap<&CommitHash, &String> = stash_targets
                 .iter()
-                .filter_map(|name| self.stash_targets.get(name).cloned())
+                .map(|(name, target)| (target, name))
                 .collect();
-            let names = refs
-                .iter()
-                .filter(|r| matches!(r, Ref::Stash { .. }) && targets.contains(r.target()))
-                .map(|r| r.name().to_string())
-                .collect();
-            picked = RefPicks::new(RefSection::Stashes, names);
+            let renamed = |name: &str| {
+                let target = self.stash_targets.get(name)?;
+                names.get(target).map(|name| name.to_string())
+            };
+            if self.picked.section() == Some(RefSection::Stashes) {
+                let picked = self.picked.names().iter();
+                let picked = picked.filter_map(|name| renamed(name)).collect();
+                self.picked = RefPicks::new(RefSection::Stashes, picked);
+            }
+            // the ends of a visual selection too: one stashed meanwhile would be picked with them
+            if self.is_visual() && self.section() == RefSection::Stashes {
+                let rows = self.visible_rows.iter_mut().map(|row| &mut row.identifier);
+                for identifier in rows.chain([&mut self.selected]) {
+                    if let [_, NodeId::Name(name)] = &mut identifier[..] {
+                        // one gone keeps a name that is no stash's, as it would be another's
+                        *name = renamed(name).unwrap_or_default();
+                    }
+                }
+            }
         }
-        *self = Self::new(refs, remotes, order);
-        self.left = left;
-        cursor.cancel_visual();
-        // the row of a detached HEAD, before the selection looks for it
-        self.set_head(head);
-        // the rows shown stay, around the selection kept
-        self.cursor = cursor;
-        self.reset_tree_status(selected, opened);
+        self.stash_targets = stash_targets;
         // in a set: looked up for each of thousands of tags picked, it took a quarter of a second
         let listed: FxHashSet<(RefSection, &str)> = refs
             .iter()
-            .map(|r| {
-                let section = match r {
-                    Ref::Branch { .. } => RefSection::Branches,
-                    Ref::RemoteBranch { .. } => RefSection::Remotes,
-                    Ref::Tag { .. } => RefSection::Tags,
-                    Ref::Stash { .. } => RefSection::Stashes,
-                };
-                (section, r.name())
-            })
+            .map(|r| (RefSection::listing(r), r.name()))
             .collect();
-        picked.retain(|section, name| listed.contains(&(section, name)));
-        self.picked = picked;
-        self.query = query;
+        self.picked
+            .retain(|section, name| listed.contains(&(section, name)));
+        self.roots = build_ref_tree_nodes(refs, remotes, order);
+        self.mark_head(head);
+        // the rows shown stay, around the selection kept
+        self.rebuild_visible_rows();
+        self.sync_cursor();
+        self.sync_visual_picks();
     }
 
     pub fn query(&self) -> &TreeQuery {
@@ -642,17 +658,6 @@ impl RefListState {
         rows.iter()
             .position(|row| row.identifier == self.selected)
             .unwrap_or(0)
-    }
-
-    fn current_tree_status(&self) -> (Vec<NodeId>, Vec<Vec<NodeId>>) {
-        (self.selected.clone(), self.opened.iter().cloned().collect())
-    }
-
-    fn reset_tree_status(&mut self, selected: Vec<NodeId>, opened: Vec<Vec<NodeId>>) {
-        self.opened = opened.into_iter().collect();
-        self.selected = selected;
-        self.rebuild_visible_rows();
-        self.sync_cursor();
     }
 
     fn selected_index(&self) -> Option<usize> {
@@ -1264,6 +1269,15 @@ mod tests {
         panic!("no row {name}");
     }
 
+    impl RefListState {
+        fn reset_tree_status(&mut self, selected: Vec<NodeId>, opened: Vec<Vec<NodeId>>) {
+            self.opened = opened.into_iter().collect();
+            self.selected = selected;
+            self.rebuild_visible_rows();
+            self.sync_cursor();
+        }
+    }
+
     #[test]
     fn test_rows_look_like_the_other_lists() {
         let branch = |name: &str| Ref::Branch {
@@ -1464,6 +1478,66 @@ mod tests {
             &Head::None,
         );
         assert_eq!(state.picked().names(), ["stash@{1}"]);
+    }
+
+    // A visual selection goes on through a reload, as in the commit list and the file trees: a
+    // reload ended it, keeping the picks.
+    #[test]
+    fn test_visual_selection_goes_on_through_a_reload() {
+        let tag = |name: &str| Ref::Tag {
+            name: name.into(),
+            target: "a".repeat(40).as_str().into(),
+        };
+        let order = RefOrder::default();
+        let head = Head::Branch {
+            name: "main".into(),
+            target: "a".repeat(40).as_str().into(),
+        };
+        let main = Ref::Branch {
+            name: "main".into(),
+            target: "a".repeat(40).as_str().into(),
+        };
+        let (b, c, d, new) = (tag("b"), tag("c"), tag("d"), tag("a"));
+        let mut state = RefListState::new(&[&main, &b, &c, &d], &[], &order);
+        state.open_section(RefSection::Tags);
+        select(&mut state, "b");
+        state.toggle_visual().unwrap();
+        state.handle_move(UserEvent::NavigateDown);
+        assert_eq!(state.picked().names(), ["b", "c"]);
+        // from the same tag, now a row further down
+        state.set_refs(&[&main, &new, &b, &c, &d], &[], &order, &head);
+        assert!(state.is_visual());
+        state.handle_move(UserEvent::NavigateDown);
+        assert_eq!(state.picked().names(), ["b", "c", "d"]);
+        // it ends with the tag it started on
+        state.set_refs(&[&main, &new, &c, &d], &[], &order, &head);
+        assert!(!state.is_visual());
+        assert_eq!(state.picked().names(), ["c", "d"]);
+    }
+
+    // Both ends of a visual selection follow their stashes: one pushed meanwhile takes stash@{0},
+    // and would be picked, then dropped with the others.
+    #[test]
+    fn test_visual_selection_of_stashes_follows_them() {
+        let stash = |n: usize, c: char| Ref::Stash {
+            name: format!("stash@{{{n}}}"),
+            message: String::new(),
+            target: c.to_string().repeat(40).as_str().into(),
+        };
+        let order = RefOrder::default();
+        let (a, b, c) = (stash(0, 'a'), stash(1, 'b'), stash(2, 'c'));
+        let mut state = RefListState::new(&[&a, &b, &c], &[], &order);
+        state.open_section(RefSection::Stashes);
+        select(&mut state, "stash@{1}");
+        state.toggle_visual().unwrap();
+        state.handle_move(UserEvent::NavigateUp);
+        assert_eq!(state.picked().len(), 2);
+        let pushed = [stash(0, 'n'), stash(1, 'a'), stash(2, 'b'), stash(3, 'c')];
+        let pushed: Vec<&Ref> = pushed.iter().collect();
+        state.set_refs(&pushed, &[], &order, &Head::None);
+        assert!(state.is_visual());
+        let picked: HashSet<&str> = state.picked().names().iter().map(String::as_str).collect();
+        assert_eq!(picked, HashSet::from(["stash@{1}", "stash@{2}"]));
     }
 
     #[test]

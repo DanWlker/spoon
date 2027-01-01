@@ -68,9 +68,8 @@ pub struct ConflictSides {
 impl ConflictView {
     // The conflicting blocks of the file in the working tree, or the whole content of each side when
     // the file has no conflict markers (when one side deleted it, or it is binary), unless it is
-    // resolved by hand; as work to run on
-    // another thread, as a big file takes a while, stopping early once the job it runs for is
-    // dropped, see `Job::read`.
+    // resolved by hand; as work to run on another thread, as a big file takes a while, stopping
+    // early once the job it runs for is dropped, see `Job::read`.
     pub fn load_work(
         repository: &Repository,
         path: &str,
@@ -191,8 +190,14 @@ pub fn parse_conflict_markers(content: &str, size: usize) -> Option<ConflictSide
     let mut before: VecDeque<(usize, String)> = VecDeque::new();
     let mut after = 0;
 
-    for (index, line) in content.lines().enumerate() {
+    // None at the end of the file, which ends a conflict whose end marker was removed by hand
+    for (index, line) in content.lines().map(Some).chain([None]).enumerate() {
         let number = index + 1;
+        let at_end = line.is_none() && part != Part::Outside;
+        if line.is_none() && !at_end {
+            break;
+        }
+        let line = line.unwrap_or_default();
         let marker = |c: u8| is_conflict_marker(line, c, size);
         let text = tabs_shown(line).into_owned();
         let context = |number: usize, text: &str| ConflictRow {
@@ -222,7 +227,7 @@ pub fn parse_conflict_markers(content: &str, size: usize) -> Option<ConflictSide
             part = Part::Base;
         } else if (part == Part::Ours || part == Part::Base) && marker(b'=') {
             part = Part::Theirs;
-        } else if part == Part::Theirs && marker(b'>') {
+        } else if at_end || part == Part::Theirs && marker(b'>') {
             if view.theirs_label.is_empty() {
                 view.theirs_label =
                     tabs_shown(line.get(size + 1..).unwrap_or_default()).into_owned();
@@ -518,6 +523,23 @@ end
         assert!(rows(&view.ours).iter().any(|row| row.contains("<<<<<<< x")));
         let wide = "<<<<<<<<<< ours\nx\n==========\ny\n>>>>>>>>>> theirs\n";
         assert_eq!(parse_conflict_markers(wide, 7), None);
+    }
+
+    // The end of a conflict removed by hand, its start left: it shows to the end of the file, where
+    // its block was empty.
+    #[test]
+    fn test_conflict_without_its_end_marker() {
+        let view = parse_conflict_markers("<<<<<<< a\nx\n=======\ny\nz\n", 7).unwrap();
+        assert_eq!(
+            rows(&view.ours),
+            ["|── conflict 1 of 1 ──|h", "2|x|k", "||p"]
+        );
+        assert_eq!(
+            rows(&view.theirs),
+            ["|── conflict 1 of 1 ──|h", "4|y|k", "5|z|k"]
+        );
+        let view = parse_conflict_markers("<<<<<<< a\nx\n", 7).unwrap();
+        assert_eq!(rows(&view.ours)[1], "2|x|k");
     }
 
     #[test]

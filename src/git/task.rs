@@ -570,16 +570,28 @@ pub fn run_task(path: &Path, task: &GitTask) -> std::result::Result<(), String> 
     // stashed when the stash changed: git stashes nothing for some changes it lists, like those
     // in a submodule, and popping then would take an older stash
     let stash_top = || git_output(path, &["rev-parse", "--verify", "--quiet", "refs/stash"]).ok();
-    let stashed = task.stash && {
+    let mut stashed = None;
+    if task.stash {
         let before = stash_top();
         let message = format!("spoon: {}", task.running);
         let untracked = (!hides_untracked(path)).then_some("--include-untracked");
         let args = ["push"].into_iter().chain(untracked);
         let args = GitCommand::Stash.args(args.chain(["-m", &message]));
         run_task_step(path, &args, None, task)?;
-        stash_top() != before
+        stashed = stash_top().filter(|top| before.as_ref() != Some(top));
+    }
+    // by its commit, as something may be stashed on top of it meanwhile; nothing to do once it is
+    // gone, popped meanwhile
+    let pop = |stashed: &str| {
+        let stashes = git_output(path, &["stash", "list", "--format=%H"])?;
+        match stashes.lines().position(|stash| stash == stashed.trim()) {
+            Some(n) => {
+                let stash = format!("stash@{{{n}}}");
+                run_task_step(path, &GitCommand::Stash.args(["pop", &stash]), None, task)
+            }
+            None => Ok(()),
+        }
     };
-    let pop = || run_task_step(path, &GitCommand::Stash.args(["pop"]), None, task);
     let before = task.leads_operation().then(stash_top);
 
     let run = || {
@@ -598,26 +610,30 @@ pub fn run_task(path: &Path, task: &GitTask) -> std::result::Result<(), String> 
             })
         })
     };
-    match run() {
-        Ok(()) => {}
-        Err(err) if stashed => {
-            // nothing changed, the local changes go back
-            return Err(match pop() {
-                Ok(()) => err,
-                Err(_) => format!("{err} (the local changes are kept in the stash)"),
-            });
-        }
-        Err(err) => return Err(err),
+    if let Err(err) = run() {
+        // nothing changed, the local changes go back
+        return Err(match stashed.as_deref().map(pop) {
+            None | Some(Ok(())) => err,
+            Some(Err(_)) => format!("{err} (the local changes are kept in the stash)"),
+        });
     }
-    // git succeeds all the same when what `--autostash` put aside conflicts coming back
-    if before.is_some_and(|before| stash_top() != before) {
+    // git succeeds all the same when what `--autostash` put aside conflicts coming back: it is in
+    // the stash then, by the name git gives it, unlike something stashed meanwhile
+    let is_autostash = || {
+        git_output(
+            path,
+            &["log", "-g", "-1", "--format=%gs", "refs/stash", "--"],
+        )
+        .is_ok_and(|name| name.trim() == "autostash")
+    };
+    if before.is_some_and(|before| stash_top() != before) && is_autostash() {
         return Err(format!(
             "{}, but the local changes conflict with it (they are kept in the stash too)",
             task.done
         ));
     }
-    if stashed {
-        pop().map_err(|err| {
+    if let Some(stashed) = stashed {
+        pop(&stashed).map_err(|err| {
             format!(
                 "{}, but reapplying the local changes failed (they are kept in the stash): {err}",
                 task.done
@@ -671,8 +687,17 @@ fn untracked_overwritten(path: &Path, revision: &str) -> std::result::Result<Vec
             .iter()
             .filter(|name| found(name).is_some_and(|f| !f.is_dir())),
     );
+    untracked_at(path, &Vec::from_iter(there))
+}
+
+// The untracked files at `paths` and in those that are folders, but the ignored ones. A folder that
+// is a repository of its own is listed as one, "nested/", not by what is in it.
+pub(super) fn untracked_at(
+    path: &Path,
+    paths: &[&str],
+) -> std::result::Result<Vec<String>, String> {
     let mut untracked = vec![];
-    for part in pathspec_parts(&Vec::from_iter(there)) {
+    for part in pathspec_parts(paths) {
         let mut args = vec!["ls-files", "--others", "--exclude-standard", "-z", "--"];
         args.extend(part.iter().map(String::as_str));
         let out = git_output(path, &args)?;
@@ -832,9 +857,6 @@ pub(super) fn run_logged(
     Err(format!("git {name} failed: {error}"))
 }
 
-// The output of `child`, None when `stop` says so before it is done: it is stopped then. Polled
-// as it runs, more often at first, so a quick command is back at once; `stop` is asked meanwhile.
-// It is signalled before it is waited for, never once its process ID is free for another.
 // Reads `pipe` to its end on another thread: a command filling a pipe waits for it to be read,
 // which reading only its other pipe would never do.
 pub(super) fn read_pipe(
@@ -849,6 +871,9 @@ pub(super) fn read_pipe(
     })
 }
 
+// The output of `child`, None when `stop` says so before it is done: it is stopped then. Polled
+// as it runs, more often at first, so a quick command is back at once; `stop` is asked meanwhile.
+// It is signalled before it is waited for, never once its process ID is free for another.
 fn wait_or_stop(mut child: Child, stop: impl Fn() -> bool) -> std::io::Result<Option<Output>> {
     // read meanwhile, see `read_pipe`
     let stdout = read_pipe(child.stdout.take());
@@ -1532,6 +1557,47 @@ mod tests {
         git(&["add", "new.txt"]);
         assert_eq!(run_task(path, &task), Ok(()));
         assert_eq!(git(&["stash", "list"]).lines().count(), 1);
+    }
+
+    // Something stashed while the command ran, here by a hook as from another terminal: it was
+    // taken for what `--autostash` put aside, and for what spoon stashed itself.
+    #[test]
+    fn test_stash_pushed_meanwhile_is_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let git = two_branches(path);
+        git(&["reset", "-q", "--hard", "HEAD~1"]);
+        for hook in ["pre-rebase", "post-checkout"] {
+            let file = path.join(".git/hooks").join(hook);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let script = format!("#!/bin/sh\necho x > {hook}; git stash push -q -u -m {hook}\n");
+            std::fs::write(&file, script).unwrap();
+            std::fs::set_permissions(&file, PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        git(&["config", "core.hooksPath", ".git/hooks"]);
+        let stashes = || git(&["stash", "list", "--format=%s"]);
+
+        std::fs::write(path.join("mine"), "mine").unwrap();
+        let checkout = GitTask {
+            stash: true,
+            ..GitTask::new(
+                GitCommand::Checkout,
+                &["-q", "-b", "topic"],
+                "Checking out".into(),
+                "Checked out".into(),
+            )
+        };
+        assert_eq!(run_task(path, &checkout), Ok(()));
+        assert_eq!(stashes(), "On topic: post-checkout\n");
+        assert_eq!(std::fs::read_to_string(path.join("mine")).unwrap(), "mine");
+        std::fs::remove_file(path.join("mine")).unwrap();
+
+        std::fs::remove_file(path.join(".git/hooks/post-checkout")).unwrap();
+        let args = ["--autostash", "other"];
+        let rebase = GitTask::new(GitCommand::Rebase, &args, String::new(), "Rebased".into());
+        assert_eq!(run_task(path, &rebase), Ok(()));
+        assert_eq!(stashes(), "On topic: pre-rebase\nOn topic: post-checkout\n");
     }
 
     // The commands state what they need, which a setting of the user's can't change.

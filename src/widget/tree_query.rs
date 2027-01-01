@@ -16,7 +16,7 @@ use crate::{
     widget::style::tabs_shown,
 };
 
-// Searching (`/`) and filtering (`?`) a file tree by path.
+// What `/` does: searching, which goes to what matches, or filtering, which shows only that.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryKind {
     Search,

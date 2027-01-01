@@ -3,16 +3,17 @@ mod conflict;
 
 use std::{borrow::Cow, collections::BTreeMap, path::PathBuf, rc::Rc, sync::Arc, time::Instant};
 
+use commit::render_commit;
 pub use commit::CommitDraft;
 pub use conflict::ConflictItem;
-use conflict::ConflictPanel;
+use conflict::{render_conflict, ConflictPanel};
 use ratatui::{
     buffer::Buffer,
     crossterm::event::{KeyCode, KeyEvent},
     layout::{Constraint, Flex, Layout, Rect},
     style::{Modifier, Style, Stylize},
     text::{Line, Span},
-    widgets::{Paragraph, StatefulWidget, Widget},
+    widgets::{Paragraph, Widget},
 };
 use rustc_hash::FxHashSet;
 
@@ -264,9 +265,9 @@ pub struct LocalChangesState<'a> {
     diff_due: Option<Instant>,
     // the fingerprint of the files as loaded, see `reload_if_changed`
     files_stamp: u64,
-    // the app's, set by the view, to load the files on another thread after a change, the screen
-    // keeping up meanwhile; without it, as in the tests, they load right away. See `reload`.
-    background: Option<Sender>,
+    // the app's, to load the files after a change and what shows beside them on another thread, the
+    // screen keeping up meanwhile, see `reload`
+    tx: Sender,
     // the files loading after a change (staging, unstaging) made on the same thread before them,
     // with its error; shown once loaded, see `change_files`
     files_loading: Option<Job<ReloadedFiles>>,
@@ -301,17 +302,20 @@ impl Loads for LocalChangesState<'_> {
 impl<'a> LocalChangesState<'a> {
     #[cfg(test)]
     pub fn load(repository: &'a Repository) -> Self {
-        Self::restore(repository, crate::test_support::ui::test_ctx(), None, None)
+        let ctx = crate::test_support::ui::test_ctx();
+        let mut state = Self::restore(repository, ctx, None, Sender::unheard());
+        state.load_stale_diff();
+        state
     }
 
     // Loads the page as it was in `snapshot`, loading the diff once, for the selected file: on
-    // another thread through `background`, which wakes the app up to show it (the files and the
-    // diffs after it load there too), else right away.
+    // another thread through `tx`, which wakes the app up to show it, like the files and the diffs
+    // after it.
     pub fn restore(
         repository: &'a Repository,
         ctx: Rc<AppContext>,
         snapshot: Option<LocalChangesSnapshot>,
-        background: Option<Sender>,
+        tx: Sender,
     ) -> Self {
         let (
             FilesSnapshot {
@@ -357,14 +361,14 @@ impl<'a> LocalChangesState<'a> {
             sections,
             section,
             chosen: Focus::Files,
-            pane: DiffPane::default(),
+            pane: DiffPane::new(tx.clone()),
             diff_query: TreeQuery::default(),
             draft: CommitDraft::default(),
             request: None,
             diff_stale: false,
             diff_due: None,
             files_stamp,
-            background,
+            tx,
             files_loading: None,
             reloaded: Instant::now(),
             beside: Beside::Diff,
@@ -585,8 +589,9 @@ impl<'a> LocalChangesState<'a> {
             Box::leak(Box::new(repository)),
             self.ctx.clone(),
             Some(self.snapshot()),
-            self.background.clone(),
+            self.tx.clone(),
         );
+        self.load_stale_diff();
     }
 
     // Whether the files are being picked from where the visual selection started.
@@ -1460,13 +1465,11 @@ impl<'a> LocalChangesState<'a> {
             Focus::Side => {
                 // the patch is made and applied the same way
                 let direction = self.patch_direction();
-                match self.pane.selected_patch(direction) {
-                    Some(patch) => {
-                        let apply = move |tree: &WorkTree| tree.apply_patch(&patch, direction);
-                        self.change_files(apply, AfterChange::Nothing)
-                    }
-                    None => Ok(()),
+                if let Some(patch) = self.pane.selected_patch(direction) {
+                    let apply = move |tree: &WorkTree| tree.apply_patch(&patch, direction);
+                    self.change_files(apply, AfterChange::Nothing);
                 }
+                Ok(())
             }
             // like lazygit, a conflicted file is never staged with its markers: it is resolved in
             // the conflict panel, and staged once resolved by hand, see `toggle_stage_row`
@@ -1477,15 +1480,18 @@ impl<'a> LocalChangesState<'a> {
                 self.enter()
             }
             // the picks cleared once staged, see `AfterChange`
-            Focus::Files => self.toggle_stage_row(),
+            Focus::Files => {
+                self.toggle_stage_row();
+                Ok(())
+            }
         }
     }
 
     // Stages the selected or picked files, or unstages them in the staged section, see
     // `change_files`.
-    fn toggle_stage_row(&mut self) -> Result<(), String> {
+    fn toggle_stage_row(&mut self) {
         let Some(row) = self.selected_row() else {
-            return Ok(());
+            return;
         };
         // with picked rows or a filter, the files are given rather than the whole directory
         let targets = self.target_files();
@@ -1495,7 +1501,7 @@ impl<'a> LocalChangesState<'a> {
             file_paths(&targets)
         };
         if paths.is_empty() {
-            return Ok(());
+            return;
         }
         // a rename is only fully (un)staged together with its source path
         paths.extend(targets.iter().filter_map(|f| f.orig_path.as_deref()));
@@ -1515,7 +1521,7 @@ impl<'a> LocalChangesState<'a> {
                 LocalChangesSection::Staged => tree.unstage_paths(&paths, staged_base.as_deref()),
             }
         };
-        self.change_files(change, AfterChange::ClearPicks(section))
+        self.change_files(change, AfterChange::ClearPicks(section));
     }
 
     // Reloads with `files`, loaded in the background, for changes made outside the app, leaving the
@@ -1527,8 +1533,7 @@ impl<'a> LocalChangesState<'a> {
         match changed {
             true if self.needs_reload() => self.reload(),
             true => {
-                // nothing changed, nothing to fail
-                let _ = self.show_files(ReloadedFiles {
+                self.show_files(ReloadedFiles {
                     result: Ok(()),
                     files: Some(files),
                     after: AfterChange::Nothing,
@@ -1549,18 +1554,17 @@ impl<'a> LocalChangesState<'a> {
     // Reloads the changes, keeping each section's selection on the same path if it still exists,
     // otherwise on the same position, like lazygit does after staging, see `change_files`.
     pub fn reload(&mut self) {
-        // nothing changed, nothing to fail
-        let _ = self.change_files(|_| Ok(()), AfterChange::Nothing);
+        self.change_files(|_| Ok(()), AfterChange::Nothing);
     }
 
     // Makes `change` to the files (staging, unstaging) and loads them again, then does `after` if it
-    // succeeded: on another thread when the view set it up, the screen keeping up meanwhile (its
-    // error shown once done, see `show_files`), else right away, returning its error.
+    // succeeded: on another thread, the screen keeping up meanwhile, its error shown once done, see
+    // `show_files`.
     fn change_files(
         &mut self,
         change: impl FnOnce(&WorkTree) -> Result<(), String> + Send + 'static,
         after: AfterChange,
-    ) -> Result<(), String> {
+    ) {
         self.reloaded = Instant::now();
         let work_tree = self.repository.work_tree();
         // while amending, the staged section shows the last commit too, see `Amend`
@@ -1584,16 +1588,9 @@ impl<'a> LocalChangesState<'a> {
                 },
             }
         };
-        match &self.background {
-            Some(tx) => {
-                self.files_loading = Some(Job::command(tx.clone(), work));
-                Ok(())
-            }
-            None => self.show_files(work()),
-        }
+        self.files_loading = Some(Job::command(self.tx.clone(), work));
     }
 
-    // The files loaded after a change, the error of the change shown.
     // The picks with no changes left, discarded or stashed, go: those that are no file nor
     // directory of one.
     fn drop_gone_picks(&mut self) {
@@ -1612,15 +1609,16 @@ impl<'a> LocalChangesState<'a> {
         }
     }
 
-    // Shows `reloaded`, returning the change's error, also shown when it ran in the background.
-    fn show_files(&mut self, reloaded: ReloadedFiles) -> Result<(), String> {
+    // Shows `reloaded`, the files loaded after a change, and the change's error.
+    fn show_files(&mut self, reloaded: ReloadedFiles) {
         let ReloadedFiles {
             result,
             files,
             after,
         } = reloaded;
-        if let (Err(err), Some(tx)) = (&result, &self.background) {
-            tx.send(AppEvent::NotifyError(err.clone()));
+        let changed = result.is_ok();
+        if let Err(err) = result {
+            self.tx.send(AppEvent::NotifyError(err));
         }
         let Some(FilesSnapshot {
             changes,
@@ -1630,7 +1628,7 @@ impl<'a> LocalChangesState<'a> {
             ..
         }) = files
         else {
-            return result;
+            return;
         };
         let selected_path = self.selected_path();
         self.files_stamp = stamp;
@@ -1645,7 +1643,7 @@ impl<'a> LocalChangesState<'a> {
             section.counts.outdate();
         }
         self.drop_gone_picks();
-        if let (Ok(()), AfterChange::ClearPicks(section)) = (&result, after) {
+        if let (true, AfterChange::ClearPicks(section)) = (changed, after) {
             let section = &mut self.sections[section as usize];
             section.picked.clear(&mut section.tree);
         }
@@ -1675,16 +1673,15 @@ impl<'a> LocalChangesState<'a> {
             }
             _ => {}
         }
-        result
     }
 
     // Before drawing: the lines changed in the files of both sections.
-    pub fn load_counts(&mut self, tx: &Sender) {
+    pub fn load_counts(&mut self) {
         let whitespace = self.ctx.diff_options.get().whitespace;
         let base = self.draft.amend_base();
         let of = [DiffOf::Unstaged, DiffOf::Staged { base }];
         for (section, of) in self.sections.iter_mut().zip(of) {
-            section.counts.load_in_background(tx, whitespace, || {
+            section.counts.load_in_background(&self.tx, whitespace, || {
                 self.repository.local_line_counts_work(of, whitespace)
             });
         }
@@ -2038,8 +2035,7 @@ impl<'a> LocalChangesState<'a> {
     // so the keys know what it is (a conflict, a submodule).
     fn load_stale_files(&mut self) {
         if let Some(job) = self.files_loading.take() {
-            // its error shown, see `show_files`
-            let _ = self.show_files(job.wait());
+            self.show_files(job.wait());
         }
         // a key acting on the diff doesn't wait for typing to settle
         if std::mem::take(&mut self.diff_stale) | self.diff_due.take().is_some() {
@@ -2084,20 +2080,17 @@ impl<'a> LocalChangesState<'a> {
 
     // Before drawing: starts loading the diff of the row the cursor moved to on another thread,
     // the screen keeping up with the keys meanwhile, or shows it once loaded.
-    pub fn load_stale_diff_in_background(&mut self, tx: &Sender) {
+    pub fn load_stale_diff_in_background(&mut self) {
         if let Some(loaded) = self.files_loading.as_ref().and_then(Job::try_take) {
             self.files_loading = None;
-            // its error shown, see `show_files`
-            let _ = self.show_files(loaded);
+            self.show_files(loaded);
         }
         if self.diff_due.is_some_and(|due| (self.ctx.now)() >= due) {
             self.diff_due = None;
             self.diff_stale = true;
         }
-        if std::mem::take(&mut self.diff_stale) && self.prepare_diff(Some(tx)) {
-            let work = self.diff_work();
-            self.pane
-                .load_in_background(tx.clone(), self.repository.converted_paths(), work);
+        if self.diff_stale {
+            self.load_diff();
         }
         self.poll_conflict();
         let read = match &self.beside {
@@ -2125,12 +2118,12 @@ impl<'a> LocalChangesState<'a> {
         Some(replaced_note(self.files()[file].status.symbol()))
     }
 
-    // On another thread when the view set it up, see `restore`: a big diff would hold up the
+    // On another thread: a big diff would hold up the
     // screen; the one shown before is drawn meanwhile, and a key waits for it, see `load_stale_diff`.
     fn load_diff(&mut self) {
         self.diff_stale = false;
         self.diff_due = None;
-        if self.prepare_diff(self.background.clone().as_ref()) {
+        if self.prepare_diff() {
             self.load_pane();
         }
     }
@@ -2138,13 +2131,7 @@ impl<'a> LocalChangesState<'a> {
     // The diff of the selected row, see `load_diff`, beside the files as prepared.
     fn load_pane(&mut self) {
         let work = self.diff_work();
-        match &self.background {
-            Some(tx) => {
-                let converted = self.repository.converted_paths();
-                self.pane.load_in_background(tx.clone(), converted, work)
-            }
-            None => self.pane.load(work, self.repository),
-        }
+        self.pane.load(self.repository.converted_paths(), work);
     }
 
     // Shows more or fewer lines around the changes of the selected file, loading its diff again.
@@ -2199,18 +2186,15 @@ impl<'a> LocalChangesState<'a> {
 
     // Shows the conflict or the submodule of the selected row beside the files, else its diff:
     // returns whether the diff is to be loaded, as it is for a conflict too.
-    fn prepare_diff(&mut self, tx: Option<&Sender>) -> bool {
+    fn prepare_diff(&mut self) -> bool {
         // park the submodule panel shown before, to reuse it when it is selected again
         if let Beside::Submodule(panel) = std::mem::replace(&mut self.beside, Beside::Diff) {
             self.submodule_cache = Some((panel.key().to_string(), *panel));
         }
-        self.beside = match (self.load_conflict(tx), self.submodule_work()) {
+        self.beside = match (self.load_conflict(), self.submodule_work()) {
             (Some(conflict), _) => conflict,
             // stopped once moved past, see `Job::read`
-            (None, Some(work)) => match tx {
-                Some(tx) => Beside::SubmoduleReading(Job::read(tx.clone(), work)),
-                None => self.submodule_beside(work(&Cancel::default())),
-            },
+            (None, Some(work)) => Beside::SubmoduleReading(Job::read(self.tx.clone(), work)),
             (None, None) => Beside::Diff,
         };
         // the diff or conflict selected before is gone, the commit section stays
@@ -2218,7 +2202,7 @@ impl<'a> LocalChangesState<'a> {
             self.chosen = Focus::Files;
         }
         // a submodule has no hunks to select, the panel beside the files shows it instead; else
-        // the diff loaded replaces the one shown, see `DiffPane::load_in_background`
+        // the diff loaded replaces the one shown, see `DiffPane::load`
         let submodule = self.shows_submodule();
         if submodule {
             self.pane.set_diff(None);
@@ -2302,12 +2286,11 @@ impl<'a> LocalChangesState<'a> {
         }
         Beside::Submodule(Box::new(SubmodulePanel::between(
             self.repository,
-            &self.ctx,
             &path,
             &read.from,
             read.to.as_deref(),
             read.uncommitted,
-            self.background.as_ref(),
+            &self.tx,
         )))
     }
 
@@ -2324,47 +2307,47 @@ fn file_paths<'f>(files: &[&'f LocalChangeFile]) -> Vec<&'f str> {
     files.iter().map(|f| f.path.as_ref()).collect()
 }
 
-pub struct LocalChangesPanel<'a> {
-    ctx: Rc<AppContext>,
-    // false while another panel, like the refs sidebar, has the focus
+// The page; `focused` is false while another panel, like the refs sidebar, has the focus.
+pub fn render_local_changes(
+    ctx: &AppContext,
     focused: bool,
-    _marker: std::marker::PhantomData<&'a ()>,
-}
-
-impl LocalChangesPanel<'_> {
-    pub fn new(ctx: Rc<AppContext>, focused: bool) -> Self {
-        Self {
+    area: Rect,
+    buf: &mut Buffer,
+    state: &mut LocalChangesState,
+) {
+    let areas = local_changes_areas(ctx, area, state);
+    let shows = |panel| ctx.layout.borrow().shows(panel);
+    if shows(ZoomPanel::Unstaged) {
+        render_file_section(
             ctx,
             focused,
-            _marker: std::marker::PhantomData,
-        }
+            state,
+            LocalChangesSection::Unstaged,
+            areas.unstaged,
+            buf,
+        );
     }
-}
-
-impl<'a> StatefulWidget for LocalChangesPanel<'a> {
-    type State = LocalChangesState<'a>;
-
-    fn render(self, area: Rect, buf: &mut Buffer, state: &mut Self::State) {
-        let areas = local_changes_areas(&self.ctx, area, state);
-        let shows = |panel| self.ctx.layout.borrow().shows(panel);
-        if shows(ZoomPanel::Unstaged) {
-            self.render_file_section(state, LocalChangesSection::Unstaged, areas.unstaged, buf);
-        }
-        if shows(ZoomPanel::Staged) {
-            self.render_file_section(state, LocalChangesSection::Staged, areas.staged, buf);
-        }
-        if !shows(ZoomPanel::ChangesSide) {
-            // another panel fills the window
-        } else if let Beside::Conflict(_) | Beside::ConflictLoading(..) = state.beside {
-            self.render_conflict(state, areas.diff, buf);
-        } else if state.shows_submodule() {
-            self.render_submodule(state, areas.diff, buf);
-        } else {
-            self.render_diff(state, areas.diff, buf);
-        }
-        if shows(ZoomPanel::Commit) {
-            self.render_commit(state, areas.commit, buf);
-        }
+    if shows(ZoomPanel::Staged) {
+        render_file_section(
+            ctx,
+            focused,
+            state,
+            LocalChangesSection::Staged,
+            areas.staged,
+            buf,
+        );
+    }
+    if !shows(ZoomPanel::ChangesSide) {
+        // another panel fills the window
+    } else if let Beside::Conflict(_) | Beside::ConflictLoading(..) = state.beside {
+        render_conflict(ctx, focused, state, areas.diff, buf);
+    } else if state.shows_submodule() {
+        render_submodule(ctx, focused, state, areas.diff, buf);
+    } else {
+        render_diff(ctx, focused, state, areas.diff, buf);
+    }
+    if shows(ZoomPanel::Commit) {
+        render_commit(ctx, focused, state, areas.commit, buf);
     }
 }
 
@@ -2438,128 +2421,139 @@ fn local_changes_areas(
     }
 }
 
-impl LocalChangesPanel<'_> {
-    fn render_file_section(
-        &self,
-        state: &LocalChangesState,
-        section: LocalChangesSection,
-        area: Rect,
-        buf: &mut Buffer,
-    ) {
-        let Section {
-            tree,
-            picked,
-            counts,
-            ..
-        } = state.section_state(section);
-        let (number, name, files) = match section {
-            LocalChangesSection::Unstaged => (1, "Unstaged", &state.changes.unstaged),
-            LocalChangesSection::Staged => (2, "Staged", &state.changes.staged),
-        };
-        let active = state.section == section;
-        // like every panel: with the focus, not the diff, conflict or commit section beside them
-        let focused = active && self.focused && state.is_files_focused();
-        let extras = picked_note(picked.len())
-            .into_iter()
-            .chain(state.query_of(section).indicator(tree.filter()));
-        let label = format!("[{number}] {name} ({})", files.len());
-        let theme = &self.ctx.color_theme;
-        let amending = section == LocalChangesSection::Staged && state.draft.amend.is_some();
-        let warnings: &[&str] = if amending { &["amending"] } else { &[] };
-        let title = warned_panel_title(&label, warnings, extras, focused, theme);
-        let inner = render_panel(buf, area, title, focused, theme);
-        let target = match section {
-            LocalChangesSection::Unstaged => Target::Unstaged,
-            LocalChangesSection::Staged => Target::Staged,
-        };
-        self.ctx.layout.borrow_mut().frame(target, area);
+fn render_file_section(
+    ctx: &AppContext,
+    focused: bool,
+    state: &LocalChangesState,
+    section: LocalChangesSection,
+    area: Rect,
+    buf: &mut Buffer,
+) {
+    let Section {
+        tree,
+        picked,
+        counts,
+        ..
+    } = state.section_state(section);
+    let (number, name, files) = match section {
+        LocalChangesSection::Unstaged => (1, "Unstaged", &state.changes.unstaged),
+        LocalChangesSection::Staged => (2, "Staged", &state.changes.staged),
+    };
+    let active = state.section == section;
+    // like every panel: with the focus, not the diff, conflict or commit section beside them
+    let focused = active && focused && state.is_files_focused();
+    let extras = picked_note(picked.len())
+        .into_iter()
+        .chain(state.query_of(section).indicator(tree.filter()));
+    let label = format!("[{number}] {name} ({})", files.len());
+    let theme = &ctx.color_theme;
+    let amending = section == LocalChangesSection::Staged && state.draft.amend.is_some();
+    let warnings: &[&str] = if amending { &["amending"] } else { &[] };
+    let title = warned_panel_title(&label, warnings, extras, focused, theme);
+    let inner = render_panel(buf, area, title, focused, theme);
+    let target = match section {
+        LocalChangesSection::Unstaged => Target::Unstaged,
+        LocalChangesSection::Staged => Target::Staged,
+    };
+    ctx.layout.borrow_mut().frame(target, area);
 
-        let empty = if files.is_empty() {
-            "No changes"
+    let empty = if files.is_empty() {
+        "No changes"
+    } else {
+        "No matches"
+    };
+    // only the section whose diff is displayed shows its cursor, quieter while another panel,
+    // like the diff or the refs sidebar, has the focus, as the details' trees
+    let offset = render_tree(
+        buf,
+        inner,
+        target,
+        tree,
+        |i| Some(files[i].status.symbol()),
+        |path| picked.contains(path),
+        match (active, focused) {
+            (false, _) => TreeCursor::Hidden,
+            (true, false) => TreeCursor::Dim,
+            (true, true) => TreeCursor::Bright,
+        },
+        empty,
+        None,
+        Some(counts),
+        ctx,
+    );
+    let total = tree.rows().len();
+    let theme = &ctx.color_theme;
+    let thumb = render_panel_scrollbar(buf, area, total, offset, focused, theme);
+    ctx.layout.borrow_mut().record_thumb(target, thumb);
+}
+
+fn render_diff(
+    ctx: &AppContext,
+    focused: bool,
+    state: &mut LocalChangesState,
+    area: Rect,
+    buf: &mut Buffer,
+) {
+    let title = match state.selected_row() {
+        Some(row) if row.is_root() => "/".to_string(),
+        Some(row) => row.path.to_string(),
+        None => String::new(),
+    };
+    let diff_focused = focused && state.is_diff_focused();
+    let notes = state.diff_query.indicator(None).into_iter();
+    let notes = notes
+        .chain(ctx.diff_options.get().whitespace.note())
+        .chain(loading_note(state.pane.loading_since()));
+    let replaced = state.replaced_note();
+    let warnings: Vec<&str> = replaced.iter().map(String::as_str).collect();
+    let theme = &ctx.color_theme;
+    let title = warned_panel_title(&title, &warnings, notes, diff_focused, theme);
+    let search = state.diff_query.search();
+    let inner = state.pane.render_panel(
+        area,
+        Target::ChangesSide,
+        title,
+        buf,
+        ctx,
+        diff_focused,
+        search,
+    );
+    // with no row, the diff is empty
+    if state.selected_row().is_none() {
+        let message = if state.count() == 0 {
+            "No local changes"
         } else {
-            "No matches"
+            "No file selected"
         };
-        // only the section whose diff is displayed shows its cursor, quieter while another panel,
-        // like the diff or the refs sidebar, has the focus, as the details' trees
-        let offset = render_tree(
-            buf,
-            inner,
-            target,
-            tree,
-            |i| Some(files[i].status.symbol()),
-            |path| picked.contains(path),
-            match (active, focused) {
-                (false, _) => TreeCursor::Hidden,
-                (true, false) => TreeCursor::Dim,
-                (true, true) => TreeCursor::Bright,
-            },
-            empty,
-            None,
-            Some(counts),
-            &self.ctx,
-        );
-        let total = tree.rows().len();
-        let theme = &self.ctx.color_theme;
-        let thumb = render_panel_scrollbar(buf, area, total, offset, focused, theme);
-        self.ctx.layout.borrow_mut().record_thumb(target, thumb);
+        Paragraph::new(placeholder(message, &ctx.color_theme)).render(inner, buf);
     }
+}
 
-    fn render_diff(&self, state: &mut LocalChangesState, area: Rect, buf: &mut Buffer) {
-        let title = match state.selected_row() {
-            Some(row) if row.is_root() => "/".to_string(),
-            Some(row) => row.path.to_string(),
-            None => String::new(),
-        };
-        let diff_focused = self.focused && state.is_diff_focused();
-        let notes = state.diff_query.indicator(None).into_iter();
-        let notes = notes
-            .chain(self.ctx.diff_options.get().whitespace.note())
-            .chain(loading_note(state.pane.loading_since()));
-        let replaced = state.replaced_note();
-        let warnings: Vec<&str> = replaced.iter().map(String::as_str).collect();
-        let theme = &self.ctx.color_theme;
-        let title = warned_panel_title(&title, &warnings, notes, diff_focused, theme);
-        let search = state.diff_query.search();
-        let inner = state.pane.render_panel(
-            area,
-            Target::ChangesSide,
-            title,
-            buf,
-            &self.ctx,
-            diff_focused,
-            search,
-        );
-        // with no row, the diff is empty
-        if state.selected_row().is_none() {
-            let message = if state.count() == 0 {
-                "No local changes"
-            } else {
-                "No file selected"
-            };
-            Paragraph::new(placeholder(message, &self.ctx.color_theme)).render(inner, buf);
-        }
+fn render_submodule(
+    ctx: &AppContext,
+    focused: bool,
+    state: &mut LocalChangesState,
+    area: Rect,
+    buf: &mut Buffer,
+) {
+    let path = state.selected_path().unwrap_or_default();
+    let theme = &ctx.color_theme;
+    let focused = focused && state.is_submodule_focused();
+    let loading = match &state.beside {
+        Beside::SubmoduleReading(job) => loading_note(Some(job.started())),
+        _ => None,
+    };
+    // like every panel's, the badge after the name
+    let changed = badge(" submodule changed ", theme.status_warn_fg, theme);
+    let title = badged_panel_title(&path, changed, loading, focused, theme);
+    if let Beside::SubmoduleReading(_) = &state.beside {
+        render_panel(buf, area, title, focused, theme);
+        return;
     }
-
-    fn render_submodule(&self, state: &mut LocalChangesState, area: Rect, buf: &mut Buffer) {
-        let path = state.selected_path().unwrap_or_default();
-        let theme = &self.ctx.color_theme;
-        let focused = self.focused && state.is_submodule_focused();
-        let loading = match &state.beside {
-            Beside::SubmoduleReading(job) => loading_note(Some(job.started())),
-            _ => None,
-        };
-        // like every panel's, the badge after the name
-        let changed = badge(" submodule changed ", theme.status_warn_fg, theme);
-        let title = badged_panel_title(&path, changed, loading, focused, theme);
-        if let Beside::SubmoduleReading(_) = &state.beside {
-            render_panel(buf, area, title, focused, theme);
-            return;
-        }
-        let Some(submodule) = state.submodule_mut() else {
-            return;
-        };
-        submodule.render_framed(&self.ctx, area, buf, title, focused);
-    }
+    let Some(submodule) = state.submodule_mut() else {
+        return;
+    };
+    submodule.render_framed(ctx, area, buf, title, focused);
 }
 
 #[cfg(test)]
@@ -2694,8 +2688,13 @@ mod tests {
             let mut buf = Buffer::empty(area);
             // a submodule's commits draw their graph as the app's do
             state.prepare_graph_uploads();
-            LocalChangesPanel::new(crate::test_support::ui::test_ctx(), true)
-                .render(area, &mut buf, state);
+            render_local_changes(
+                &crate::test_support::ui::test_ctx(),
+                true,
+                area,
+                &mut buf,
+                state,
+            );
             (0..area.height).find_map(|y| {
                 let row: String = (0..area.width).map(|x| buf[(x, y)].symbol()).collect();
                 let i = row.find(&format!(" {label} "))?;
@@ -2806,12 +2805,11 @@ mod tests {
 
         let repository = Repository::load(&superproject, SortCommit::Chronological, None)?;
         let ec = crate::event::EventController::without_terminal();
-        let mut state =
-            LocalChangesState::restore(&repository, test_ctx(), None, Some(ec.sender()));
+        let mut state = LocalChangesState::restore(&repository, test_ctx(), None, ec.sender());
         let pos = state.rows().iter().position(|r| *r.path == *"sub").unwrap();
         state.move_cursor(pos);
         // as drawing does, before it polls what loads
-        state.prepare_diff(Some(&ec.sender()));
+        state.prepare_diff();
         assert!(matches!(state.beside, Beside::SubmoduleReading(_)));
         assert!(!state.keys().takes(UserEvent::Discard));
         // as the next key does
@@ -2853,7 +2851,7 @@ mod tests {
         state.update_submodule_height(area);
         state.prepare_graph_uploads();
         let mut buf = Buffer::empty(area);
-        LocalChangesPanel::new(test_ctx(), true).render(area, &mut buf, &mut state);
+        render_local_changes(&test_ctx(), true, area, &mut buf, &mut state);
         // the bar at the selected commit, the first, like the commit list's
         let title = find_row(&buf, "submodule changed");
         let border = (0..area.width)
@@ -2872,7 +2870,7 @@ mod tests {
         // commits leaves at the last
         let drawn = |state: &mut LocalChangesState| {
             let mut buf = Buffer::empty(area);
-            LocalChangesPanel::new(test_ctx(), true).render(area, &mut buf, state);
+            render_local_changes(&test_ctx(), true, area, &mut buf, state);
             buf
         };
         let bar_at =
@@ -2937,7 +2935,7 @@ mod tests {
         state.update_submodule_height(area);
         state.prepare_graph_uploads();
         let mut buf = Buffer::empty(area);
-        LocalChangesPanel::new(test_ctx(), true).render(area, &mut buf, &mut state);
+        render_local_changes(&test_ctx(), true, area, &mut buf, &mut state);
         let note = crate::test_support::ui::find_row(&buf, "submodule changed") + 1;
         let note = crate::test_support::ui::row_text(&buf, note);
         assert!(note.contains("1 commit removed, a rewind"), "{note}");
@@ -3043,7 +3041,9 @@ mod tests {
 
         // the new gitlink is staged; the staged section compares HEAD to the index
         state.select()?;
+        state.load_stale_diff();
         state.focus_section(LocalChangesSection::Staged);
+        state.load_stale_diff();
         select_row(&mut state, "sub");
         assert_eq!(
             state.submodule().unwrap().subjects(),
@@ -3102,9 +3102,11 @@ mod tests {
 
         let before = diff(&state).rows.len();
         state.adjust_diff_context(UserEvent::IncreaseDiffContext);
+        state.load_stale_diff();
         assert!(diff(&state).rows.len() > before);
         assert!(state.is_diff_focused(), "the selection stays in the diff");
         state.adjust_diff_context(UserEvent::DecreaseDiffContext);
+        state.load_stale_diff();
         assert_eq!(diff(&state).rows.len(), before);
         Ok(())
     }
@@ -3123,8 +3125,7 @@ mod tests {
         let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         // loading the diffs on another thread, as the app does
         let ec = crate::event::EventController::without_terminal();
-        let mut state =
-            LocalChangesState::restore(&repository, test_ctx(), None, Some(ec.sender()));
+        let mut state = LocalChangesState::restore(&repository, test_ctx(), None, ec.sender());
         state.load_stale_diff();
         state.enter()?;
         state.adjust_diff_context(UserEvent::IncreaseDiffContext);
@@ -3151,8 +3152,13 @@ mod tests {
         // drawn once: the half page counts the rows the files are shown in
         let area = Rect::new(0, 0, 90, 20);
         let mut buf = ratatui::buffer::Buffer::empty(area);
-        LocalChangesPanel::new(crate::test_support::ui::test_ctx(), true)
-            .render(area, &mut buf, &mut state);
+        render_local_changes(
+            &crate::test_support::ui::test_ctx(),
+            true,
+            area,
+            &mut buf,
+            &mut state,
+        );
 
         let first = state.cursor();
         state.scroll(UserEvent::HalfPageDown);
@@ -3188,8 +3194,13 @@ mod tests {
         let area = Rect::new(0, 0, 90, 20);
         let shown = |state: &mut LocalChangesState| {
             let mut buf = ratatui::buffer::Buffer::empty(area);
-            LocalChangesPanel::new(crate::test_support::ui::test_ctx(), true)
-                .render(area, &mut buf, state);
+            render_local_changes(
+                &crate::test_support::ui::test_ctx(),
+                true,
+                area,
+                &mut buf,
+                state,
+            );
             crate::test_support::ui::dump(&buf)
         };
         let top = shown(&mut state);
@@ -3219,7 +3230,7 @@ mod tests {
         let top = |state: &mut LocalChangesState| {
             let area = Rect::new(0, 0, 90, 20);
             let mut buf = Buffer::empty(area);
-            LocalChangesPanel::new(test_ctx(), true).render(area, &mut buf, state);
+            render_local_changes(&test_ctx(), true, area, &mut buf, state);
             assert_eq!(find_row(&buf, "[Commit]"), 19);
             find_row(&buf, "[3] Commit")
         };
@@ -3249,7 +3260,7 @@ mod tests {
         let ctx = test_ctx();
         let draw = |state: &mut LocalChangesState, area: Rect| {
             let mut buf = Buffer::empty(area);
-            LocalChangesPanel::new(ctx.clone(), true).render(area, &mut buf, state);
+            render_local_changes(&ctx, true, area, &mut buf, state);
             buf
         };
         let area = Rect::new(0, 0, 90, 16);
@@ -3299,7 +3310,7 @@ mod tests {
         let draw = |state: &mut LocalChangesState, focused: bool| {
             let area = Rect::new(0, 0, 90, 16);
             let mut buf = Buffer::empty(area);
-            LocalChangesPanel::new(test_ctx(), focused).render(area, &mut buf, state);
+            render_local_changes(&test_ctx(), focused, area, &mut buf, state);
             buf
         };
 
@@ -3427,6 +3438,7 @@ mod tests {
         state.enter()?;
         assert!(state.is_diff_focused());
         state.select_next_file(Toward::Next)?;
+        state.load_stale_diff();
         assert_eq!(state.selected_path().as_ref(), Some(&files[0]));
         assert!(state.is_diff_focused());
         // files picked change nothing: the focus used to go back to the files
@@ -3531,6 +3543,7 @@ mod tests {
         state.enter()?;
         assert_eq!(diff(&state).hunks.len(), 2);
         state.select()?;
+        state.load_stale_diff();
         assert_eq!(paths(&state.changes.staged), vec!["a.txt"]);
         assert_eq!(
             paths(&state.changes.unstaged),
@@ -3541,6 +3554,7 @@ mod tests {
 
         // staging the last hunk returns to the files
         state.select()?;
+        state.load_stale_diff();
         assert_eq!(
             paths(&state.changes.unstaged),
             vec!["dir/x.txt", "dir/y.txt"]
@@ -3550,6 +3564,7 @@ mod tests {
         // stage a whole directory of untracked files
         select_row(&mut state, "dir");
         state.select()?;
+        state.load_stale_diff();
         assert!(state.changes.unstaged.is_empty());
         assert_eq!(
             paths(&state.changes.staged),
@@ -3562,6 +3577,7 @@ mod tests {
         state.enter()?;
         state.step(Step::Next);
         state.select()?;
+        state.load_stale_diff();
         assert_eq!(paths(&state.changes.unstaged), vec!["a.txt"]);
         let staged_diff = repository.local_change_diff(
             &["a.txt"],
@@ -3575,6 +3591,7 @@ mod tests {
         state.back();
         select_row(&mut state, "dir/x.txt");
         state.select()?;
+        state.load_stale_diff();
         assert_eq!(paths(&state.changes.staged), vec!["a.txt", "dir/y.txt"]);
 
         // stage the hunk of an untracked file
@@ -3582,6 +3599,7 @@ mod tests {
         select_row(&mut state, "dir/x.txt");
         state.enter()?;
         state.select()?;
+        state.load_stale_diff();
         assert_eq!(
             paths(&state.changes.staged),
             vec!["a.txt", "dir/x.txt", "dir/y.txt"]
@@ -3687,6 +3705,7 @@ mod tests {
         select_row(&mut state, "latin1.txt");
         state.enter()?;
         state.select()?;
+        state.load_stale_diff();
         let staged = crate::git::git_command()
             .args(["show", ":latin1.txt"])
             .current_dir(repo_path)
@@ -3706,6 +3725,7 @@ mod tests {
         state.enter()?;
         state.enter()?;
         state.select()?;
+        state.load_stale_diff();
         let staged = crate::git::git_command()
             .args(["show"])
             .arg(std::ffi::OsStr::from_bytes(b":\xe9t\xe9.txt"))
@@ -3740,6 +3760,7 @@ mod tests {
         assert_eq!(state.ctx.diff_options.get().context, 1);
         assert!(!state.keys().takes(UserEvent::DecreaseDiffContext));
         state.select()?;
+        state.load_stale_diff();
         let staged = repository.local_change_diff(
             &["a.txt"],
             DiffOf::Staged { base: None },
@@ -3839,6 +3860,7 @@ mod tests {
         assert_eq!(state.selected_diff_name(), "lines");
         assert_eq!(state.selected_diff_text().as_deref(), Some("new A\nnew B"));
         state.select()?;
+        state.load_stale_diff();
         let staged = repository.local_change_diff(
             &["a.txt"],
             DiffOf::Staged { base: None },
@@ -3897,6 +3919,7 @@ mod tests {
 
         // stage a single line, staying in line mode on the next changed line
         state.select()?;
+        state.load_stale_diff();
         assert!(staged_diff("a.txt").contains("+new A"));
         assert!(!staged_diff("a.txt").contains("+new B"));
         assert!(unstaged_diff("a.txt").contains("+new B"));
@@ -3905,6 +3928,7 @@ mod tests {
 
         // staging the last line returns to the files
         state.select()?;
+        state.load_stale_diff();
         assert!(staged_diff("a.txt").contains("+new B"));
         assert!(!state.is_diff_focused());
         assert!(!state.is_selecting_lines());
@@ -3915,6 +3939,7 @@ mod tests {
         state.enter()?;
         state.enter()?;
         state.select()?;
+        state.load_stale_diff();
         assert!(!staged_diff("a.txt").contains("+new A"));
         assert!(staged_diff("a.txt").contains("+new B"));
 
@@ -3931,6 +3956,7 @@ mod tests {
         state.enter()?;
         state.enter()?;
         state.select()?;
+        state.load_stale_diff();
         let staged = staged_diff("u.txt");
         assert!(staged.contains("new file mode") && staged.contains("+u1"));
         assert!(!staged.contains("+u2"));
@@ -3939,12 +3965,14 @@ mod tests {
         state.back();
         state.back();
         state.select()?;
+        state.load_stale_diff();
         state.focus_section(LocalChangesSection::Staged);
         select_row(&mut state, "u.txt");
         state.enter()?;
         state.enter()?;
         state.step(Step::Last);
         state.select()?;
+        state.load_stale_diff();
         let staged = staged_diff("u.txt");
         assert!(staged.contains("+u1") && staged.contains("+u2"));
         assert!(!staged.contains("+u3"));
@@ -3969,16 +3997,24 @@ mod tests {
         assert!(state.is_files_focused());
         state.enter()?;
         assert!(state.is_diff_focused());
-        let reloaded =
-            LocalChangesState::restore(&repository, test_ctx(), Some(state.snapshot()), None);
+        let reloaded = LocalChangesState::restore(
+            &repository,
+            test_ctx(),
+            Some(state.snapshot()),
+            Sender::unheard(),
+        );
         assert!(reloaded.is_diff_focused());
 
         // in the commit section, a box being typed into only staying selected
         let mut state = LocalChangesState::load(&repository);
         state.focus_commit();
         assert!(state.is_editing());
-        let reloaded =
-            LocalChangesState::restore(&repository, test_ctx(), Some(state.snapshot()), None);
+        let reloaded = LocalChangesState::restore(
+            &repository,
+            test_ctx(),
+            Some(state.snapshot()),
+            Sender::unheard(),
+        );
         assert!(reloaded.is_commit_focused());
         assert!(!reloaded.is_editing());
 
@@ -3986,8 +4022,12 @@ mod tests {
         let mut state = LocalChangesState::load(&repository);
         state.focus_commit();
         state.focus_files();
-        let reloaded =
-            LocalChangesState::restore(&repository, test_ctx(), Some(state.snapshot()), None);
+        let reloaded = LocalChangesState::restore(
+            &repository,
+            test_ctx(),
+            Some(state.snapshot()),
+            Sender::unheard(),
+        );
         assert!(reloaded.is_files_focused());
         Ok(())
     }
@@ -4012,7 +4052,7 @@ mod tests {
             let ctx = test_ctx();
             let area = Rect::new(0, 0, 120, 20);
             let mut buf = Buffer::empty(area);
-            LocalChangesPanel::new(ctx.clone(), true).render(area, &mut buf, state);
+            render_local_changes(&ctx, true, area, &mut buf, state);
             let at = (0..area.height).find_map(|y| {
                 let row: String = (0..area.width).map(|x| buf[(x, y)].symbol()).collect();
                 let i = row.find("Amend")?;
@@ -4065,6 +4105,7 @@ mod tests {
 
         // 3, down to the checkbox, enter: the last commit is combined with the staged changes
         state.toggle_amend()?;
+        state.load_stale_diff();
         assert_eq!(
             paths(&state.changes.staged),
             vec!["a.txt", "b.txt", "c.txt"]
@@ -4079,14 +4120,20 @@ mod tests {
         // unstaging while amending removes the file from the amended commit
         select_row(&mut state, "b.txt");
         state.select()?;
+        state.load_stale_diff();
         assert_eq!(paths(&state.changes.staged), vec!["a.txt", "c.txt"]);
         assert_eq!(paths(&state.changes.unstaged), vec!["b.txt"]);
 
         // the staged and the commit titles say so alike
         let area = Rect::new(0, 0, 120, 20);
         let mut buf = Buffer::empty(area);
-        LocalChangesPanel::new(crate::test_support::ui::test_ctx(), true)
-            .render(area, &mut buf, &mut state);
+        render_local_changes(
+            &crate::test_support::ui::test_ctx(),
+            true,
+            area,
+            &mut buf,
+            &mut state,
+        );
         let mut notes = vec![];
         for y in 0..area.height {
             let row: String = (0..area.width).map(|x| buf[(x, y)].symbol()).collect();
@@ -4102,8 +4149,13 @@ mod tests {
         state.toggle_visual();
         state.toggle_visual();
         let mut buf = Buffer::empty(area);
-        LocalChangesPanel::new(crate::test_support::ui::test_ctx(), true)
-            .render(area, &mut buf, &mut state);
+        render_local_changes(
+            &crate::test_support::ui::test_ctx(),
+            true,
+            area,
+            &mut buf,
+            &mut state,
+        );
         let rows: Vec<String> = (0..area.height)
             .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect())
             .collect();
@@ -4126,28 +4178,31 @@ mod tests {
             &merging_repository,
             crate::test_support::ui::test_ctx(),
             Some(state.snapshot()),
-            None,
+            Sender::unheard(),
         );
         assert!(during.keys().takes(UserEvent::ToggleAmend));
 
         // the draft survives a refresh
-        let reloaded = LocalChangesState::restore(
+        let mut reloaded = LocalChangesState::restore(
             &repository,
             crate::test_support::ui::test_ctx(),
             Some(state.snapshot()),
-            None,
+            Sender::unheard(),
         );
+        reloaded.load_stale_diff();
         assert_eq!(paths(&reloaded.changes.staged), vec!["a.txt", "c.txt"]);
 
         // turning amend off restores the staged section and the typed message
         state.toggle_amend()?;
+        state.load_stale_diff();
         assert_eq!(state.draft.message(), "draft");
+        state.load_stale_diff();
         let merging_repository = merging()?;
         let during = LocalChangesState::restore(
             &merging_repository,
             crate::test_support::ui::test_ctx(),
             Some(state.snapshot()),
-            None,
+            Sender::unheard(),
         );
         assert!(!during.keys().takes(UserEvent::ToggleAmend));
         assert_eq!(paths(&state.changes.staged), vec!["b.txt", "c.txt"]);
@@ -4174,6 +4229,7 @@ mod tests {
         let mut state = LocalChangesState::load(&repository);
         state.draft.set_message("draft");
         state.toggle_amend()?;
+        state.load_stale_diff();
         assert_eq!(paths(&state.changes.staged), vec!["a.txt"]);
 
         // another branch checked out: its HEAD isn't what was amended, the typed message is back
@@ -4183,7 +4239,7 @@ mod tests {
             &repository,
             crate::test_support::ui::test_ctx(),
             Some(state.snapshot()),
-            None,
+            Sender::unheard(),
         );
         assert!(state.draft.amend.is_none());
         assert!(state.changes.staged.is_empty());
@@ -4205,6 +4261,7 @@ mod tests {
         let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         state.toggle_amend()?;
+        state.load_stale_diff();
         fs::write(repo_path.join("a.txt"), "b\n")?;
         git.add(&["a.txt"]);
         git.commit("made meanwhile", "2024-01-02");
@@ -4237,6 +4294,7 @@ mod tests {
         let mut state = LocalChangesState::load(&repository);
         // amending the last commit, then a rebase stops to edit it: the stop's amend takes over
         state.toggle_amend()?;
+        state.load_stale_diff();
         let status = crate::git::git_command()
             .args(["rebase", "-q", "-i", "HEAD~1"])
             .env("GIT_SEQUENCE_EDITOR", "sed -i 1s/^pick/edit/")
@@ -4256,6 +4314,7 @@ mod tests {
         // going on, amending stops
         git_stdout(repo_path, &["rebase", "--continue"]);
         state.reload();
+        state.load_stale_diff();
         assert!(!state.editing_commit());
         assert!(state.draft.amend.is_none());
         Ok(())
@@ -4303,6 +4362,7 @@ mod tests {
         let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let mut state = LocalChangesState::load(&repository);
         state.toggle_amend()?;
+        state.load_stale_diff();
         assert_eq!(paths(&state.changes.staged), vec!["a.txt"]);
         assert_eq!(state.changes.staged[0].status, LocalChangeStatus::Added);
         Ok(())
@@ -4363,7 +4423,9 @@ mod tests {
         // nothing staged: c says so, unlisted
         git_stdout(repo_path, &["reset", "-q"]);
         state.reload();
+        state.load_stale_diff();
         state.focus_section(LocalChangesSection::Staged);
+        state.load_stale_diff();
         assert!(state.keys().takes(UserEvent::Commit));
         assert!(!shown(&state).contains(&"commit".to_string()));
         Ok(())
@@ -4395,6 +4457,7 @@ mod tests {
         fs::write(repo_path.join("a.txt"), "a\n")?;
         git.add(&["a.txt"]);
         state.reload();
+        state.load_stale_diff();
 
         // c with an empty message starts typing it instead
         state.draft.set_message("");
@@ -4406,6 +4469,7 @@ mod tests {
         // in the commit section, space and e type the message, enter asks to commit
         state.focus_commit();
         state.select()?;
+        state.load_stale_diff();
         assert!(state.is_editing());
         state.back();
         state.request_edit()?;
@@ -4427,12 +4491,14 @@ mod tests {
         // and on the empty staged ones back to the unstaged
         git_stdout(repo_path, &["reset", "-q"]);
         state.reload();
+        state.load_stale_diff();
         state.focus_section(LocalChangesSection::Staged);
         state.enter()?;
         assert_eq!(state.section, LocalChangesSection::Unstaged);
         // which, empty, still commits
         git.add(&["a.txt"]);
         state.reload();
+        state.load_stale_diff();
         state.enter()?;
         assert!(state.dialog().and_then(GitDialog::commit_preview).is_some());
         state.take_dialog();
@@ -4477,7 +4543,9 @@ mod tests {
         fs::write(repo_path.join("b.txt"), "b\n")?;
         git.add(&["b.txt"]);
         state.reload();
+        state.load_stale_diff();
         state.toggle_amend()?;
+        state.load_stale_diff();
         commit(&mut state)?;
         state.run_task()?;
         assert_eq!(git_stdout(repo_path, &["rev-list", "--count", "HEAD"]), "2");
@@ -4529,11 +4597,13 @@ mod tests {
         // staged as itself
         select_row(&mut state, &e9);
         state.select()?;
+        state.load_stale_diff();
         assert_eq!(staged(), b"caf\xe9.txt\0");
         // and unstaged
         state.focus_section(LocalChangesSection::Staged);
         select_row(&mut state, &e9);
         state.select()?;
+        state.load_stale_diff();
         assert!(staged().is_empty());
         state.focus_section(LocalChangesSection::Unstaged);
 
@@ -4606,6 +4676,7 @@ mod tests {
         // nothing is discarded from the staged section
         git.add(&["a.txt"]);
         state.reload();
+        state.load_stale_diff();
         state.focus_section(LocalChangesSection::Staged);
         state.request_discard()?;
         assert!(state.dialog().is_none());
@@ -4636,6 +4707,7 @@ mod tests {
 
         // stage all, including untracked files
         state.select()?;
+        state.load_stale_diff();
         assert!(state.changes.unstaged.is_empty());
         assert_eq!(
             paths(&state.changes.staged),
@@ -4646,6 +4718,7 @@ mod tests {
         state.focus_section(LocalChangesSection::Staged);
         select_row(&mut state, ROOT_PATH);
         state.select()?;
+        state.load_stale_diff();
         assert!(state.changes.staged.is_empty());
 
         // discard all
@@ -4710,6 +4783,7 @@ mod tests {
         // a collapsed directory stays collapsed after staging, and stages everything inside
         state.collapse();
         state.select()?;
+        state.load_stale_diff();
         assert_eq!(paths(&state.changes.staged), vec!["src/sub/a.rs"]);
         state.focus_section(LocalChangesSection::Staged);
         assert_eq!(
@@ -4772,7 +4846,7 @@ mod tests {
             &repository,
             crate::test_support::ui::test_ctx(),
             Some(state.snapshot()),
-            None,
+            Sender::unheard(),
         );
         assert_eq!(visible(&mut state, LocalChangesSection::Staged), staged);
         assert_eq!(visible(&mut state, LocalChangesSection::Unstaged), unstaged);
@@ -4828,6 +4902,7 @@ mod tests {
         );
         select_row(&mut state, ROOT_PATH);
         state.select()?;
+        state.load_stale_diff();
         assert_eq!(
             paths(&state.changes.staged),
             vec!["docs/list.md", "src/view/list.rs"]
@@ -5115,6 +5190,7 @@ mod tests {
         select_row(&mut state, "dir");
         state.toggle_visual();
         state.select()?;
+        state.load_stale_diff();
         assert_eq!(paths(&state.changes.staged), vec!["a.txt", "dir/u.txt"]);
         assert_eq!(paths(&state.changes.unstaged), vec!["b.txt", "c.txt"]);
         assert!(state.picked().is_empty());
@@ -5155,6 +5231,7 @@ mod tests {
         fs::write(repo_path.join("b.txt"), "x\nchanged\nagain\n")?;
         fs::write(repo_path.join("c.txt"), "x\nchanged\nagain\n")?;
         state.reload();
+        state.load_stale_diff();
         state.clear_picks();
         select_row(&mut state, "b.txt");
         state.toggle_visual();
@@ -5173,6 +5250,7 @@ mod tests {
         state.toggle_visual();
         state.toggle_visual();
         state.select()?;
+        state.load_stale_diff();
         assert!(!paths(&state.changes.staged).contains(&"a.txt"));
 
         // esc: back from the diff, then the picked files, then the filter
@@ -5216,6 +5294,7 @@ mod tests {
         fs::write(repo_path.join("b.txt"), "b\n")?;
         fs::write(repo_path.join("u.txt"), "u\n")?;
         state.reload();
+        state.load_stale_diff();
         select_row(&mut state, "a.txt");
         state.toggle_visual();
         state.toggle_visual();
@@ -5360,6 +5439,7 @@ mod tests {
         assert!(state.dialog().is_none());
         select_row(&mut state, "a.txt");
         state.select()?;
+        state.load_stale_diff();
         let preview = state.dialog().and_then(GitDialog::commit_preview);
         assert_eq!(preview.map(|p| p.subject.as_str()), Some("feature change"));
         confirm_and_run(&mut state)?;
@@ -5435,6 +5515,7 @@ mod tests {
         // the files loading again, as the app does once the skip is done
         assert!(run(&["rebase", "--skip"]).success());
         state.reload();
+        state.load_stale_diff();
         assert!(state.editing_commit());
         assert!(state.dialog().is_none());
         let amend = state.draft.amend.as_ref().unwrap();
@@ -5528,8 +5609,10 @@ mod tests {
     fn resolve_and_stage(state: &mut LocalChangesState, repo_path: &std::path::Path) {
         fs::write(repo_path.join("a.txt"), "resolved\n").unwrap();
         state.reload();
+        state.load_stale_diff();
         select_row(state, "a.txt");
         state.select().unwrap();
+        state.load_stale_diff();
         assert!(state.changes.staged.iter().any(|f| f.path == "a.txt"));
     }
 
@@ -5564,12 +5647,14 @@ mod tests {
             numbered_lines(30).replace("line 3\n", "three\n"),
         )?;
         state.reload_if_changed(files());
+        state.load_stale_diff();
         assert_eq!(state.pane.scroll_state().offset, 0);
         assert!(diff(&state).raw.contains("+three"));
 
         // loaded before the page staged the file, it would show it unstaged again: dropped
         let before = files();
         state.select()?;
+        state.load_stale_diff();
         assert!(state.changes.unstaged.is_empty());
         state.reload_if_changed(before);
         assert!(state.changes.unstaged.is_empty());
@@ -5635,6 +5720,7 @@ mod tests {
         let diff = state.diff_work().run(&Cancel::default());
         assert!(diff.ends_with("new/x\nnew/y\n"), "{diff}");
         state.select()?;
+        state.load_stale_diff();
         assert_eq!(paths(&state.changes.staged), ["new/x", "new/y"]);
         git_stdout(repo_path, &["reset", "-q"]);
         for command in repository.discard_commands(&[], &["new/"], &[])? {
@@ -5644,6 +5730,19 @@ mod tests {
             git_stdout(repo_path, &args);
         }
         assert!(!repo_path.join("new").exists());
+
+        // a file named .git doesn't make a folder a repository: git says what it is
+        fs::create_dir(repo_path.join("new"))?;
+        fs::write(repo_path.join("new/.git"), "no repository\n")?;
+        fs::write(repo_path.join("new/x"), "x\n")?;
+        let mut state = LocalChangesState::load(&repository);
+        state.reload();
+        state.load_stale_diff();
+        select_row(&mut state, "new");
+        let diff = state.diff_work().run(&Cancel::default());
+        assert!(diff.ends_with("new/x\n"), "{diff}");
+        assert!(repository.discard_commands(&[], &["new/"], &[]).is_ok());
+        fs::remove_dir_all(repo_path.join("new"))?;
 
         fs::write(repo_path.join("hidden"), "h\n")?;
         assert_eq!(listed(Some("no")), ["a"]);
@@ -5705,6 +5804,7 @@ mod tests {
         // the next one starts from it again
         state.clear_draft();
         state.reload();
+        state.load_stale_diff();
         assert_eq!(state.draft.description.text(), "# Why, not how\nTicket: ");
         // one filling the summary isn't committed as it is either
         fs::write(repo_path.join("tpl"), "Ticket: \n")?;
@@ -5712,6 +5812,7 @@ mod tests {
         let mut state = LocalChangesState::load(&repository);
         git_stdout(repo_path, &["add", "tpl"]);
         state.reload();
+        state.load_stale_diff();
         assert_eq!(state.draft.summary.text(), "Ticket: ");
         state.commit()?;
         assert!(matches!(state.focus(), Focus::Typing(CommitField::Summary)));
@@ -5798,7 +5899,7 @@ mod tests {
             &repository,
             crate::test_support::ui::test_ctx(),
             Some(Default::default()),
-            None,
+            Sender::unheard(),
         );
         assert_eq!(restored.draft.summary.text(), "Merge branch 'feature'");
         state.draft.set_message("");
@@ -5807,7 +5908,7 @@ mod tests {
             &repository,
             crate::test_support::ui::test_ctx(),
             Some(state.snapshot()),
-            None,
+            Sender::unheard(),
         );
         assert_eq!(restored.draft.message(), "");
         state.draft.set_message("Merge branch 'feature'");
@@ -5843,9 +5944,11 @@ mod tests {
         // but not once edited
         git_stdout(repo_path, &["merge", "feature"]);
         state.reload();
+        state.load_stale_diff();
         state.draft.set_message("my own");
         git_stdout(repo_path, &["merge", "--abort"]);
         state.reload();
+        state.load_stale_diff();
         assert_eq!(state.draft.message(), "my own");
         Ok(())
     }
@@ -5925,8 +6028,13 @@ mod tests {
         select_row(&mut state, "a.txt");
         let area = Rect::new(0, 0, 120, 30);
         let mut buf = Buffer::empty(area);
-        LocalChangesPanel::new(crate::test_support::ui::test_ctx(), true)
-            .render(area, &mut buf, &mut state);
+        render_local_changes(
+            &crate::test_support::ui::test_ctx(),
+            true,
+            area,
+            &mut buf,
+            &mut state,
+        );
         let rows: Vec<String> = (0..area.height)
             .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect())
             .collect();
@@ -5956,13 +6064,21 @@ mod tests {
         let mut state = LocalChangesState::load(&repository);
         assert_eq!(state.change_count, 1);
         let index = repo_path.join(".git/index");
-        let err = state
-            .change_files(
-                move |_| fs::write(&index, "broken").map_err(|e| e.to_string()),
-                AfterChange::Nothing,
-            )
-            .unwrap_err();
-        assert!(err.contains("index"), "{err}");
+        let (tx, told) = Sender::channel();
+        state.tx = tx;
+        state.change_files(
+            move |_| fs::write(&index, "broken").map_err(|e| e.to_string()),
+            AfterChange::Nothing,
+        );
+        state.load_stale_diff();
+        let err = told.try_iter().find_map(|event| match event {
+            AppEvent::NotifyError(err) => Some(err),
+            _ => None,
+        });
+        assert!(
+            err.as_ref().is_some_and(|err| err.contains("index")),
+            "{err:?}"
+        );
         assert_eq!(state.change_count, 1);
         assert_eq!(state.changes.unstaged[0].path, "a.txt");
         Ok(())
@@ -5987,6 +6103,7 @@ mod tests {
         fs::write(repo_path.join("other.txt"), "x\n")?;
         let files = FilesSnapshot::load(repo_path, repository.git_files()).unwrap();
         assert!(state.reload_if_changed(files));
+        state.load_stale_diff();
         assert!(state.is_conflict_focused());
         assert_eq!(
             state.conflict().map(|c| c.item()),
@@ -6046,8 +6163,13 @@ mod tests {
         let looks = |state: &mut LocalChangesState, file: &str| {
             let area = Rect::new(0, 0, 120, 30);
             let mut buf = Buffer::empty(area);
-            LocalChangesPanel::new(crate::test_support::ui::test_ctx(), true)
-                .render(area, &mut buf, state);
+            render_local_changes(
+                &crate::test_support::ui::test_ctx(),
+                true,
+                area,
+                &mut buf,
+                state,
+            );
             let row =
                 |y: u16| -> String { (0..area.width).map(|x| buf[(x, y)].symbol()).collect() };
             // in a panel's row, `│` first, or in a title
@@ -6129,8 +6251,13 @@ mod tests {
         // drawn as panels, their text a column off the border
         let area = Rect::new(0, 0, 120, 30);
         let mut buf = Buffer::empty(area);
-        LocalChangesPanel::new(crate::test_support::ui::test_ctx(), true)
-            .render(area, &mut buf, &mut state);
+        render_local_changes(
+            &crate::test_support::ui::test_ctx(),
+            true,
+            area,
+            &mut buf,
+            &mut state,
+        );
         let rows: Vec<String> = (0..area.height)
             .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect())
             .collect();
@@ -6155,7 +6282,7 @@ mod tests {
         let custom: crate::keybind::KeyBind = toml::from_str("confirm = [\"z\"]").unwrap();
         Rc::get_mut(&mut ctx).unwrap().keybind = crate::keybind::KeyBind::new(Some(custom));
         let mut buf = Buffer::empty(area);
-        LocalChangesPanel::new(ctx, true).render(area, &mut buf, &mut state);
+        render_local_changes(&ctx, true, area, &mut buf, &mut state);
         let rebound = (0..area.height).map(|y| {
             (0..area.width)
                 .map(|x| buf[(x, y)].symbol())
@@ -6175,12 +6302,14 @@ mod tests {
         assert!(!state.keys().takes(UserEvent::Confirm));
         state.move_conflict_item(Direction::Down);
         state.select()?;
+        state.load_stale_diff();
         assert_eq!(
             state.take_external_request(),
             Some(ExternalRequest::MergeTool("a.txt".into()))
         );
         state.move_conflict_item(Direction::Down);
         state.select()?;
+        state.load_stale_diff();
         let toplevel = state.toplevel().to_path_buf();
         assert_eq!(
             state.take_external_request(),
@@ -6205,6 +6334,7 @@ mod tests {
         state.enter()?;
         state.move_conflict_item(Direction::Right);
         state.select()?;
+        state.load_stale_diff();
         assert_eq!(fs::read_to_string(repo_path.join("a.txt"))?, "feature\n");
         assert!(state.changes.unstaged.is_empty());
         assert!(state.conflict().is_none());
@@ -6230,12 +6360,19 @@ mod tests {
         // like lazygit, never staged with its markers: space on it opens the conflict panel
         select_row(&mut state, "a.txt");
         state.select()?;
+        state.load_stale_diff();
         assert!(state.is_conflict_focused());
         assert!(!staged(&state));
         assert!(state.back());
         // nor with the other files of a directory
         select_row(&mut state, ROOT_PATH);
-        assert!(state.select().is_err());
+        let (tx, told) = Sender::channel();
+        state.tx = tx;
+        state.select()?;
+        state.load_stale_diff();
+        assert!(told
+            .try_iter()
+            .any(|e| matches!(e, AppEvent::NotifyError(_))));
         assert!(!staged(&state));
         assert!(!state.changes.staged.iter().any(|f| f.path == "new.txt"));
 
@@ -6245,6 +6382,7 @@ mod tests {
         fs::write(repo_path.join("a.txt"), "resolved\n")?;
         let mut state = LocalChangesState::load(&repository);
         state.reload();
+        state.load_stale_diff();
         assert!(!staged(&state));
         // the conflict panel says so, offering to stage it rather than to keep a side, which would
         // undo the edit, nor the merge tool
@@ -6253,7 +6391,7 @@ mod tests {
         assert_eq!(state.conflict().unwrap().item(), ConflictItem::Stage);
         let area = Rect::new(0, 0, 120, 30);
         let mut buf = Buffer::empty(area);
-        LocalChangesPanel::new(test_ctx(), true).render(area, &mut buf, &mut state);
+        render_local_changes(&test_ctx(), true, area, &mut buf, &mut state);
         let text: Vec<String> = (0..area.height)
             .map(|y| crate::test_support::ui::row_text(&buf, y))
             .collect();
@@ -6272,6 +6410,7 @@ mod tests {
         assert_eq!(state.conflict().unwrap().item(), ConflictItem::Editor);
         state.move_conflict_item(Direction::Up);
         state.select()?;
+        state.load_stale_diff();
         assert!(staged(&state));
 
         // conflicted again, its panel on keeping a side: once resolved by hand, a reload doesn't keep
@@ -6279,14 +6418,17 @@ mod tests {
         git_stdout(repo_path, &["reset", "-q", "--", "a.txt"]);
         git_stdout(repo_path, &["checkout", "-q", "-m", "--", "a.txt"]);
         state.reload();
+        state.load_stale_diff();
         select_row(&mut state, "a.txt");
         state.enter()?;
         assert_eq!(state.conflict().unwrap().item(), ConflictItem::Existing);
         fs::write(repo_path.join("a.txt"), "resolved\n")?;
         state.reload();
+        state.load_stale_diff();
         assert!(state.is_conflict_focused());
         assert_eq!(state.conflict().unwrap().item(), ConflictItem::Stage);
         state.select()?;
+        state.load_stale_diff();
         assert!(staged(&state));
         assert_eq!(fs::read_to_string(repo_path.join("a.txt"))?, "resolved\n");
 
@@ -6297,6 +6439,7 @@ mod tests {
             git_stdout(repo_path, &["checkout", "-q", "-m", "--", "a.txt"]);
             fs::write(repo_path.join("a.txt"), "resolved\n").unwrap();
             state.reload();
+            state.load_stale_diff();
             assert!(!staged(state));
         };
         conflicted_again(&mut state);
@@ -6305,10 +6448,12 @@ mod tests {
         // space stages it, enter still goes into its panel
         assert_eq!(hints[..2], ["stage", "resolve"], "{hints:?}");
         state.select()?;
+        state.load_stale_diff();
         assert!(staged(&state) && !state.is_conflict_focused());
         conflicted_again(&mut state);
         select_row(&mut state, ROOT_PATH);
         state.select()?;
+        state.load_stale_diff();
         assert!(staged(&state));
         assert!(state.changes.staged.iter().any(|f| f.path == "new.txt"));
         Ok(())
@@ -6326,8 +6471,7 @@ mod tests {
 
         let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let ec = crate::event::EventController::without_terminal();
-        let mut state =
-            LocalChangesState::restore(&repository, test_ctx(), None, Some(ec.sender()));
+        let mut state = LocalChangesState::restore(&repository, test_ctx(), None, ec.sender());
         state.load_stale_diff();
         select_row(&mut state, "a.txt");
         state.toggle_visual();
@@ -6360,7 +6504,13 @@ mod tests {
         git_stdout(repo_path, &["merge", "feature"]);
         assert!(!git_stdout(repo_path, &["ls-files", "-u"]).is_empty());
         select_row(&mut state, ROOT_PATH);
-        assert!(state.select().is_err());
+        let (tx, told) = Sender::channel();
+        state.tx = tx;
+        state.select()?;
+        state.load_stale_diff();
+        assert!(told
+            .try_iter()
+            .any(|e| matches!(e, AppEvent::NotifyError(_))));
         assert!(!git_stdout(repo_path, &["ls-files", "-u"]).is_empty());
         Ok(())
     }
@@ -6474,8 +6624,7 @@ mod tests {
 
         let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let ec = crate::event::EventController::without_terminal();
-        let mut state =
-            LocalChangesState::restore(&repository, test_ctx(), None, Some(ec.sender()));
+        let mut state = LocalChangesState::restore(&repository, test_ctx(), None, ec.sender());
         let pos = state
             .rows()
             .iter()
@@ -6483,11 +6632,11 @@ mod tests {
             .unwrap();
         state.move_cursor(pos);
         // as drawing does, before it polls what loads
-        state.prepare_diff(Some(&ec.sender()));
+        state.prepare_diff();
         assert!(matches!(state.beside, Beside::ConflictLoading(..)));
         let area = Rect::new(0, 0, 120, 30);
         let mut buf = Buffer::empty(area);
-        LocalChangesPanel::new(test_ctx(), true).render(area, &mut buf, &mut state);
+        render_local_changes(&test_ctx(), true, area, &mut buf, &mut state);
         let rows: Vec<String> = (0..area.height)
             .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect())
             .collect();
@@ -6516,8 +6665,7 @@ mod tests {
 
         let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let ec = crate::event::EventController::without_terminal();
-        let mut state =
-            LocalChangesState::restore(&repository, test_ctx(), None, Some(ec.sender()));
+        let mut state = LocalChangesState::restore(&repository, test_ctx(), None, ec.sender());
         let select = |state: &mut LocalChangesState, path: &str| {
             let pos = state.rows().iter().position(|r| *r.path == *path).unwrap();
             state.move_cursor(pos);
@@ -6549,8 +6697,7 @@ mod tests {
 
         let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let ec = crate::event::EventController::without_terminal();
-        let mut state =
-            LocalChangesState::restore(&repository, test_ctx(), None, Some(ec.sender()));
+        let mut state = LocalChangesState::restore(&repository, test_ctx(), None, ec.sender());
         select_row(&mut state, "new.txt");
         state.select()?;
         assert!(state.files_loading.is_some());
@@ -6592,6 +6739,7 @@ mod tests {
         // keeping the deleting side removes the file
         state.enter()?;
         state.select()?;
+        state.load_stale_diff();
         assert!(!repo_path.join("a.txt").exists());
         assert!(state.changes.unstaged.is_empty());
         Ok(())

@@ -10,7 +10,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
-    widgets::{List, ListItem, StatefulWidget, Widget},
+    widgets::{List, ListItem, Widget},
     Frame,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -332,7 +332,7 @@ impl<'a> CommitListState<'a> {
     // the cursor is back, see `restore_visual`.
     pub fn restore_picks(&mut self, mut picked: Picks<CommitHash>) {
         self.cursor.cancel_visual();
-        let shown = &self.graph_image_manager.graph().commit_pos_map;
+        let shown = &self.graph_image_manager.graph().layout.positions;
         picked.retain(|hash| shown.contains_key(hash));
         self.picked = picked;
     }
@@ -451,14 +451,14 @@ impl<'a> CommitListState<'a> {
 
     // The merges the graph was laid out with folded.
     pub fn folded(&self) -> &FxHashSet<CommitHash> {
-        &self.graph_image_manager.graph().folded
+        &self.graph_image_manager.graph().layout.folded
     }
 
     // Folds the selected merge commit with left, unfolds it with right; None for other events
     // and commits.
     pub fn fold_event(&self, event: UserEvent) -> Option<AppEvent> {
         let commit = self.selected_commit_hash();
-        let merge = self.graph_image_manager.graph().merges.get(commit)?;
+        let merge = self.graph_image_manager.graph().layout.merges.get(commit)?;
         let fold = match (event, merge) {
             (UserEvent::NavigateLeft, Fold::Unfolded) => Fold::Folded,
             (UserEvent::NavigateRight, Fold::Folded) => Fold::Unfolded,
@@ -549,7 +549,7 @@ impl<'a> CommitListState<'a> {
     // The row of the commit, None when the graph doesn't show it.
     fn row_of(&self, commit_hash: &CommitHash) -> Option<usize> {
         let graph = self.graph_image_manager.graph();
-        graph.commit_pos_map.get(commit_hash).map(|&(_, row)| row)
+        graph.layout.positions.get(commit_hash).map(|&(_, row)| row)
     }
 
     // Typing the search, which takes every key.
@@ -759,7 +759,7 @@ impl<'a> CommitListState<'a> {
         };
         let before = narrowing.then(|| self.search_matches.clone());
         let repository = Arc::clone(self.repository);
-        let rows = Arc::clone(&self.graph().rows);
+        let rows = Arc::clone(&self.graph().layout.rows);
         let searched = query.clone().map(|query| (query, options));
         let work = move |cancel: &Cancel| {
             let all = repository.all_commits();
@@ -785,11 +785,6 @@ impl<'a> CommitListState<'a> {
     fn prepared_image(&self, commit: &Commit) -> &PreparedImage {
         self.graph_image_manager.prepared_image(&commit.commit_hash)
     }
-}
-
-pub struct CommitList<'a> {
-    ctx: Rc<AppContext>,
-    _marker: std::marker::PhantomData<&'a ()>,
 }
 
 // The rows of the commit list under the border of its panel.
@@ -821,7 +816,7 @@ pub fn render_commit_list_panel<'a>(
     f: &mut Frame,
     area: Rect,
     state: &mut CommitListState<'a>,
-    ctx: Rc<AppContext>,
+    ctx: &AppContext,
     focused: bool,
 ) {
     let theme = &ctx.color_theme;
@@ -842,7 +837,7 @@ pub fn render_commit_list_panel<'a>(
             ctx.layout.borrow_mut().record(close, at, RowMap::One);
         }
     }
-    f.render_stateful_widget(CommitList::new(ctx.clone()), inner, state);
+    render_commit_list(ctx, inner, f.buffer_mut(), state);
     let rows = RowMap::Rows {
         first: state.cursor.offset(),
         count: state.len(),
@@ -879,264 +874,246 @@ pub fn mark_commit_list_bar(
     }
 }
 
-impl<'a> CommitList<'a> {
-    pub fn new(ctx: Rc<AppContext>) -> Self {
-        Self {
-            ctx,
-            _marker: std::marker::PhantomData,
-        }
+// The commits in `area`, a column each for the graph with the subject, the name, hash and date.
+pub fn render_commit_list(
+    ctx: &AppContext,
+    area: Rect,
+    buf: &mut Buffer,
+    state: &mut CommitListState,
+) {
+    state.update_height(area.height as usize);
+
+    let list = &ctx.ui_config.list;
+    let [graph_subject, name, hash, date] = Layout::horizontal(calc_cell_widths(
+        area.width,
+        list.subject_min_width,
+        state.graph_area_cell_width(),
+        list.name_width,
+        list.date_width,
+    ))
+    .areas(area);
+    // asked once for the rows drawn, which every column shows
+    let shown = state.shown_infos();
+    render_graph(buf, graph_subject, state, &shown);
+    render_subject(ctx, buf, graph_subject, state, &shown);
+    render_name(ctx, buf, name, state, &shown);
+    render_hash(ctx, buf, hash, state, &shown);
+    render_date(ctx, buf, date, state, &shown);
+}
+
+// The color of the text of the commit on row `i`: `fg`, or dimmed when it is not on the current
+// branch; the selected one, being read, is all as bright as a subject.
+fn text_fg(
+    ctx: &AppContext,
+    state: &CommitListState,
+    i: usize,
+    commit_info: &CommitInfo,
+    fg: Color,
+) -> Color {
+    if state.cursor.row() == Some(i) {
+        ctx.color_theme.list_subject_fg
+    } else if commit_info.on_head {
+        fg
+    } else {
+        ctx.color_theme.list_dimmed_fg
     }
 }
 
-impl<'a> StatefulWidget for CommitList<'a> {
-    type State = CommitListState<'a>;
-
-    fn render(self, area: Rect, buf: &mut Buffer, state: &mut Self::State) {
-        state.update_height(area.height as usize);
-
-        let list = &self.ctx.ui_config.list;
-        let [graph_subject, name, hash, date] = Layout::horizontal(calc_cell_widths(
-            area.width,
-            list.subject_min_width,
-            state.graph_area_cell_width(),
-            list.name_width,
-            list.date_width,
-        ))
-        .areas(area);
-        // asked once for the rows drawn, which every column shows
-        let shown = state.shown_infos();
-        self.render_graph(buf, graph_subject, state, &shown);
-        self.render_subject(buf, graph_subject, state, &shown);
-        self.render_name(buf, name, state, &shown);
-        self.render_hash(buf, hash, state, &shown);
-        self.render_date(buf, date, state, &shown);
+fn render_graph(buf: &mut Buffer, area: Rect, state: &CommitListState, shown: &[CommitInfo]) {
+    if area.is_empty() {
+        return;
     }
+    shown.iter().enumerate().for_each(|(i, commit_info)| {
+        let y = area.top() + i as u16;
+        for (x, image_cell) in drawn_graph(state, commit_info, area).iter().enumerate() {
+            let cell = &mut buf[(area.left() + x as u16, y)];
+            cell.set_symbol(image_cell.symbol());
+            cell.set_style(image_cell.style());
+            cell.set_diff_option(image_cell.diff_option());
+        }
+    });
 }
 
-impl CommitList<'_> {
-    // The color of the text of the commit on row `i`: `fg`, or dimmed when it is not on the current
-    // branch; the selected one, being read, is all as bright as a subject.
-    fn text_fg(
-        &self,
-        state: &CommitListState,
-        i: usize,
-        commit_info: &CommitInfo,
-        fg: Color,
-    ) -> Color {
-        if state.cursor.row() == Some(i) {
-            self.ctx.color_theme.list_subject_fg
-        } else if commit_info.on_head {
-            fg
-        } else {
-            self.ctx.color_theme.list_dimmed_fg
-        }
+// In `area`, where the graph is drawn too, each row's subject right after the row's graph, like
+// `git log --graph`.
+fn render_subject(
+    ctx: &AppContext,
+    buf: &mut Buffer,
+    area: Rect,
+    state: &CommitListState,
+    shown: &[CommitInfo],
+) {
+    if area.is_empty() {
+        return;
     }
-
-    fn render_graph(
-        &self,
-        buf: &mut Buffer,
-        area: Rect,
-        state: &CommitListState,
-        shown: &[CommitInfo],
-    ) {
-        if area.is_empty() {
+    shown.iter().enumerate().for_each(|(i, commit_info)| {
+        let inset = drawn_graph(state, commit_info, area).len();
+        let row = Rect {
+            x: area.x.saturating_add(inset as u16),
+            y: area.y + i as u16,
+            width: area.width.saturating_sub(inset as u16),
+            height: 1,
+        };
+        let max_width = (row.width as usize).saturating_sub(2);
+        if max_width == 0 {
             return;
         }
-        shown.iter().enumerate().for_each(|(i, commit_info)| {
-            let y = area.top() + i as u16;
-            for (x, image_cell) in drawn_graph(state, commit_info, area).iter().enumerate() {
-                let cell = &mut buf[(area.left() + x as u16, y)];
-                cell.set_symbol(image_cell.symbol());
-                cell.set_style(image_cell.style());
-                cell.set_diff_option(image_cell.diff_option());
-            }
-        });
-    }
-
-    // In `area`, where the graph is drawn too, each row's subject right after the row's graph, like
-    // `git log --graph`.
-    fn render_subject(
-        &self,
-        buf: &mut Buffer,
-        area: Rect,
-        state: &CommitListState,
-        shown: &[CommitInfo],
-    ) {
-        if area.is_empty() {
-            return;
-        }
-        shown.iter().enumerate().for_each(|(i, commit_info)| {
-            let inset = drawn_graph(state, commit_info, area).len();
-            let row = Rect {
-                x: area.x.saturating_add(inset as u16),
-                y: area.y + i as u16,
-                width: area.width.saturating_sub(inset as u16),
-                height: 1,
-            };
-            let max_width = (row.width as usize).saturating_sub(2);
-            if max_width == 0 {
-                return;
-            }
-            let mut spans = refs_spans(
-                commit_info,
-                state.search_in(SearchTarget::Ref),
+        let mut spans = refs_spans(
+            commit_info,
+            state.search_in(SearchTarget::Ref),
+            state.search_options(),
+            &state.head,
+            &ctx.color_theme,
+        );
+        let ref_spans_width: usize = spans.iter().map(|s| s.width()).sum();
+        let max_width = max_width.saturating_sub(ref_spans_width);
+        let commit = commit_info.commit;
+        let subject_fg = text_fg(ctx, state, i, commit_info, ctx.color_theme.list_subject_fg);
+        if max_width > ELLIPSIS.len() {
+            spans.extend(highlighted_cut(
+                &commit.subject,
+                max_width,
+                Style::default().fg(subject_fg),
+                state.search_in(SearchTarget::Subject),
                 state.search_options(),
-                &state.head,
-                &self.ctx.color_theme,
-            );
-            let ref_spans_width: usize = spans.iter().map(|s| s.width()).sum();
-            let max_width = max_width.saturating_sub(ref_spans_width);
+                &ctx.color_theme,
+            ));
+        }
+        let item = to_commit_list_item(ctx, i, spans, state);
+        Widget::render(List::new([item]), row, buf);
+    });
+}
+
+fn render_name(
+    ctx: &AppContext,
+    buf: &mut Buffer,
+    area: Rect,
+    state: &CommitListState,
+    shown: &[CommitInfo],
+) {
+    let max_width = (area.width as usize).saturating_sub(2);
+    if area.is_empty() || max_width == 0 {
+        return;
+    }
+    let items: Vec<ListItem> = shown
+        .iter()
+        .enumerate()
+        .map(|(i, commit_info)| {
             let commit = commit_info.commit;
-            let subject_fg =
-                self.text_fg(state, i, commit_info, self.ctx.color_theme.list_subject_fg);
-            if max_width > ELLIPSIS.len() {
-                spans.extend(highlighted_cut(
-                    &commit.subject,
-                    max_width,
-                    Style::default().fg(subject_fg),
-                    state.search_in(SearchTarget::Subject),
-                    state.search_options(),
-                    &self.ctx.color_theme,
-                ));
+            let above = i.checked_sub(1).map(|i| &shown[i].commit.author_name);
+            // a run of the same is shown once, at its top, as the dates are; and on the
+            // selected row, being read, or where the search matches it
+            let searched = state.search_in(SearchTarget::Author).is_some_and(|query| {
+                name_matches(&commit.author_name, query, state.search_options())
+            });
+            let selected = state.cursor.row() == Some(i);
+            if above == Some(&commit.author_name) && !searched && !selected {
+                return to_commit_list_item(ctx, i, vec![], state);
             }
-            let item = self.to_commit_list_item(i, spans, state);
-            Widget::render(List::new([item]), row, buf);
-        });
-    }
+            let name_fg = text_fg(ctx, state, i, commit_info, ctx.color_theme.list_name_fg);
+            let spans = highlighted_cut(
+                &commit.author_name,
+                max_width,
+                Style::default().fg(name_fg),
+                state.search_in(SearchTarget::Author),
+                state.search_options(),
+                &ctx.color_theme,
+            );
+            to_commit_list_item(ctx, i, spans, state)
+        })
+        .collect();
+    Widget::render(List::new(items), area, buf);
+}
 
-    fn render_name(
-        &self,
-        buf: &mut Buffer,
-        area: Rect,
-        state: &CommitListState,
-        shown: &[CommitInfo],
-    ) {
-        let max_width = (area.width as usize).saturating_sub(2);
-        if area.is_empty() || max_width == 0 {
-            return;
-        }
-        let items: Vec<ListItem> = shown
-            .iter()
-            .enumerate()
-            .map(|(i, commit_info)| {
-                let commit = commit_info.commit;
-                let above = i.checked_sub(1).map(|i| &shown[i].commit.author_name);
-                // a run of the same is shown once, at its top, as the dates are; and on the
-                // selected row, being read, or where the search matches it
-                let searched = state.search_in(SearchTarget::Author).is_some_and(|query| {
-                    name_matches(&commit.author_name, query, state.search_options())
-                });
-                let selected = state.cursor.row() == Some(i);
-                if above == Some(&commit.author_name) && !searched && !selected {
-                    return self.to_commit_list_item(i, vec![], state);
-                }
-                let name_fg =
-                    self.text_fg(state, i, commit_info, self.ctx.color_theme.list_name_fg);
-                let spans = highlighted_cut(
-                    &commit.author_name,
-                    max_width,
-                    Style::default().fg(name_fg),
-                    state.search_in(SearchTarget::Author),
-                    state.search_options(),
-                    &self.ctx.color_theme,
-                );
-                self.to_commit_list_item(i, spans, state)
-            })
-            .collect();
-        Widget::render(List::new(items), area, buf);
+fn render_hash(
+    ctx: &AppContext,
+    buf: &mut Buffer,
+    area: Rect,
+    state: &CommitListState,
+    shown: &[CommitInfo],
+) {
+    if area.is_empty() {
+        return;
     }
+    let items: Vec<ListItem> = shown
+        .iter()
+        .enumerate()
+        .map(|(i, commit_info)| {
+            let hash_fg = text_fg(ctx, state, i, commit_info, ctx.color_theme.list_hash_fg);
+            // the short hash shown of the whole one searched, see `commit_matches`
+            let hash = &commit_info.commit.commit_hash;
+            let spans = highlighted_text(
+                hash.as_str(),
+                hash.as_short_hash().len(),
+                Style::default().fg(hash_fg),
+                state.search_in(SearchTarget::Hash),
+                state.search_options(),
+                &ctx.color_theme,
+            );
+            to_commit_list_item(ctx, i, spans, state)
+        })
+        .collect();
+    Widget::render(List::new(items), area, buf);
+}
 
-    fn render_hash(
-        &self,
-        buf: &mut Buffer,
-        area: Rect,
-        state: &CommitListState,
-        shown: &[CommitInfo],
-    ) {
-        if area.is_empty() {
-            return;
-        }
-        let items: Vec<ListItem> = shown
-            .iter()
-            .enumerate()
-            .map(|(i, commit_info)| {
-                let hash_fg =
-                    self.text_fg(state, i, commit_info, self.ctx.color_theme.list_hash_fg);
-                // the short hash shown of the whole one searched, see `commit_matches`
-                let hash = &commit_info.commit.commit_hash;
-                let spans = highlighted_text(
-                    hash.as_str(),
-                    hash.as_short_hash().len(),
-                    Style::default().fg(hash_fg),
-                    state.search_in(SearchTarget::Hash),
-                    state.search_options(),
-                    &self.ctx.color_theme,
-                );
-                self.to_commit_list_item(i, spans, state)
-            })
-            .collect();
-        Widget::render(List::new(items), area, buf);
+fn render_date(
+    ctx: &AppContext,
+    buf: &mut Buffer,
+    area: Rect,
+    state: &CommitListState,
+    shown: &[CommitInfo],
+) {
+    if area.is_empty() {
+        return;
     }
+    let dates: Vec<String> = shown
+        .iter()
+        .map(|info| format_date(ctx, &info.commit.author_date))
+        .collect();
+    let items: Vec<ListItem> = shown
+        .iter()
+        .enumerate()
+        .map(|(i, commit_info)| {
+            let above = i.checked_sub(1).map(|i| &dates[i]);
+            if above == Some(&dates[i]) && state.cursor.row() != Some(i) {
+                return to_commit_list_item(ctx, i, vec![], state);
+            }
+            let theme = &ctx.color_theme;
+            let date_fg = text_fg(ctx, state, i, commit_info, theme.list_date_fg);
+            to_commit_list_item(ctx, i, vec![dates[i].clone().fg(date_fg)], state)
+        })
+        .collect();
+    Widget::render(List::new(items), area, buf);
+}
 
-    fn render_date(
-        &self,
-        buf: &mut Buffer,
-        area: Rect,
-        state: &CommitListState,
-        shown: &[CommitInfo],
-    ) {
-        if area.is_empty() {
-            return;
-        }
-        let dates: Vec<String> = shown
-            .iter()
-            .map(|info| format_date(&self.ctx, &info.commit.author_date))
+fn to_commit_list_item<'a>(
+    ctx: &AppContext,
+    i: usize,
+    spans: Vec<Span<'a>>,
+    state: &CommitListState,
+) -> ListItem<'a> {
+    let mut spans = spans;
+    spans.insert(0, Span::raw(" "));
+    spans.push(Span::raw(" "));
+    let mut line = Line::from(spans);
+    let index = state.cursor.offset() + i;
+    let selected = index == state.cursor.selected();
+    let picked = state.is_picked(&state.rows()[index].commit_hash);
+    // while selecting, the cursor is picked like the rows it extends; after v stops it goes
+    // back to the selected color
+    if picked && (state.is_visual() || !selected) {
+        // spans keep their own colors over the line's, so each one takes the picked style
+        let picked = picked_style(&ctx.color_theme);
+        line.spans = line
+            .spans
+            .into_iter()
+            .map(|span| span.patch_style(picked))
             .collect();
-        let items: Vec<ListItem> = shown
-            .iter()
-            .enumerate()
-            .map(|(i, commit_info)| {
-                let above = i.checked_sub(1).map(|i| &dates[i]);
-                if above == Some(&dates[i]) && state.cursor.row() != Some(i) {
-                    return self.to_commit_list_item(i, vec![], state);
-                }
-                let theme = &self.ctx.color_theme;
-                let date_fg = self.text_fg(state, i, commit_info, theme.list_date_fg);
-                self.to_commit_list_item(i, vec![dates[i].clone().fg(date_fg)], state)
-            })
-            .collect();
-        Widget::render(List::new(items), area, buf);
+        line = line.patch_style(picked);
+    } else if selected {
+        line = line.patch_style(selected_style(&ctx.color_theme));
     }
-
-    fn to_commit_list_item<'a, 'b>(
-        &'b self,
-        i: usize,
-        spans: Vec<Span<'a>>,
-        state: &'b CommitListState,
-    ) -> ListItem<'a> {
-        let mut spans = spans;
-        spans.insert(0, Span::raw(" "));
-        spans.push(Span::raw(" "));
-        let mut line = Line::from(spans);
-        let index = state.cursor.offset() + i;
-        let selected = index == state.cursor.selected();
-        let picked = state.is_picked(&state.rows()[index].commit_hash);
-        // while selecting, the cursor is picked like the rows it extends; after v stops it goes
-        // back to the selected color
-        if picked && (state.is_visual() || !selected) {
-            // spans keep their own colors over the line's, so each one takes the picked style
-            let picked = picked_style(&self.ctx.color_theme);
-            line.spans = line
-                .spans
-                .into_iter()
-                .map(|span| span.patch_style(picked))
-                .collect();
-            line = line.patch_style(picked);
-        } else if selected {
-            line = line.patch_style(selected_style(&self.ctx.color_theme));
-        }
-        ListItem::new(line)
-    }
+    ListItem::new(line)
 }
 
 // Whether the search matches the commit, in what it looks in: its subject, author, whole hash (a
@@ -1523,7 +1500,9 @@ mod tests {
                     state.ensure_visible_graph_uploaded();
                     let mut terminal = Terminal::new(TestBackend::new(60, 6)).unwrap();
                     terminal
-                        .draw(|f| render_commit_list_panel(f, f.area(), state, test_ctx(), focused))
+                        .draw(|f| {
+                            render_commit_list_panel(f, f.area(), state, &test_ctx(), focused)
+                        })
                         .unwrap();
                     terminal.backend().buffer().clone()
                 };
@@ -1579,7 +1558,7 @@ mod tests {
                 state.ensure_visible_graph_uploaded();
                 let area = Rect::new(0, 0, 110, height);
                 let mut buf = Buffer::empty(area);
-                CommitList::new(test_ctx()).render(area, &mut buf, state);
+                render_commit_list(&test_ctx(), area, &mut buf, state);
                 let row = |y| {
                     let text = row_text(&buf, y);
                     let author = ["Ann", "Ben"].into_iter().find(|a| text.contains(a));
@@ -1618,34 +1597,14 @@ mod tests {
         ] {
             with_commit_list_state_and_protocol(&["first", "second"], image_protocol, |state| {
                 state.ensure_visible_graph_uploaded();
-                let ctx = Rc::new(AppContext {
-                    keybind: KeyBind::new(None),
-                    core_config: CoreConfig::default(),
-                    ui_config: UiConfig::default(),
-                    color_theme: ColorTheme::default(),
-                    image_protocol,
-                    graph: Default::default(),
-                    running_tasks: Default::default(),
-                    key_names: Default::default(),
-                    layout: Default::default(),
-                    wrap: Default::default(),
-                    diff_layout: Default::default(),
-                    diff_options: Default::default(),
-                    usage: Default::default(),
-                    state_dir: None,
-                    search_options: Default::default(),
-                    pasting: Default::default(),
-                    now: std::time::Instant::now,
-                });
-                let list = CommitList::new(ctx);
                 // Width 2 clips the image cells. Its escape sequence must not skip the next row.
                 for width in [2, 10] {
                     let area = Rect::new(0, 0, width, 2);
                     let mut before = Buffer::empty(area);
                     let shown = state.shown_infos();
-                    list.render_graph(&mut before, area, state, &shown);
+                    render_graph(&mut before, area, state, &shown);
                     let mut after = Buffer::empty(area);
-                    list.render_graph(&mut after, area, state, &shown);
+                    render_graph(&mut after, area, state, &shown);
                     assert!(before.diff(&after).is_empty());
 
                     after[(width - 1, 0)].set_symbol("x");
@@ -1725,7 +1684,7 @@ mod tests {
         });
         let area = Rect::new(0, 0, 60, 3);
         let mut buf = Buffer::empty(area);
-        CommitList::new(ctx).render(area, &mut buf, &mut state);
+        render_commit_list(&ctx, area, &mut buf, &mut state);
 
         let graph_widths: Vec<usize> = state
             .rows()
@@ -1824,7 +1783,7 @@ mod tests {
             state.update_height(3);
             state.ensure_visible_graph_uploaded();
             let mut before = Buffer::empty(area);
-            CommitList::new(ctx.clone()).render(area, &mut before, state);
+            render_commit_list(&ctx, area, &mut before, state);
             // where a subject starts, after the graph: its first letter
             let subject =
                 |buf: &Buffer, y, first| (0..area.width).find(|&x| buf[(x, y)].symbol() == first);
@@ -1835,7 +1794,7 @@ mod tests {
             state.toggle_visual();
             state.select_next();
             let mut after = Buffer::empty(area);
-            CommitList::new(ctx.clone()).render(area, &mut after, state);
+            render_commit_list(&ctx, area, &mut after, state);
 
             // the graph is unchanged, the text of the picked row is recolored
             assert_eq!(after[(0, 0)], before[(0, 0)]);
@@ -1848,7 +1807,7 @@ mod tests {
             // while selecting, the cursor row is picked too
             state.toggle_visual();
             let mut visual = Buffer::empty(area);
-            CommitList::new(ctx.clone()).render(area, &mut visual, state);
+            render_commit_list(&ctx, area, &mut visual, state);
             let x = subject(&visual, 1, "s").unwrap();
             assert_eq!(visual[(x, 1)].bg, ctx.color_theme.list_picked_bg);
         });

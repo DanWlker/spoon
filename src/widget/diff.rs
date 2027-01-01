@@ -689,16 +689,15 @@ pub struct Measuring {
     job: Job<WrapMap>,
 }
 
-// The map at `width`, `wrap` and `layout`, when `current` isn't it, see `WrapMap`: with `tx`, `map`
+// The map at `width`, `wrap` and `layout`, when `current` isn't it, see `WrapMap`: `map`
 // measures only the rows of the diff `near` the screen right away, so the screen shows wrapped at
 // once, and when there are more, `work` measures all of them on another thread (see `measuring`);
 // meanwhile, the screen moved past those rows, `map` measures those near it instead, so the rows
-// shown are always wrapped. Without `tx`, `map` measures all of them (`ALL_ROWS`). A diff and the
-// lines of a file are measured so.
+// shown are always wrapped. A diff and the lines of a file are measured so.
 pub fn rewrap<W: FnOnce(&Cancel) -> WrapMap + Send + 'static>(
     current: &WrapMap,
     measuring: &mut Option<Measuring>,
-    tx: Option<&Sender>,
+    tx: &Sender,
     (width, wrap, layout): (u16, bool, DiffLayout),
     near: NearScreen,
     map: impl FnOnce(Range<usize>) -> WrapMap,
@@ -724,12 +723,8 @@ pub fn rewrap<W: FnOnce(&Cancel) -> WrapMap + Send + 'static>(
             map(near.measured())
         }
         None => {
-            let map = map(if tx.is_some() {
-                near.measured()
-            } else {
-                ALL_ROWS
-            });
-            if let Some(tx) = tx.filter(|_| !map.is_measured()) {
+            let map = map(near.measured());
+            if !map.is_measured() {
                 // stopped once measuring for another width or diff, see `Job::read`
                 let job = Job::read(tx.clone(), work());
                 *measuring = Some(Measuring { width, layout, job });
@@ -802,11 +797,7 @@ pub fn matching_rows(diff: &ParsedDiff, query: &str, options: SearchOptions) -> 
             .collect();
         workers
             .into_iter()
-            .flat_map(|worker| {
-                worker
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            })
+            .flat_map(crate::background::joined)
             .collect()
     });
     found.sort_unstable_by_key(|(part, _)| *part);
@@ -1429,10 +1420,10 @@ impl ParsedDiff {
         // a file's name git quoted, see `new_path_start`
         if row.kind == DiffRowKind::File && self.raw[..row.text.start].ends_with("\"b/") {
             if let Some(name) = unquote(text) {
-                return shown(&name).into_owned().into();
+                return tabs_shown(&name).into_owned().into();
             }
         }
-        shown(text)
+        tabs_shown(text)
     }
 
     // The line the hunk of the header `row` starts at, in the new file; in the old one of a file
@@ -1538,11 +1529,7 @@ impl ParsedDiff {
     }
 }
 
-// `text` as shown, its tabs as four spaces.
-fn shown(text: &str) -> Cow<'_, str> {
-    tabs_shown(text)
-}
-
+#[cfg(test)]
 pub fn parse_diff(diff: &str) -> ParsedDiff {
     parse_diff_until(diff, &Cancel::default())
 }
@@ -1743,8 +1730,9 @@ fn pair_changes(
         let texts: Vec<OnceCell<Cow<str>>> = spans.iter().map(|_| OnceCell::new()).collect();
         let words: Vec<OnceCell<Words>> = spans.iter().map(|_| OnceCell::new()).collect();
         let line = |k: usize| {
-            words[k]
-                .get_or_init(|| Words::of(texts[k].get_or_init(|| shown(&diff[spans[k].clone()]))))
+            words[k].get_or_init(|| {
+                Words::of(texts[k].get_or_init(|| tabs_shown(&diff[spans[k].clone()])))
+            })
         };
         // the first added line not passed yet
         let mut next = 0;
@@ -1832,7 +1820,7 @@ fn common_text(old: &Words, new: &Words) -> usize {
 }
 
 // The bytes of the words of `old` and `new` that differ, by a diff of their words: the diff is
-// parsed on another thread, see `DiffPane::load_in_background`. None when the lines aren't
+// parsed on another thread, see `DiffPane::load`. None when the lines aren't
 // `alike`, or alike only in blanks, or too long to diff quickly.
 fn changed_ranges(old: &Words, new: &Words) -> Option<[Vec<Range<usize>>; 2]> {
     // shortcut: longer lines, like minified code, aren't marked, as diffing two of 100k words

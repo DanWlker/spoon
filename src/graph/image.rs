@@ -142,7 +142,7 @@ impl<'a> GraphImageManager<'a> {
         } = images;
         images.retain(|commit_hash, _| {
             let kept = cell_width_type == self.cell_width_type
-                && self.graph.commit_pos_map.contains_key(commit_hash);
+                && self.graph.layout.positions.contains_key(commit_hash);
             if !kept {
                 if let Some(image_id) = image_ids.remove(commit_hash) {
                     pending_uploads.extend(self.image_protocol.delete_image(image_id));
@@ -161,13 +161,7 @@ impl<'a> GraphImageManager<'a> {
     // Its images, left in the terminal for the next manager, see `with_images`.
     // The graph's maps of every commit are freed on another thread: 100k take the screen ~10ms.
     pub fn into_images(mut self) -> GraphImages {
-        let graph = &mut self.graph;
-        crate::background::drop_elsewhere((
-            std::mem::take(&mut graph.commit_pos_map),
-            std::mem::take(&mut graph.edges),
-            std::mem::take(&mut graph.merges),
-            std::mem::take(&mut graph.folded),
-        ));
+        crate::background::drop_elsewhere(std::mem::take(&mut self.graph.layout));
         let mut images = std::mem::take(&mut self.previous);
         images.extend(self.prepared_image_map.drain());
         GraphImages {
@@ -190,7 +184,7 @@ impl<'a> GraphImageManager<'a> {
     pub fn graph_cell_width(&self) -> u16 {
         let cells = self
             .cell_width_type
-            .cells(self.graph.max_pos_x.saturating_add(1));
+            .cells(self.graph.layout.max_pos_x.saturating_add(1));
         u16::try_from(cells).unwrap_or(u16::MAX)
     }
 
@@ -208,7 +202,7 @@ impl<'a> GraphImageManager<'a> {
         }
         let near =
             shown.start.saturating_sub(KEPT_IMAGES / 4)..shown.end.saturating_add(KEPT_IMAGES / 4);
-        let rows = &self.graph.commit_pos_map;
+        let rows = &self.graph.layout.positions;
         self.prepared_image_map
             .retain(|hash, _| rows.get(hash).is_some_and(|(_, y)| near.contains(y)));
     }
@@ -416,12 +410,12 @@ pub fn build_single_graph_row_image(
     image_width_mode: GraphImageWidthMode,
     commit_hash: &CommitHash,
 ) -> GraphRowImage {
-    let (pos_x, pos_y) = graph.commit_pos_map[commit_hash];
-    let edges = &graph.edges.at(pos_y);
+    let (pos_x, pos_y) = graph.layout.positions[commit_hash];
+    let edges = &graph.layout.edges.at(pos_y);
 
     let max_pos_x = match image_width_mode {
         GraphImageWidthMode::Compact => edges.iter().map(|e| e.pos_x).fold(pos_x, usize::max),
-        GraphImageWidthMode::Fixed => graph.max_pos_x,
+        GraphImageWidthMode::Fixed => graph.layout.max_pos_x,
     };
 
     let cell_count = max_pos_x + 1;
@@ -433,7 +427,7 @@ pub fn build_single_graph_row_image(
         image_params,
         drawing_pixels,
         graph_style,
-        graph.merges.get(commit_hash).copied(),
+        graph.layout.merges.get(commit_hash).copied(),
     )
 }
 

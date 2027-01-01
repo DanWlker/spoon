@@ -2253,12 +2253,12 @@ fn orphan_003() -> TestResult {
     // Every row has the same empty edge list, but its commit is in a different column.
     let repository = git::Repository::load(repo_path, git::SortCommit::Chronological, None)?;
     let graph = graph::calc_graph(&repository, None, &Default::default());
-    assert!((0..graph.edges.len()).all(|row| graph.edges.at(row).is_empty()));
+    assert!((0..graph.layout.edges.len()).all(|row| graph.layout.edges.at(row).is_empty()));
     assert_eq!(
         graph
             .commits
             .iter()
-            .map(|commit| graph.commit_pos_map[&commit.commit_hash].0)
+            .map(|commit| graph.layout.positions[&commit.commit_hash].0)
             .collect::<Vec<_>>(),
         vec![0, 1, 2]
     );
@@ -2485,7 +2485,7 @@ fn complex_002() -> TestResult {
     let graph = graph::calc_graph(&repository, None, &Default::default());
     let mut connections: FxHashMap<(graph::EdgeType, usize), FxHashSet<(usize, usize)>> =
         FxHashMap::default();
-    for edges in (0..graph.edges.len()).map(|row| graph.edges.at(row)) {
+    for edges in (0..graph.layout.edges.len()).map(|row| graph.layout.edges.at(row)) {
         for corner in &edges {
             let side_type = match corner.edge_type {
                 graph::EdgeType::RightTop | graph::EdgeType::RightBottom => graph::EdgeType::Right,
@@ -3447,7 +3447,7 @@ fn primary_branch_001() -> TestResult {
         .find(|c| c.subject == "feat3")
         .unwrap();
     assert_eq!(
-        normal_graph.commit_pos_map[&normal_feature_tip.commit_hash].0,
+        normal_graph.layout.positions[&normal_feature_tip.commit_hash].0,
         0
     );
 
@@ -3455,12 +3455,12 @@ fn primary_branch_001() -> TestResult {
         let repository = git::Repository::load(repo_path, sort, None)?;
         let graph = graph::calc_graph(&repository, Some("master"), &Default::default());
 
-        assert_eq!(graph.warning, None);
+        assert_eq!(graph.layout.warning, None);
 
         for subject in ["001", "002", "003"] {
             let commit = graph.commits.iter().find(|c| c.subject == subject).unwrap();
             assert_eq!(
-                graph.commit_pos_map[&commit.commit_hash].0, 0,
+                graph.layout.positions[&commit.commit_hash].0, 0,
                 "primary branch commit {subject} was not pinned to column 0"
             );
         }
@@ -3471,14 +3471,14 @@ fn primary_branch_001() -> TestResult {
             .find(|c| c.parent_commit_hashes.len() == 2)
             .unwrap();
         assert_eq!(
-            graph.commit_pos_map[&merge_commit.commit_hash].0, 0,
+            graph.layout.positions[&merge_commit.commit_hash].0, 0,
             "primary branch merge commit was not pinned to column 0"
         );
 
         for subject in ["feat1", "feat2", "feat2-2", "feat3"] {
             let commit = graph.commits.iter().find(|c| c.subject == subject).unwrap();
             assert!(
-                graph.commit_pos_map[&commit.commit_hash].0 >= 1,
+                graph.layout.positions[&commit.commit_hash].0 >= 1,
                 "feature commit {subject} was assigned to column 0"
             );
         }
@@ -3589,16 +3589,16 @@ fn primary_branch_merge_back() -> TestResult {
     let feat1 = graph.commits.iter().find(|c| c.subject == "feat1").unwrap();
 
     // Primary branch spine commits must all be on column 0
-    assert_eq!(graph.commit_pos_map[&m4.commit_hash].0, 0);
-    assert_eq!(graph.commit_pos_map[&merge_commit.commit_hash].0, 0);
-    assert_eq!(graph.commit_pos_map[&m3.commit_hash].0, 0);
-    assert_eq!(graph.commit_pos_map[&m2.commit_hash].0, 0);
-    assert_eq!(graph.commit_pos_map[&m1.commit_hash].0, 0);
+    assert_eq!(graph.layout.positions[&m4.commit_hash].0, 0);
+    assert_eq!(graph.layout.positions[&merge_commit.commit_hash].0, 0);
+    assert_eq!(graph.layout.positions[&m3.commit_hash].0, 0);
+    assert_eq!(graph.layout.positions[&m2.commit_hash].0, 0);
+    assert_eq!(graph.layout.positions[&m1.commit_hash].0, 0);
 
     // Feature branch commits must be placed in columns >= 1
-    assert!(graph.commit_pos_map[&feat3.commit_hash].0 >= 1);
-    assert!(graph.commit_pos_map[&feat2.commit_hash].0 >= 1);
-    assert!(graph.commit_pos_map[&feat1.commit_hash].0 >= 1);
+    assert!(graph.layout.positions[&feat3.commit_hash].0 >= 1);
+    assert!(graph.layout.positions[&feat2.commit_hash].0 >= 1);
+    assert!(graph.layout.positions[&feat1.commit_hash].0 >= 1);
 
     Ok(())
 }
@@ -3624,10 +3624,10 @@ fn primary_branch_fallback_unresolved_or_none() -> TestResult {
         graph::calc_graph(&repository, Some("nonexistent_branch"), &Default::default());
 
     // Unknown branch must fall back gracefully to the normal layout
-    assert_eq!(graph_none.commit_pos_map, graph_unknown.commit_pos_map);
-    assert_eq!(graph_none.warning, None);
+    assert_eq!(graph_none.layout.positions, graph_unknown.layout.positions);
+    assert_eq!(graph_none.layout.warning, None);
     assert_eq!(
-        graph_unknown.warning.as_deref(),
+        graph_unknown.layout.warning.as_deref(),
         Some("Primary branch 'nonexistent_branch' could not be resolved")
     );
 
@@ -3656,9 +3656,12 @@ fn primary_branch_max_count() -> TestResult {
     let repo_truncated = git::Repository::load(repo_path, git::SortCommit::Chronological, Some(2))?;
     let graph_truncated = graph::calc_graph(&repo_truncated, Some("master"), &Default::default());
     let graph_normal = graph::calc_graph(&repo_truncated, None, &Default::default());
-    assert_eq!(graph_truncated.commit_pos_map, graph_normal.commit_pos_map);
     assert_eq!(
-        graph_truncated.warning.as_deref(),
+        graph_truncated.layout.positions,
+        graph_normal.layout.positions
+    );
+    assert_eq!(
+        graph_truncated.layout.warning.as_deref(),
         Some("Primary branch 'master' tip is not included in the loaded commits")
     );
 
@@ -3676,8 +3679,8 @@ fn primary_branch_max_count() -> TestResult {
         .iter()
         .find(|c| c.subject == "002")
         .unwrap();
-    assert_eq!(graph_full.commit_pos_map[&feat3_full.commit_hash].0, 1);
-    assert_eq!(graph_full.commit_pos_map[&m2_full.commit_hash].0, 0);
+    assert_eq!(graph_full.layout.positions[&feat3_full.commit_hash].0, 1);
+    assert_eq!(graph_full.layout.positions[&m2_full.commit_hash].0, 0);
 
     // Case 3: max_count = 4 (feat3, feat2, feat1, 002 loaded; master tip 002 is included, older 001 truncated)
     // Pinning the visible part of the spine to column 0.
@@ -3693,8 +3696,8 @@ fn primary_branch_max_count() -> TestResult {
         .iter()
         .find(|c| c.subject == "002")
         .unwrap();
-    assert_eq!(graph_part.commit_pos_map[&feat3_part.commit_hash].0, 1);
-    assert_eq!(graph_part.commit_pos_map[&m2_part.commit_hash].0, 0);
+    assert_eq!(graph_part.layout.positions[&feat3_part.commit_hash].0, 1);
+    assert_eq!(graph_part.layout.positions[&m2_part.commit_hash].0, 0);
 
     Ok(())
 }
@@ -3724,6 +3727,7 @@ fn fold_merge_hides_what_it_brought_in() -> TestResult {
     let graph = graph::calc_graph(&repository, None, &Default::default());
     // the stash isn't a merge, its other parents aren't loaded
     let merges: Vec<_> = graph
+        .layout
         .merges
         .iter()
         .map(|(h, f)| ((*h).clone(), *f))
@@ -3736,7 +3740,7 @@ fn fold_merge_hides_what_it_brought_in() -> TestResult {
     // f1 and f2 go, though feat still points at f2; unfolding the merge shows f2 again
     let graph = graph::calc_graph(&repository, None, &folded);
     assert_eq!(subjects(&graph).len(), 4);
-    assert_eq!(graph.merges[merge], graph::Fold::Folded);
+    assert_eq!(graph.layout.merges[merge], graph::Fold::Folded);
     let feat = repository
         .all_refs()
         .into_iter()
@@ -3770,11 +3774,11 @@ fn fold_merge_hides_what_it_brought_in() -> TestResult {
         "{shown:?}"
     );
     // the merge is drawn as a commit on the line of its first parent
-    let (merge_x, _) = graph.commit_pos_map[merge];
+    let (merge_x, _) = graph.layout.positions[merge];
     assert!(graph
         .commits
         .iter()
-        .all(|c| graph.commit_pos_map[&c.commit_hash].0 == merge_x));
+        .all(|c| graph.layout.positions[&c.commit_hash].0 == merge_x));
     Ok(())
 }
 
@@ -4008,9 +4012,10 @@ fn merge_line_keeps_off_the_primary_column() -> TestResult {
         .iter()
         .position(|c| c.subject == "base")
         .unwrap();
-    assert_eq!(graph.commit_pos_map[&graph.commits[tip].commit_hash].0, 0);
+    assert_eq!(graph.layout.positions[&graph.commits[tip].commit_hash].0, 0);
     for row in 0..tip {
         let in_column_0: Vec<_> = graph
+            .layout
             .edges
             .at(row)
             .into_iter()

@@ -204,7 +204,10 @@ pub fn links(
         }
         // its upstream branch, else a branch of the same name
         LinkTarget::Branch(branch) => {
-            let (remotes, name) = match info.upstreams.get(branch) {
+            // not one on a local branch, whose remote is "." to git
+            let upstream = info.upstreams.get(branch);
+            let upstream = upstream.filter(|upstream| info.remotes.contains(&upstream.remote));
+            let (remotes, name) = match upstream {
                 Some(upstream) => (vec![upstream.remote.clone()], upstream.branch.clone()),
                 None => (remotes_of(None)?, branch.clone()),
             };
@@ -437,6 +440,26 @@ mod tests {
         assert_eq!(refused(remote_branch), "nowhere/main is on no remote");
         let remote = LinkTarget::Remote("ghost".into());
         assert_eq!(refused(remote), "The remote ghost has no URL");
+    }
+
+    // A branch following a local one, whose remote is "." to git, links like one without an
+    // upstream: it said "The remote . has no URL".
+    #[test]
+    fn test_links_of_a_branch_following_a_local_one() {
+        use crate::git::SortCommit;
+        use crate::test_support::git::{git, GitRepository};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let repo = GitRepository::new(path);
+        repo.init();
+        repo.commit("init", "2024-01-01");
+        git(path, &["remote", "add", "origin", "https://github.com/o/r"]);
+        git(path, &["branch", "-q", "--track", "feat", "master"]);
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
+        let target = LinkTarget::Branch("feat".into());
+        let made = links(&repository, &FxHashMap::default(), &target).unwrap();
+        assert_eq!(made[0].url, "https://github.com/o/r/tree/feat");
     }
 
     #[test]

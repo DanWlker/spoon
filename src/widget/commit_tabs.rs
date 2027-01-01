@@ -19,7 +19,7 @@ use crate::{
     event::Sender,
     git::{ChangedGitlinks, Commit, CommitHash, DiffWork, FileChange, PatchDirection, Repository},
     keybind::UserEvent,
-    layout::{fit_size, Edge, Panel, RowMap, Target},
+    layout::{fit_size, Edge, Panel, Target},
     pointer::OnPicks,
     search::{SearchOptions, SearchOutcome},
     widget::style::{
@@ -165,8 +165,18 @@ impl CommitFiles {
     }
 }
 
+// The commits of the selected submodule, beside the files.
+#[derive(Debug)]
+struct BesideSubmodule<'a> {
+    panel: SubmodulePanel<'a>,
+    // the keys move through them, else through the files
+    focused: bool,
+}
+
 #[derive(Debug)]
 pub struct CommitChangesState<'a> {
+    // the app's, to load what shows beside the files on another thread
+    tx: Sender,
     repository: &'a Repository,
     ctx: Rc<AppContext>,
     commit_hash: CommitHash,
@@ -180,7 +190,7 @@ pub struct CommitChangesState<'a> {
     // the diff of the selected file, loaded lazily, only while the tab is shown
     pub pane: DiffPane,
     // the selected submodule's commits, shown instead of its gitlink diff
-    submodule: Option<SubmodulePanel<'a>>,
+    submodule: Option<BesideSubmodule<'a>>,
     // paths that are gitlinks in the commit or its base, so one-file views don't take one for a
     // file, and the submodule panel shows the commits between; loaded with the files, see
     // `Repository::changes_work`
@@ -281,13 +291,14 @@ impl<'a> CommitChangesState<'a> {
     ) -> Self {
         let changes = repository.changes_work(None, &commit_hash)(&Cancel::default());
         let files = CommitFiles::of(&changes.changes, &changes.gitlinks, view);
-        Self::with_files(repository, ctx, None, commit_hash, files)
+        Self::with_files(repository, ctx, Sender::unheard(), None, commit_hash, files)
     }
 
     // The changes from `base` to the commit, of its `files` as loaded, see `CommitFiles`.
     pub fn with_files(
         repository: &'a Repository,
         ctx: Rc<AppContext>,
+        tx: Sender,
         base: Option<CommitHash>,
         commit_hash: CommitHash,
         files: CommitFiles,
@@ -305,7 +316,8 @@ impl<'a> CommitChangesState<'a> {
             files,
             tree,
             picked: TreeSelection::default(),
-            pane: DiffPane::default(),
+            pane: DiffPane::new(tx.clone()),
+            tx,
             submodule: None,
             gitlinks,
             counts: LineCounts::default(),
@@ -314,27 +326,21 @@ impl<'a> CommitChangesState<'a> {
 
     // Shows the diff again, the same file around the changes as the settings say, loading on
     // another thread, the one before drawn meanwhile; selected again once loaded.
-    pub fn reload_diff(&mut self, tx: &Sender) {
+    pub fn reload_diff(&mut self) {
         let selection = self.pane.selection();
         self.pane.outdate();
-        self.submodule = None;
-        self.ensure_loaded_in_background(tx);
+        self.ensure_loaded_in_background();
         self.pane.restore(selection);
     }
 
     // Loads the diff of the selected row, or waits for the one loading in the background: before a
     // key acts on it.
     pub fn ensure_loaded(&mut self) {
+        self.start_loading();
         if let Some(submodule) = &mut self.submodule {
-            submodule.wait(&self.ctx);
+            submodule.panel.wait(&self.ctx);
         }
-        if self.pane.loading_since().is_some() {
-            self.pane.wait_loading();
-            return;
-        }
-        if let Some(work) = self.diff_work(None) {
-            self.pane.load(work, self.repository);
-        }
+        self.pane.wait_loading();
     }
 
     #[cfg(test)]
@@ -347,42 +353,39 @@ impl<'a> CommitChangesState<'a> {
         let submodule = self
             .submodule
             .as_ref()
-            .and_then(SubmodulePanel::loading_since);
+            .and_then(|submodule| submodule.panel.loading_since());
         self.pane.loading_since().into_iter().chain(submodule).min()
     }
 
     // Before drawing: starts loading the diff of the selected row on another thread, the screen
     // keeping up with the keys meanwhile, or shows it once loaded.
-    pub fn ensure_loaded_in_background(&mut self, tx: &Sender) {
+    pub fn ensure_loaded_in_background(&mut self) {
         let whitespace = self.ctx.diff_options.get().whitespace;
-        self.counts.load_in_background(tx, whitespace, || {
+        self.counts.load_in_background(&self.tx, whitespace, || {
             let (base, commit) = (self.base.as_ref(), &self.commit_hash);
             self.repository
                 .commit_line_counts_work(base, commit, whitespace)
         });
         if let Some(submodule) = &mut self.submodule {
-            submodule.poll(&self.ctx);
+            submodule.panel.poll(&self.ctx);
         }
-        if self.pane.poll_loading() || self.pane.loading_since().is_some() {
-            return;
-        }
-        if let Some(work) = self.diff_work(Some(tx)) {
-            self.pane
-                .load_in_background(tx.clone(), self.repository.converted_paths(), work);
-        }
+        self.pane.poll_loading();
+        self.start_loading();
     }
 
-    // The work loading the diff of the selected row, None when it is loaded or a submodule shows
-    // its commits instead, loading them with `tx` on another thread, see `SubmodulePanel::between`.
-    fn diff_work(&mut self, tx: Option<&Sender>) -> Option<DiffWork> {
-        if self.pane.diff().is_some() || self.submodule.is_some() {
-            return None;
+    // Starts loading what shows beside the files for the selected row on another thread, its diff
+    // or a submodule's commits, unless it is loaded or loading.
+    fn start_loading(&mut self) {
+        let shown = self.pane.diff().is_some() || self.submodule.is_some();
+        if shown || self.pane.loading_since().is_some() {
+            return;
         }
         // a submodule shows its own commits instead of the gitlink diff
-        if let Some(submodule) = self.load_submodule(tx) {
-            self.submodule = Some(submodule);
+        if let Some(panel) = self.load_submodule() {
+            let focused = false;
+            self.submodule = Some(BesideSubmodule { panel, focused });
             self.pane.set_diff(None);
-            return None;
+            return;
         }
         let work = match self.tree.selected() {
             Some(row) => {
@@ -413,12 +416,12 @@ impl<'a> CommitChangesState<'a> {
             }
             None => DiffWork::empty(),
         };
-        Some(work)
+        self.pane.load(self.repository.converted_paths(), work);
     }
 
     // The submodule of the selected file, between the gitlink of the base (or the parent) and the
     // commit's, when both have one. None for a directory or a plain file.
-    fn load_submodule(&self, tx: Option<&Sender>) -> Option<SubmodulePanel<'a>> {
+    fn load_submodule(&self) -> Option<SubmodulePanel<'a>> {
         let row = self.tree.selected()?;
         if row.is_dir() {
             return None;
@@ -432,12 +435,11 @@ impl<'a> CommitChangesState<'a> {
         let from = self.gitlinks.base.get(path)?;
         Some(SubmodulePanel::between(
             self.repository,
-            &self.ctx,
             path,
             from,
             Some(to),
             None,
-            tx,
+            &self.tx,
         ))
     }
 
@@ -458,10 +460,46 @@ impl<'a> CommitChangesState<'a> {
 
     // Selects the file at `row` the mouse points at, out of the diff, see `OnPicks`.
     pub fn point(&mut self, row: Option<usize>, picks: OnPicks) {
-        self.pane.leave();
+        self.leave();
         self.picked.prepare_point(&mut self.tree, row, picks);
         if let Some(row) = row {
             self.update_tree(|tree| tree.select_index(row));
+        }
+    }
+
+    // Whether a submodule's commits show beside the files, in place of a diff.
+    pub fn shows_submodule(&self) -> bool {
+        self.submodule.is_some()
+    }
+
+    pub fn is_submodule_focused(&self) -> bool {
+        self.submodule.as_ref().is_some_and(|s| s.focused)
+    }
+
+    // Goes into what shows beside the files, the submodule's commits or the diff, see
+    // `DiffPane::enter`.
+    pub fn enter(&mut self) -> bool {
+        match &mut self.submodule {
+            Some(submodule) => {
+                submodule.focused = true;
+                true
+            }
+            None => self.pane.enter(),
+        }
+    }
+
+    // Moves the focus to the files, from what shows beside them.
+    pub fn leave(&mut self) {
+        self.pane.leave();
+        if let Some(submodule) = &mut self.submodule {
+            submodule.focused = false;
+        }
+    }
+
+    // Moves through the submodule's commits by every key scrolling them.
+    pub fn navigate_submodule(&mut self, event: UserEvent) {
+        if let Some(submodule) = &mut self.submodule {
+            submodule.panel.navigate(event);
         }
     }
 
@@ -498,20 +536,20 @@ impl<'a> CommitChangesState<'a> {
     // The submodule panel's graph images, drawn beside the file tree, see `CommitListState`.
     pub fn prepare_submodule_uploads(&mut self) {
         if let Some(submodule) = &mut self.submodule {
-            submodule.ensure_visible_graph_uploaded();
+            submodule.panel.ensure_visible_graph_uploaded();
         }
     }
 
     pub fn drain_submodule_uploads(&mut self) -> Vec<String> {
         self.submodule
             .as_mut()
-            .map_or_else(Vec::new, SubmodulePanel::drain_pending_graph_uploads)
+            .map_or_else(Vec::new, |s| s.panel.drain_pending_graph_uploads())
     }
 
     // The height the submodule's commits are drawn in, set before their graph images are prepared.
     pub fn set_submodule_height(&mut self, height: usize) {
         if let Some(submodule) = &mut self.submodule {
-            submodule.set_list_height(height);
+            submodule.panel.set_list_height(height);
         }
     }
 }
@@ -556,6 +594,8 @@ impl FileContent {
 
 #[derive(Debug)]
 pub struct CommitFilesState<'a> {
+    // the app's, to load the files and the preview on another thread
+    tx: Sender,
     repository: &'a Repository,
     commit_hash: CommitHash,
     // the first parent of the commit and the changes from it, to work out the files of the
@@ -565,9 +605,8 @@ pub struct CommitFilesState<'a> {
     // the files of the commit once listed, or worked out
     paths: Option<BTreeSet<String>>,
     // the gitlinks of the commit, which are not files to preview or act on: listed with its
-    // paths, else stepped along with them, see `set_commit`
-    gitlinks: FxHashSet<String>,
-    gitlinks_for: Option<CommitHash>,
+    // paths, else stepped along with them, see `set_commit`; None until known
+    gitlinks: Option<FxHashSet<String>>,
     // the gitlinks among the paths the commit changed, to step to its parent with, see
     // `Repository::changes_work`
     changed_gitlinks: ChangedGitlinks,
@@ -708,7 +747,7 @@ impl<'a> CommitFilesState<'a> {
     }
 
     fn is_gitlink(&self, path: &str) -> bool {
-        self.gitlinks_for.as_ref() == Some(&self.commit_hash) && self.gitlinks.contains(path)
+        (self.gitlinks.as_ref()).is_some_and(|gitlinks| gitlinks.contains(path))
     }
 
     // The entries to act on: the picked files and directories, or the selected row.
@@ -773,15 +812,14 @@ impl<'a> CommitFilesState<'a> {
 
     // `view` is how the files show, as a tree or a list. The changes of the commit come with its
     // gitlinks once loaded, see `set_commit`.
-    pub fn new(repository: &'a Repository, commit: &Commit, view: TreeView) -> Self {
+    pub fn new(repository: &'a Repository, commit: &Commit, view: TreeView, tx: Sender) -> Self {
         Self {
             repository,
             commit_hash: commit.commit_hash.clone(),
             first_parent: commit.parent_commit_hashes.first().cloned(),
             changes: Arc::default(),
             paths: None,
-            gitlinks: FxHashSet::default(),
-            gitlinks_for: None,
+            gitlinks: None,
             changed_gitlinks: ChangedGitlinks::default(),
             tree_loading: None,
             // collapsed by default, a whole repository is too much to show at once
@@ -795,7 +833,8 @@ impl<'a> CommitFilesState<'a> {
             preview: None,
             shown_before: None,
             enter_loaded: false,
-            text: FileText::default(),
+            text: FileText::new(tx.clone()),
+            tx,
         }
     }
 
@@ -819,15 +858,14 @@ impl<'a> CommitFilesState<'a> {
         } else {
             None
         };
-        let known = self.gitlinks_for.as_ref() == Some(&self.commit_hash);
-        let same_paths = match (self.paths.take(), step) {
-            (Some(mut paths), Some((changes, direction))) if known => {
+        let same_paths = match (self.paths.take(), self.gitlinks.take(), step) {
+            (Some(mut paths), Some(mut known), Some((changes, direction))) => {
                 let changed = apply_changes(&mut paths, changes, direction);
                 self.paths = Some(paths);
                 // only the changed paths can have become or stopped being gitlinks: those of the
                 // commit stepped to among them were found with its changes, or, stepping back to
                 // the parent, with those of the commit stepped from; with none before, none goes
-                if !self.gitlinks.is_empty() {
+                if !known.is_empty() {
                     let touched: FxHashSet<&str> = changes
                         .iter()
                         .flat_map(|change| {
@@ -838,15 +876,14 @@ impl<'a> CommitFilesState<'a> {
                             std::iter::once(change.path()).chain(from)
                         })
                         .collect();
-                    self.gitlinks
-                        .retain(|path| !touched.contains(path.as_str()));
+                    known.retain(|path| !touched.contains(path.as_str()));
                 }
                 let stepped = match direction {
                     PatchDirection::Forward => &gitlinks.commit,
                     PatchDirection::Reverse => &self.changed_gitlinks.base,
                 };
-                self.gitlinks.extend(stepped.keys().cloned());
-                self.gitlinks_for = Some(hash.clone());
+                known.extend(stepped.keys().cloned());
+                self.gitlinks = Some(known);
                 !changed
             }
             _ => false,
@@ -908,9 +945,8 @@ impl<'a> CommitFilesState<'a> {
     // Shows the files listed, keeping the directories expanded before.
     fn show_listed(&mut self, listed: ListedFiles) {
         self.paths = Some(listed.paths);
-        if let Some(gitlinks) = listed.gitlinks {
-            self.gitlinks = gitlinks;
-            self.gitlinks_for = Some(self.commit_hash.clone());
+        if listed.gitlinks.is_some() {
+            self.gitlinks = listed.gitlinks;
         }
         if let FilesTree::Waiting(before) = &self.tree {
             self.tree = FilesTree::Loaded(before.with_tree(listed.tree));
@@ -926,13 +962,12 @@ impl<'a> CommitFilesState<'a> {
 
     // Before drawing: starts loading the files, then the preview of the selected one, on another
     // thread, the screen keeping up with the keys meanwhile, or shows them once loaded.
-    pub fn ensure_loaded_in_background(&mut self, tx: &Sender) {
-        self.text.measure_in_background(tx);
+    pub fn ensure_loaded_in_background(&mut self) {
         if self.tree.loaded().is_none() {
             if self.tree_loading.is_none() {
                 let work = self.listed_work();
                 // stopped once replaced or dropped, see `Job::read`
-                self.tree_loading = Some(Job::read(tx.clone(), work));
+                self.tree_loading = Some(Job::read(self.tx.clone(), work));
             }
             let Some(listed) = self.tree_loading.as_ref().and_then(Job::try_take) else {
                 return;
@@ -948,7 +983,7 @@ impl<'a> CommitFilesState<'a> {
             None => {
                 if let Some(work) = self.preview_work() {
                     // stopped once moved past, see `Job::read`
-                    let job = Job::read(tx.clone(), work);
+                    let job = Job::read(self.tx.clone(), work);
                     self.preview = Some(FilePreview::Loading(job));
                 }
             }
@@ -1188,36 +1223,88 @@ fn apply_changes(
     changed
 }
 
-// The changes or the files tab of the details: a file tree beside the diff or the preview.
-pub struct CommitTab {
-    ctx: Rc<AppContext>,
-    // highlighted in the diff or the preview
-    pane_search: Option<String>,
-    // the panel has the focus, its border the accent's color
+// The changes tab of the details: a file tree beside the diff, where `pane_search` is highlighted.
+// The panel has the focus with `focused`, its border the accent's color.
+pub fn render_changes_tab(
+    ctx: &AppContext,
+    pane_search: Option<&str>,
     focused: bool,
-}
+    area: Rect,
+    buf: &mut Buffer,
+    state: &mut CommitChangesState,
+) {
+    let [tree_area, diff_area] = split_tree_and_side(ctx, area, buf);
 
-impl CommitTab {
-    pub fn new(ctx: Rc<AppContext>, pane_search: Option<&str>, focused: bool) -> Self {
-        Self {
-            ctx,
-            pane_search: pane_search.map(String::from),
-            focused,
-        }
+    let empty = if state.files.is_empty() {
+        "No changes"
+    } else {
+        "No matches"
+    };
+    // the panel's focus on the tree, not on the diff or the submodule beside it
+    let tree_focused = focused && !state.pane.is_focused() && !state.is_submodule_focused();
+    let cursor = if tree_focused {
+        TreeCursor::Bright
+    } else {
+        TreeCursor::Dim
+    };
+    let offset = render_tree(
+        buf,
+        tree_area,
+        Target::DetailFiles,
+        &state.tree,
+        |i| Some(state.files[i].symbol),
+        |path| state.picked.contains(path),
+        cursor,
+        empty,
+        None,
+        Some(&state.counts),
+        ctx,
+    );
+    render_tree_scrollbar(ctx, buf, tree_area, &state.tree, offset, tree_focused);
+
+    let scrollbar = Rect::new(diff_area.right(), diff_area.y, 1, diff_area.height);
+    // a submodule shows its own commits, with the graph, instead of the gitlink diff
+    if let Some(submodule) = state.submodule.as_mut() {
+        let focused = focused && submodule.focused;
+        submodule
+            .panel
+            .render_bare(ctx, diff_area, scrollbar, buf, focused);
+        return;
     }
 
-    pub fn render_changes(self, area: Rect, buf: &mut Buffer, state: &mut CommitChangesState) {
-        let theme = &self.ctx.color_theme;
-        let [tree_area, diff_area] = split_tree_and_side(&self.ctx, area, buf);
+    // lit with the focus on it, not on the tree beside it, like every panel
+    let pane_focused = focused && state.pane.is_focused();
+    state.pane.render(
+        diff_area,
+        Target::DetailPane,
+        scrollbar,
+        buf,
+        ctx,
+        pane_focused,
+        pane_search,
+    );
+}
 
-        let empty = if state.files.is_empty() {
-            "No changes"
-        } else {
-            "No matches"
+// The files tab of the details: a file tree beside the preview, see `render_changes_tab`.
+pub fn render_files_tab(
+    ctx: &AppContext,
+    pane_search: Option<&str>,
+    focused: bool,
+    area: Rect,
+    buf: &mut Buffer,
+    state: &mut CommitFilesState,
+) {
+    let theme = &ctx.color_theme;
+    let [tree_area, preview_area] = split_tree_and_side(ctx, area, buf);
+
+    if let Some(tree) = state.tree.loaded() {
+        let focused = focused && !state.is_preview_focused();
+        // an empty root commit has none, else the filter hides them
+        let empty = match tree.filter() {
+            Some(_) => "No matches",
+            None => "No files",
         };
-        // the panel's focus on the tree, not on the diff beside it
-        let tree_focused = self.focused && !state.pane.is_focused();
-        let cursor = if tree_focused {
+        let cursor = if focused {
             TreeCursor::Bright
         } else {
             TreeCursor::Dim
@@ -1226,110 +1313,45 @@ impl CommitTab {
             buf,
             tree_area,
             Target::DetailFiles,
-            &state.tree,
-            |i| Some(state.files[i].symbol),
+            tree,
+            |_| None,
             |path| state.picked.contains(path),
             cursor,
             empty,
             None,
-            Some(&state.counts),
-            &self.ctx,
+            None,
+            ctx,
         );
-        let thumb = render_tree_scrollbar(buf, tree_area, &state.tree, offset, tree_focused, theme);
-        self.ctx
-            .layout
-            .borrow_mut()
-            .record_thumb(Target::DetailFiles, thumb);
+        render_tree_scrollbar(ctx, buf, tree_area, tree, offset, focused);
+    }
 
-        let scrollbar = Rect::new(diff_area.right(), diff_area.y, 1, diff_area.height);
-        // a submodule shows its own commits, with the graph, instead of the gitlink diff
-        if let Some(submodule) = state.submodule.as_mut() {
-            submodule.render_bare(&self.ctx, diff_area, scrollbar, buf, self.focused);
+    let dim = |text: String| vec![placeholder(text, theme)];
+    // while the next preview loads, the one before without its cursor
+    let loading = matches!(state.preview, Some(FilePreview::Loading(_)));
+    let preview = match loading {
+        true => &state.shown_before,
+        false => &state.preview,
+    };
+    let lines = match preview {
+        Some(FilePreview::Text(cursor)) => {
+            let cursor = if loading { LineCursor::Hidden } else { *cursor };
+            state.text.render(
+                preview_area,
+                Target::DetailPane,
+                buf,
+                ctx,
+                focused && state.is_preview_focused(),
+                cursor,
+                pane_search,
+            );
             return;
         }
-
-        let search = self.pane_search.as_deref();
-        // lit with the focus on it, not on the tree beside it, like every panel
-        let pane_focused = self.focused && state.pane.is_focused();
-        state.pane.render(
-            diff_area,
-            Target::DetailPane,
-            scrollbar,
-            buf,
-            &self.ctx,
-            pane_focused,
-            search,
-        );
-    }
-
-    pub fn render_files(self, area: Rect, buf: &mut Buffer, state: &mut CommitFilesState) {
-        let theme = &self.ctx.color_theme;
-        let [tree_area, preview_area] = split_tree_and_side(&self.ctx, area, buf);
-
-        if let Some(tree) = state.tree.loaded() {
-            let focused = self.focused && !state.is_preview_focused();
-            // an empty root commit has none, else the filter hides them
-            let empty = match tree.filter() {
-                Some(_) => "No matches",
-                None => "No files",
-            };
-            let cursor = if focused {
-                TreeCursor::Bright
-            } else {
-                TreeCursor::Dim
-            };
-            let offset = render_tree(
-                buf,
-                tree_area,
-                Target::DetailFiles,
-                tree,
-                |_| None,
-                |path| state.picked.contains(path),
-                cursor,
-                empty,
-                None,
-                None,
-                &self.ctx,
-            );
-            let thumb = render_tree_scrollbar(buf, tree_area, tree, offset, focused, theme);
-            self.ctx
-                .layout
-                .borrow_mut()
-                .record_thumb(Target::DetailFiles, thumb);
-        }
-
-        let dim = |text: String| vec![placeholder(text, theme)];
-        // while the next preview loads, the one before without its cursor
-        let loading = matches!(state.preview, Some(FilePreview::Loading(_)));
-        let preview = match loading {
-            true => &state.shown_before,
-            false => &state.preview,
-        };
-        let lines = match preview {
-            Some(FilePreview::Text(cursor)) => {
-                let search = self.pane_search.as_deref();
-                let ctx = &self.ctx;
-                let cursor = if loading { LineCursor::Hidden } else { *cursor };
-                state.text.render(
-                    preview_area,
-                    Target::DetailPane,
-                    buf,
-                    ctx,
-                    self.focused && state.is_preview_focused(),
-                    cursor,
-                    search,
-                );
-                return;
-            }
-            Some(FilePreview::Binary) => dim("Binary file".into()),
-            Some(FilePreview::Submodule) => {
-                dim("Submodule, its commits are on the Changes tab".into())
-            }
-            Some(FilePreview::Error(err)) => dim(err.clone()),
-            Some(FilePreview::Directory | FilePreview::Loading(_)) | None => Vec::new(),
-        };
-        Paragraph::new(lines).render(preview_area, buf);
-    }
+        Some(FilePreview::Binary) => dim("Binary file".into()),
+        Some(FilePreview::Submodule) => dim("Submodule, its commits are on the Changes tab".into()),
+        Some(FilePreview::Error(err)) => dim(err.clone()),
+        Some(FilePreview::Directory | FilePreview::Loading(_)) | None => Vec::new(),
+    };
+    Paragraph::new(lines).render(preview_area, buf);
 }
 
 // Where the tree and the side beside it are drawn, before either has the room of its border.
@@ -1385,16 +1407,20 @@ fn split_tree_and_side(ctx: &AppContext, inner: Rect, buf: &mut Buffer) -> [Rect
 
 // The scrollbar of a tree beside a diff or a preview, on the divider past its padding.
 fn render_tree_scrollbar(
+    ctx: &AppContext,
     buf: &mut Buffer,
     area: Rect,
     tree: &FileTreeState,
     offset: usize,
     focused: bool,
-    theme: &ColorTheme,
-) -> Option<(Rect, RowMap)> {
+) {
     let divider = Rect::new(area.right() + 1, area.y, 1, area.height);
     // the accent's while the tree has the focus, like the other panels' scrollbars
-    render_scrollbar(buf, divider, tree.rows().len(), offset, focused, theme)
+    let (total, theme) = (tree.rows().len(), &ctx.color_theme);
+    let thumb = render_scrollbar(buf, divider, total, offset, focused, theme);
+    ctx.layout
+        .borrow_mut()
+        .record_thumb(Target::DetailFiles, thumb);
 }
 
 #[cfg(test)]
@@ -1419,11 +1445,12 @@ mod tests {
         git.commit("empty", "2024-01-01");
         let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let commit = repository.all_commits()[0].clone();
-        let mut files = CommitFilesState::new(&repository, &commit, TreeView::Tree);
+        let mut files =
+            CommitFilesState::new(&repository, &commit, TreeView::Tree, Sender::unheard());
         files.ensure_loaded();
         let area = Rect::new(0, 0, 60, 5);
         let mut buf = Buffer::empty(area);
-        CommitTab::new(test_ctx(), None, true).render_files(area, &mut buf, &mut files);
+        render_files_tab(&test_ctx(), None, true, area, &mut buf, &mut files);
         let drawn = crate::test_support::ui::dump(&buf);
         assert!(drawn.contains("No files"), "{drawn}");
     }
@@ -1474,13 +1501,14 @@ mod tests {
             );
             changes.ensure_loaded();
             let mut buf = Buffer::empty(Rect::new(0, 0, 82, 8));
-            CommitTab::new(test_ctx(), None, focused).render_changes(area, &mut buf, &mut changes);
+            render_changes_tab(&test_ctx(), None, focused, area, &mut buf, &mut changes);
             assert_eq!(bar(&buf), expected, "changes, focused {focused}");
             assert_eq!(thumb(&buf), Some(theme.divider_fg), "the diff's scrollbar");
-            let mut files = CommitFilesState::new(&repository, &commit, TreeView::Tree);
+            let mut files =
+                CommitFilesState::new(&repository, &commit, TreeView::Tree, Sender::unheard());
             files.ensure_loaded();
             let mut buf = Buffer::empty(Rect::new(0, 0, 82, 8));
-            CommitTab::new(test_ctx(), None, focused).render_files(area, &mut buf, &mut files);
+            render_files_tab(&test_ctx(), None, focused, area, &mut buf, &mut files);
             assert_eq!(bar(&buf), expected, "files, focused {focused}");
             assert_eq!(
                 thumb(&buf),
@@ -1543,20 +1571,18 @@ mod tests {
         let tx = ec.sender();
         let ctx = test_ctx();
         let panel =
-            |tx| SubmodulePanel::between(&repository, &ctx, "sub", &first, Some(&second), None, tx);
+            |tx| SubmodulePanel::between(&repository, "sub", &first, Some(&second), None, tx);
         // its commits load on another thread, said meanwhile
-        let mut loading = panel(Some(&tx));
+        let mut loading = panel(&tx);
         assert!(loading.loading_since().is_some());
         assert!(loading.subjects().is_empty());
         loading.wait(&ctx);
         assert_eq!(loading.subjects(), ["second"]);
         // kept by the parent: the next time only its graph is laid out, on another thread too
-        let mut again = panel(Some(&tx));
+        let mut again = panel(&tx);
         assert!(again.loading_since().is_some());
         again.wait(&ctx);
         assert_eq!(again.subjects(), ["second"]);
-        // without the app's sender, as in the tests, right away
-        assert_eq!(panel(None).subjects(), ["second"]);
     }
 
     // The changes tab shows a submodule's commits beside the files, loaded in the background as
@@ -1571,20 +1597,19 @@ mod tests {
         let mut state =
             CommitChangesState::new(&repository, ctx.clone(), head.clone(), TreeView::Tree);
         state.update_tree(|tree| tree.select_path("sub"));
-        let ec = crate::event::EventController::without_terminal();
-        state.ensure_loaded_in_background(&ec.sender());
+        state.ensure_loaded_in_background();
         let loaded = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while state.loading_since().is_some() {
             assert!(std::time::Instant::now() < loaded, "never loaded");
             std::thread::sleep(std::time::Duration::from_millis(5));
-            state.ensure_loaded_in_background(&ec.sender());
+            state.ensure_loaded_in_background();
         }
         let area = Rect::new(0, 0, 100, 10);
         // as the details do before drawing
-        state.set_submodule_height(area.height as usize);
+        state.set_submodule_height(area.height as usize - 1);
         state.prepare_submodule_uploads();
         let mut buf = Buffer::empty(area);
-        CommitTab::new(ctx, None, true).render_changes(area, &mut buf, &mut state);
+        render_changes_tab(&ctx, None, true, area, &mut buf, &mut state);
         let screen: Vec<String> = (0..area.height)
             .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect())
             .collect();
@@ -1607,12 +1632,12 @@ mod tests {
         let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
         let head = repository.head_commit().unwrap();
         let (commit, changes) = repository.commit_detail(&head);
-        let mut state = CommitFilesState::new(&repository, &commit, TreeView::Tree);
+        let mut state =
+            CommitFilesState::new(&repository, &commit, TreeView::Tree, Sender::unheard());
         state.set_commit(&commit, &changes, &Default::default());
         state.ensure_loaded();
         state.update_tree(|tree| tree.select_path("b.txt"));
-        let ec = crate::event::EventController::without_terminal();
-        state.ensure_loaded_in_background(&ec.sender());
+        state.ensure_loaded_in_background();
         assert!(matches!(state.preview, Some(FilePreview::Loading(_))));
 
         assert!(state.enter());
@@ -1621,7 +1646,7 @@ mod tests {
         while matches!(state.preview, Some(FilePreview::Loading(_))) {
             assert!(std::time::Instant::now() < loaded, "never loaded");
             std::thread::sleep(std::time::Duration::from_millis(5));
-            state.ensure_loaded_in_background(&ec.sender());
+            state.ensure_loaded_in_background();
         }
         assert!(matches!(
             state.preview,
@@ -1637,7 +1662,8 @@ mod tests {
         let head = repository.head_commit().unwrap();
         let commit = repository.commit(&head).unwrap().clone();
         let changes = repository.changes_work(None, &head)(&Cancel::default());
-        let mut state = CommitFilesState::new(&repository, &commit, TreeView::Tree);
+        let mut state =
+            CommitFilesState::new(&repository, &commit, TreeView::Tree, Sender::unheard());
         state.set_commit(&commit, &changes.changes, &changes.gitlinks);
         state.ensure_loaded();
         state.update_tree(|tree| tree.select_path("sub"));
@@ -1662,7 +1688,7 @@ mod tests {
         state.update_tree(|tree| tree.select_path("sub"));
         state.ensure_loaded();
         assert!(matches!(state.preview, Some(FilePreview::Submodule)));
-        assert_eq!(state.gitlinks_for, Some(parent));
+        assert!(state.gitlinks.is_some());
     }
 
     #[test]
@@ -1684,7 +1710,7 @@ mod tests {
             .clone();
         let mut state = CommitChangesState::new(&repository, test_ctx(), bump, TreeView::Tree);
         state.ensure_loaded();
-        let submodule = state.submodule.as_ref().expect("the submodule panel");
+        let submodule = &state.submodule.as_ref().expect("the submodule panel").panel;
         assert_eq!(submodule.subjects(), ["second"]);
     }
 
@@ -1697,7 +1723,7 @@ mod tests {
         let mut state =
             CommitChangesState::new(&repository, test_ctx(), head.clone(), TreeView::Tree);
         state.ensure_loaded();
-        let submodule = state.submodule.as_ref().expect("the submodule panel");
+        let submodule = &state.submodule.as_ref().expect("the submodule panel").panel;
         assert_eq!(submodule.subjects(), ["second"]);
         // the gitlink diff isn't shown, its commits are
         assert!(state.pane.diff().is_none());
@@ -1786,12 +1812,11 @@ mod tests {
         });
         // loaded once used, the diff before drawn meanwhile, no key acting on it
         assert!(state.pane.diff().is_none());
-        let ec = crate::event::EventController::without_terminal();
-        state.ensure_loaded_in_background(&ec.sender());
+        state.ensure_loaded_in_background();
         assert!(state.pane.loading_since().is_some());
         let area = Rect::new(0, 0, 100, 12);
         let mut buf = Buffer::empty(area);
-        CommitTab::new(test_ctx(), None, true).render_changes(area, &mut buf, &mut state);
+        render_changes_tab(&test_ctx(), None, true, area, &mut buf, &mut state);
         let drawn = crate::test_support::ui::dump(&buf);
         assert!(
             drawn.contains("changed") && !drawn.contains("README"),
@@ -1855,7 +1880,12 @@ mod tests {
 
         // files: collapsed by default, with a preview of the selected file
         let (second_commit, second_changes) = repository.commit_detail(&second);
-        let mut state = CommitFilesState::new(&repository, &second_commit, TreeView::Tree);
+        let mut state = CommitFilesState::new(
+            &repository,
+            &second_commit,
+            TreeView::Tree,
+            Sender::unheard(),
+        );
         state.set_commit(&second_commit, &second_changes, &Default::default());
         state.ensure_loaded();
         let tree = state.tree.loaded().unwrap();
@@ -1869,8 +1899,7 @@ mod tests {
         // loaded once used: before drawing on another thread, said meanwhile, and waited for
         // before a key acts on it
         assert!(state.preview.is_none());
-        let ec = crate::event::EventController::without_terminal();
-        state.ensure_loaded_in_background(&ec.sender());
+        state.ensure_loaded_in_background();
         assert!(matches!(state.preview, Some(FilePreview::Loading(_))));
         state.ensure_loaded();
         assert!(
@@ -1879,7 +1908,7 @@ mod tests {
         );
         // another file: the preview before drawn while it loads, no key acting on it
         state.update_tree(|tree| tree.navigate(UserEvent::NavigateDown));
-        state.ensure_loaded_in_background(&ec.sender());
+        state.ensure_loaded_in_background();
         assert!(matches!(state.preview, Some(FilePreview::Loading(_))));
         assert!(
             matches!(&state.shown_before, Some(FilePreview::Text(_)))
@@ -1888,7 +1917,7 @@ mod tests {
         assert!(!state.has_text());
         let area = Rect::new(0, 0, 80, 6);
         let mut buf = Buffer::empty(area);
-        CommitTab::new(test_ctx(), None, true).render_files(area, &mut buf, &mut state);
+        render_files_tab(&test_ctx(), None, true, area, &mut buf, &mut state);
         let drawn = crate::test_support::ui::dump(&buf);
         assert!(
             drawn.contains("changed") && !drawn.contains("Loading"),
@@ -1975,7 +2004,8 @@ mod tests {
         };
 
         let (commit, changes) = repository.commit_detail(&hashes[0]);
-        let mut state = CommitFilesState::new(&repository, &commit, TreeView::Tree);
+        let mut state =
+            CommitFilesState::new(&repository, &commit, TreeView::Tree, Sender::unheard());
         state.set_commit(&commit, &changes, &Default::default());
         state.ensure_loaded();
         // down to the first commit, then back up, without listing the files again
@@ -2015,10 +2045,10 @@ mod tests {
             .map(|c| c.commit_hash.clone())
             .collect();
         let (newest, changes) = repository.commit_detail(&hashes[0]);
-        let mut state = CommitFilesState::new(&repository, &newest, TreeView::Tree);
+        let mut state =
+            CommitFilesState::new(&repository, &newest, TreeView::Tree, Sender::unheard());
         state.set_commit(&newest, &changes, &Default::default());
-        let ec = crate::event::EventController::without_terminal();
-        state.ensure_loaded_in_background(&ec.sender());
+        state.ensure_loaded_in_background();
         assert!(state.tree_loading.is_some());
         // its files listed, those of the commit before unknown yet
         let (oldest, changes) = repository.commit_detail(&hashes[1]);
@@ -2050,15 +2080,15 @@ mod tests {
             .map(|c| c.commit_hash.clone())
             .collect();
         let (oldest, changes) = repository.commit_detail(&hashes[1]);
-        let mut state = CommitFilesState::new(&repository, &oldest, TreeView::Tree);
+        let mut state =
+            CommitFilesState::new(&repository, &oldest, TreeView::Tree, Sender::unheard());
         state.set_commit(&oldest, &changes, &Default::default());
         state.ensure_loaded();
         // to its child, adding b
         let (newest, changes) = repository.commit_detail(&hashes[0]);
         state.set_commit(&newest, &changes, &Default::default());
         assert!(!state.is_tree_loaded());
-        let ec = crate::event::EventController::without_terminal();
-        state.ensure_loaded_in_background(&ec.sender());
+        state.ensure_loaded_in_background();
         let job = state.tree_loading.take();
         let listed = job.expect("the tree built on another thread").wait();
         assert!(listed.gitlinks.is_none(), "worked out, not listed by git");
@@ -2083,10 +2113,8 @@ mod tests {
         let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let first = repository.all_commits()[0].commit_hash.clone();
         let mut state = CommitChangesState::new(&repository, test_ctx(), first, TreeView::Tree);
-        let ec = crate::event::EventController::without_terminal();
-        let tx = ec.sender();
         state.update_tree(|tree| tree.select_path("a.txt"));
-        state.ensure_loaded_in_background(&tx);
+        state.ensure_loaded_in_background();
         state.update_tree(|tree| tree.select_path("b.txt"));
         state.ensure_loaded();
         assert!(state.pane.diff().unwrap().raw.contains("+++ b/b.txt"));
@@ -2203,7 +2231,8 @@ mod tests {
         let repository = Repository::load(repo_path, SortCommit::Chronological, None)?;
         let commit = repository.all_commits()[0].clone();
         let (_, changes) = repository.commit_detail(&commit.commit_hash);
-        let mut state = CommitFilesState::new(&repository, &commit, TreeView::Tree);
+        let mut state =
+            CommitFilesState::new(&repository, &commit, TreeView::Tree, Sender::unheard());
         state.set_commit(&commit, &changes, &Default::default());
         state.ensure_loaded();
 

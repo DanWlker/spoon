@@ -26,8 +26,12 @@ pub fn copy_to_clipboard(value: String, config: &ClipboardConfig) -> Result<(), 
 }
 
 fn copy_to_clipboard_custom(value: String, commands: &[String]) -> Result<(), String> {
-    use std::io::Write;
-    use std::process::Stdio;
+    use std::{
+        io::{Read, Write},
+        process::Stdio,
+        sync::mpsc,
+        time::Duration,
+    };
 
     if commands.is_empty() {
         return Err("No clipboard command specified".to_string());
@@ -42,22 +46,35 @@ fn copy_to_clipboard_custom(value: String, commands: &[String]) -> Result<(), St
         .spawn()
         .map_err(|e| format!("Failed to run {}: {e}", commands[0]))?;
 
-    child
+    // read on a thread of its own, as its end may not come: wl-copy and xclip go on in the
+    // background, holding it open, until something else is copied
+    let mut stderr = child.stderr.take().expect("stderr should be available");
+    let (tx, said) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = vec![];
+        // what was read until an error is said all the same
+        _ = stderr.read_to_end(&mut bytes);
+        _ = tx.send(bytes);
+    });
+
+    let written = child
         .stdin
         .take()
         .expect("stdin should be available")
-        .write_all(value.as_bytes())
-        .map_err(|e| format!("Failed to write to {}: {e}", commands[0]))?;
-
-    let output = child
-        .wait_with_output()
+        .write_all(value.as_bytes());
+    let status = child
+        .wait()
         .map_err(|e| format!("{} failed: {e}", commands[0]))?;
-    if !output.status.success() {
-        let said = String::from_utf8_lossy(&output.stderr);
+    // its own error before that of writing to it, which only says it stopped reading
+    if !status.success() {
+        let said = said
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap_or_default();
+        let said = String::from_utf8_lossy(&said);
         let said = said.lines().rfind(|l| !l.is_empty()).unwrap_or_default();
-        return Err(format!("{} failed: {}: {said}", commands[0], output.status));
+        return Err(format!("{} failed: {status}: {said}", commands[0]));
     }
-    Ok(())
+    written.map_err(|e| format!("Failed to write to {}: {e}", commands[0]))
 }
 
 fn copy_to_clipboard_auto(value: String) -> Result<(), String> {
@@ -199,6 +216,26 @@ mod tests {
         // what it says goes in the error, not over the screen, which isn't drawn again there
         let failing = sh("cat >/dev/null; echo shown; echo \"Can't open display\" >&2; exit 1");
         let err = copy_to_clipboard_custom("x".into(), &failing).unwrap_err();
+        assert!(err.ends_with("Can't open display"), "{err}");
+    }
+
+    // wl-copy and xclip go on in the background to serve the clipboard, holding their output open:
+    // copying waited for them, the app frozen until something else was copied.
+    #[test]
+    fn test_clipboard_command_staying_in_the_background() {
+        let sh = |script: &str| ["sh", "-c", script].map(String::from).to_vec();
+        let started = std::time::Instant::now();
+        copy_to_clipboard_custom("x".into(), &sh("cat >/dev/null; sleep 5 &")).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    }
+
+    // One failing before it reads the text says why, not that its input is closed.
+    #[test]
+    fn test_clipboard_command_failing_without_reading() {
+        let failing = ["sh", "-c", "echo \"Can't open display\" >&2; exit 1"];
+        // more than a pipe holds
+        let text = "x".repeat(1 << 20);
+        let err = copy_to_clipboard_custom(text, &failing.map(String::from)).unwrap_err();
         assert!(err.ends_with("Can't open display"), "{err}");
     }
 

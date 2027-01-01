@@ -68,7 +68,7 @@ fn marked(path: &Path, base: Option<&str>, cancel: &Cancel) -> Vec<String> {
     }
     // literal, a name can look like a pattern
     let mut args = vec!["--literal-pathspecs", "grep", "--cached", "-I", "-l", "-z"];
-    args.extend(["--full-name", "-E", "-e", MARKER, "--"]);
+    args.extend(["--no-color", "--full-name", "-E", "-e", MARKER, "--"]);
     args.extend(changed.iter().map(String::as_str));
     names(path, &args, cancel)
 }
@@ -122,6 +122,8 @@ mod tests {
         let path = dir.path();
         let repo = GitRepository::new(path);
         repo.init();
+        // its colors would be in the names
+        git(path, &["config", "color.ui", "always"]);
         let write = |file: &str, text: &str| std::fs::write(path.join(file), text).unwrap();
         let conflict = "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> feat\n";
         // in them before: one is resolved, the other changed elsewhere

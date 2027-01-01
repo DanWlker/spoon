@@ -355,8 +355,8 @@ impl LocalChangesState<'_> {
 
     // Fills the message box with git's message for the operation in progress, or for a squash merge,
     // else with the template of the config, and again when that message changes, as at the next stop
-    // of a rebase or cherry-pick continued outside the app; a box edited or cleared since keeps what was typed. The message goes once the
-    // operation is over, unless it was edited.
+    // of a rebase or cherry-pick continued outside the app; a box edited or cleared since keeps what
+    // was typed. The message goes once the operation is over, unless it was edited.
     pub(super) fn prepare_message(&mut self) {
         let message = match self.repository.operation_in_progress() {
             Some(_) => self.repository.prepared_message(),
@@ -560,146 +560,156 @@ fn summary_count(summary: &str, theme: &ColorTheme) -> Span<'static> {
     Span::raw(text).fg(color)
 }
 
-impl LocalChangesPanel<'_> {
-    pub(super) fn render_commit(&self, state: &LocalChangesState, area: Rect, buf: &mut Buffer) {
-        let theme = &self.ctx.color_theme;
-        let focused = self.focused && state.is_commit_focused();
-        // amending and rebasing have no controls of their own, the title shows them
-        let amending = state.draft.amend.is_some().then_some("amending");
-        let doing = state
-            .repository
-            .operation_in_progress()
-            .map(|operation| match operation {
-                Operation::Rebase => match state.repository.rebase_progress() {
-                    Some(Progress { step, steps }) => format!("rebasing {step} of {steps}"),
-                    None => "rebasing".into(),
-                },
-                Operation::Merge => "merging".into(),
-                Operation::CherryPick => "cherry-picking".into(),
-                Operation::Revert => "reverting".into(),
-            });
-        let warnings: Vec<&str> = amending.into_iter().chain(doing.as_deref()).collect();
-        let title = |label: &str| warned_panel_title(label, &warnings, [], focused, theme);
-        // where the commit goes, when it fits whole between the corners; on no branch, as in a
-        // rebase, nowhere to name
-        let title = (state.repository.current_branch())
-            .map(|branch| title(&format!("[3] Commit to {branch}")))
-            .filter(|title| title.width() + 2 <= area.width.into())
-            .unwrap_or_else(|| title("[3] Commit"));
-        let text_area = render_panel(buf, area, title, focused, theme);
-        // a click anywhere on the panel types in it: in the summary down to its row, else in the
-        // description, when it shows
-        let top = match text_area.height {
-            0..=2 => area.height,
-            _ => text_area.y + 1 - area.y,
+pub(super) fn render_commit(
+    ctx: &AppContext,
+    focused: bool,
+    state: &LocalChangesState,
+    area: Rect,
+    buf: &mut Buffer,
+) {
+    let theme = &ctx.color_theme;
+    let focused = focused && state.is_commit_focused();
+    // amending and rebasing have no controls of their own, the title shows them
+    let amending = state.draft.amend.is_some().then_some("amending");
+    let doing = state
+        .repository
+        .operation_in_progress()
+        .map(|operation| match operation {
+            Operation::Rebase => match state.repository.rebase_progress() {
+                Some(Progress { step, steps }) => format!("rebasing {step} of {steps}"),
+                None => "rebasing".into(),
+            },
+            Operation::Merge => "merging".into(),
+            Operation::CherryPick => "cherry-picking".into(),
+            Operation::Revert => "reverting".into(),
+        });
+    let warnings: Vec<&str> = amending.into_iter().chain(doing.as_deref()).collect();
+    let title = |label: &str| warned_panel_title(label, &warnings, [], focused, theme);
+    // where the commit goes, when it fits whole between the corners; on no branch, as in a
+    // rebase, nowhere to name
+    let title = (state.repository.current_branch())
+        .map(|branch| title(&format!("[3] Commit to {branch}")))
+        .filter(|title| title.width() + 2 <= area.width.into())
+        .unwrap_or_else(|| title("[3] Commit"));
+    let text_area = render_panel(buf, area, title, focused, theme);
+    // a click anywhere on the panel types in it: in the summary down to its row, else in the
+    // description, when it shows
+    let top = match text_area.height {
+        0..=2 => area.height,
+        _ => text_area.y + 1 - area.y,
+    };
+    let [summary, description] =
+        Layout::vertical([Constraint::Length(top), Constraint::Min(0)]).areas(area);
+    let mut layout = ctx.layout.borrow_mut();
+    layout.frame(Target::Commit(CommitField::Summary), summary);
+    layout.frame(Target::Commit(CommitField::Description), description);
+    drop(layout);
+    render_message(ctx, focused, state, text_area, buf);
+    // for the mouse, as the commit key; dimmed with nothing to commit
+    let style = if state.can_commit() {
+        Style::default().fg(theme.accent_fg).bold()
+    } else {
+        Style::default().fg(theme.muted_fg)
+    };
+    let button = render_border_buttons(buf, area, &[("[Commit]", style)], theme);
+    let mut layout = ctx.layout.borrow_mut();
+    for at in &button {
+        layout.record(Target::CommitButton, *at, RowMap::One);
+    }
+    // at the bottom left, as the amend key; dimmed where it can't toggle
+    const AMEND: &str = "Amend";
+    let width = 4 + AMEND.len() as u16;
+    let fits = button
+        .first()
+        .is_some_and(|at| area.x.saturating_add(3 + width) < at.x);
+    if fits {
+        let label = match state.can_toggle_amend() {
+            true => Style::default().fg(theme.fg),
+            false => Style::default().fg(theme.muted_fg),
         };
-        let [summary, description] =
-            Layout::vertical([Constraint::Length(top), Constraint::Min(0)]).areas(area);
-        let mut layout = self.ctx.layout.borrow_mut();
-        layout.frame(Target::Commit(CommitField::Summary), summary);
-        layout.frame(Target::Commit(CommitField::Description), description);
+        let mark = check_mark(state.draft.amend.is_some(), label, theme);
+        let line = Line::from(vec![
+            Span::raw(" "),
+            mark,
+            Span::styled(AMEND, label),
+            Span::raw(" "),
+        ]);
+        let y = area.bottom() - 1;
+        buf.set_line(area.x + 1, y, &line, width + 2);
+        layout.record(
+            Target::AmendCheck,
+            Rect::new(area.x + 2, y, width, 1),
+            RowMap::One,
+        );
+    }
+}
+
+// The summary, a line, then the description, each with its placeholder while empty; the bar
+// beside the box selected.
+pub(super) fn render_message(
+    ctx: &AppContext,
+    focused: bool,
+    state: &LocalChangesState,
+    area: Rect,
+    buf: &mut Buffer,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let theme = &ctx.color_theme;
+    let [summary_area, divider_area, description_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .areas(area);
+    let selected = state.commit_field();
+    let editing = state.is_editing();
+    let boxes = [
+        (
+            CommitField::Summary,
+            &state.draft.summary,
+            "Summary",
+            summary_area,
+        ),
+        (
+            CommitField::Description,
+            &state.draft.description,
+            "Description",
+            description_area,
+        ),
+    ];
+    for (field, text, empty, box_area) in boxes {
+        let mut layout = ctx.layout.borrow_mut();
+        layout.record(Target::Commit(field), box_area, RowMap::None);
         drop(layout);
-        self.render_message(state, text_area, buf);
-        // for the mouse, as the commit key; dimmed with nothing to commit
-        let style = if state.can_commit() {
-            Style::default().fg(theme.accent_fg).bold()
+        let typing = editing && selected == Some(field);
+        if text.is_empty() && !typing {
+            placeholder(empty, theme).render(box_area, buf);
         } else {
-            Style::default().fg(theme.muted_fg)
-        };
-        let button = render_border_buttons(buf, area, &[("[Commit]", style)], theme);
-        let mut layout = self.ctx.layout.borrow_mut();
-        for at in &button {
-            layout.record(Target::CommitButton, *at, RowMap::One);
-        }
-        // at the bottom left, as the amend key; dimmed where it can't toggle
-        const AMEND: &str = "Amend";
-        let width = 4 + AMEND.len() as u16;
-        let fits = button
-            .first()
-            .is_some_and(|at| area.x.saturating_add(3 + width) < at.x);
-        if fits {
-            let label = match state.can_toggle_amend() {
-                true => Style::default().fg(theme.fg),
-                false => Style::default().fg(theme.muted_fg),
+            let caret = if typing { Caret::Shown } else { Caret::Hidden };
+            // the one-line summary scrolls sideways, the description wraps
+            let lines = match field {
+                CommitField::Summary => Lines::Scrolled,
+                CommitField::Description => Lines::Wrapped,
             };
-            let mark = check_mark(state.draft.amend.is_some(), label, theme);
-            let line = Line::from(vec![
-                Span::raw(" "),
-                mark,
-                Span::styled(AMEND, label),
-                Span::raw(" "),
-            ]);
-            let y = area.bottom() - 1;
-            buf.set_line(area.x + 1, y, &line, width + 2);
-            layout.record(
-                Target::AmendCheck,
-                Rect::new(area.x + 2, y, width, 1),
-                RowMap::One,
-            );
+            let style = Style::default().fg(theme.fg);
+            let selected = Style::default().bg(theme.list_selected_bg);
+            text.render(box_area, buf, style, selected, caret, lines);
+        }
+        let focused = focused && state.is_commit_focused();
+        if focused && selected == Some(field) && box_area.height > 0 && area.x > 0 {
+            mark_selected_bar(buf, area.x - 1, box_area.y, true, theme);
         }
     }
-
-    // The summary, a line, then the description, each with its placeholder while empty; the bar
-    // beside the box selected.
-    pub(super) fn render_message(&self, state: &LocalChangesState, area: Rect, buf: &mut Buffer) {
-        if area.width == 0 || area.height == 0 {
-            return;
-        }
-        let theme = &self.ctx.color_theme;
-        let [summary_area, divider_area, description_area] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(0),
-        ])
-        .areas(area);
-        let selected = state.commit_field();
-        let editing = state.is_editing();
-        let boxes = [
-            (
-                CommitField::Summary,
-                &state.draft.summary,
-                "Summary",
-                summary_area,
-            ),
-            (
-                CommitField::Description,
-                &state.draft.description,
-                "Description",
-                description_area,
-            ),
-        ];
-        for (field, text, empty, box_area) in boxes {
-            let mut layout = self.ctx.layout.borrow_mut();
-            layout.record(Target::Commit(field), box_area, RowMap::None);
-            drop(layout);
-            let typing = editing && selected == Some(field);
-            if text.is_empty() && !typing {
-                placeholder(empty, theme).render(box_area, buf);
-            } else {
-                let caret = if typing { Caret::Shown } else { Caret::Hidden };
-                // the one-line summary scrolls sideways, the description wraps
-                let lines = match field {
-                    CommitField::Summary => Lines::Scrolled,
-                    CommitField::Description => Lines::Wrapped,
-                };
-                let style = Style::default().fg(theme.fg);
-                let selected = Style::default().bg(theme.list_selected_bg);
-                text.render(box_area, buf, style, selected, caret, lines);
-            }
-            let focused = self.focused && state.is_commit_focused();
-            if focused && selected == Some(field) && box_area.height > 0 && area.x > 0 {
-                mark_selected_bar(buf, area.x - 1, box_area.y, true, theme);
-            }
-        }
-        divider(divider_area.width as usize, theme).render(divider_area, buf);
-        let count = summary_count(&state.draft.summary.text(), theme);
-        let width = count.width() as u16;
-        // a cell of the line after it
-        if width > 0 && width < divider_area.width {
-            let x = divider_area.right() - width - 1;
-            let at = Rect::new(x, divider_area.y, width, 1).intersection(divider_area);
-            count.render(at, buf);
-        }
+    divider(divider_area.width as usize, theme).render(divider_area, buf);
+    let count = summary_count(&state.draft.summary.text(), theme);
+    let width = count.width() as u16;
+    // a cell of the line after it
+    if width > 0 && width < divider_area.width {
+        let x = divider_area.right() - width - 1;
+        let at = Rect::new(x, divider_area.y, width, 1).intersection(divider_area);
+        count.render(at, buf);
     }
 }
 

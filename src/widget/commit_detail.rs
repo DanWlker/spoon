@@ -23,7 +23,7 @@ use crate::{
 pub struct CommitDetail<'a> {
     commit: &'a Commit,
     changes: &'a [FileChange],
-    refs: &'a Vec<Ref>,
+    refs: &'a [Ref],
     head: &'a Head,
     tracking: &'a FxHashMap<String, Tracking>,
     // the details have the focus, the scrollbar in the accent's color
@@ -35,7 +35,7 @@ impl<'a> CommitDetail<'a> {
     pub fn new(
         commit: &'a Commit,
         changes: &'a [FileChange],
-        refs: &'a Vec<Ref>,
+        refs: &'a [Ref],
         head: &'a Head,
         tracking: &'a FxHashMap<String, Tracking>,
         focused: bool,
@@ -264,16 +264,11 @@ mod tests {
         // the border right of the details
         let area = Rect::new(0, 0, 60, 10);
         let mut buf = Buffer::empty(Rect::new(0, 0, 61, 10));
-        CommitDetail::new(
-            &commit,
-            &[],
-            &vec![],
-            &Head::None,
-            &tracking,
-            true,
-            test_ctx(),
-        )
-        .render(area, &mut buf, &mut ScrollState::default());
+        CommitDetail::new(&commit, &[], &[], &Head::None, &tracking, true, test_ctx()).render(
+            area,
+            &mut buf,
+            &mut ScrollState::default(),
+        );
         let border: String = (0..10).map(|y| buf[(60, y)].symbol()).collect();
         assert!(border.contains('█'), "{border:?}");
     }
@@ -290,16 +285,11 @@ mod tests {
         let area = Rect::new(0, 0, 26, 12);
         // the border right of the details
         let mut buf = Buffer::empty(Rect::new(0, 0, 27, 12));
-        CommitDetail::new(
-            &commit,
-            &[],
-            &vec![],
-            &Head::None,
-            &tracking,
-            true,
-            test_ctx(),
-        )
-        .render(area, &mut buf, &mut ScrollState::default());
+        CommitDetail::new(&commit, &[], &[], &Head::None, &tracking, true, test_ctx()).render(
+            area,
+            &mut buf,
+            &mut ScrollState::default(),
+        );
         let rows: Vec<String> = (0..12).map(|y| row_text(&buf, y)).collect();
         let message: Vec<&str> = rows.iter().map(|r| r[13..].trim_end()).collect();
         for words in [
@@ -330,7 +320,7 @@ mod tests {
             CommitDetail::new(
                 &commit,
                 &changes,
-                &vec![],
+                &[],
                 &Head::None,
                 &tracking,
                 true,

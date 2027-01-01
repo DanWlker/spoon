@@ -347,7 +347,6 @@ pub fn tree_panel_width(width: u16) -> u16 {
     (width / 3).clamp(20, 50).min(width)
 }
 
-// Keys and what they do, like "j/k move • enter push • esc cancel".
 // A key name, like "j/k", the same in the status bar, the keys popup, the help and the notices.
 pub fn key_span(key: impl Into<String>, theme: &ColorTheme) -> Span<'static> {
     Span::raw(key.into()).fg(theme.accent_fg).bold()
@@ -369,6 +368,7 @@ impl KeyLabel {
     }
 }
 
+// Keys and what they do, like "j/k move • enter push • esc cancel".
 pub fn key_hints(hints: &[KeyLabel], theme: &ColorTheme) -> Line<'static> {
     let mut spans = vec![];
     for (i, hint) in hints.iter().enumerate() {
@@ -399,8 +399,8 @@ pub fn selected_style(theme: &ColorTheme) -> Style {
 }
 
 // Highlights the selected row of a list in a panel with a horizontal padding of one: across the
-// row, like the commit list, see `selected_style`; and a bar in
-// that padding, quieter while the list doesn't have the focus.
+// row, like the commit list, see `selected_style`; and a bar in that padding, quieter while the
+// list doesn't have the focus.
 pub fn mark_selected_row(buf: &mut Buffer, inner: Rect, y: u16, focused: bool, theme: &ColorTheme) {
     if y < inner.top() || y >= inner.bottom() {
         return;

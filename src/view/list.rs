@@ -82,57 +82,57 @@ impl<'a> ListView<'a> {
     pub fn handle_event(&mut self, event: UserEvent, key: KeyEvent) {
         let (ctx, tx) = (self.ctx.clone(), self.tx.clone());
         // while typing the search, keys arrive unmapped, see `App::run`
-        if self.as_list_state().is_typing_search() {
-            type_commit_search(self.as_mut_list_state(), &ctx, &tx, key);
+        if self.commit_list_state.is_typing_search() {
+            type_commit_search(&mut self.commit_list_state, &ctx, &tx, key);
             return;
         }
         // the picked commits are cleared before the search, like on every page
-        let picked = !self.as_list_state().picked_commit_hashes().is_empty();
+        let picked = !self.commit_list_state.picked_commit_hashes().is_empty();
         if event == UserEvent::Cancel && picked {
-            self.as_mut_list_state().clear_picks();
+            self.commit_list_state.clear_picks();
             return;
         }
-        if handle_search_event(self.as_mut_list_state(), &tx, event) {
+        if handle_search_event(&mut self.commit_list_state, &tx, event) {
             return;
         }
         match event {
-            _ if self.as_mut_list_state().handle_navigation(event) => {}
+            _ if self.commit_list_state.handle_navigation(event) => {}
             // after the picks and the search
             UserEvent::Cancel => self.tx.send(AppEvent::ShowAllCommits),
             UserEvent::NavigateLeft | UserEvent::NavigateRight => {
-                if let Some(fold) = self.as_list_state().fold_event(event) {
+                if let Some(fold) = self.commit_list_state.fold_event(event) {
                     self.tx.send(fold);
                 }
             }
             UserEvent::ShortCopy | UserEvent::FullCopy => {
-                let picked = self.as_list_state().picked_commit_hashes();
+                let picked = self.commit_list_state.picked_commit_hashes();
                 if !picked.is_empty() {
                     self.tx.send(copy_hashes(picked, CopyForm::of(event)));
                 } else {
-                    let commit = self.as_list_state().selected_commit_hash();
+                    let commit = self.commit_list_state.selected_commit_hash();
                     if let Some(event) = commit_event(event, commit) {
                         self.tx.send(event);
                     }
                 }
             }
             UserEvent::OpenInBrowser | UserEvent::CopyLink => {
-                let commit = self.as_list_state().selected_commit_hash();
+                let commit = self.commit_list_state.selected_commit_hash();
                 if let Some(event) = commit_event(event, commit) {
                     self.tx.send(event);
                 }
             }
             UserEvent::GoToParent | UserEvent::GoToChild => {
-                let state = self.as_list_state();
+                let state = &mut self.commit_list_state;
                 if let Some(event) = go_to_relative(state, self.repository, event) {
                     self.tx.send(event);
                 }
             }
             UserEvent::ToggleSelect => {
-                self.as_mut_list_state().toggle_visual();
+                self.commit_list_state.toggle_visual();
             }
             // on a stash, see `lone_stash`
             UserEvent::Select => {
-                let commit = self.as_list_state().selected_commit_hash();
+                let commit = self.commit_list_state.selected_commit_hash();
                 if let Some(dialog) = lone_stash(self.repository, commit) {
                     self.tx.send(AppEvent::OpenDialog(Box::new(dialog)));
                 }
@@ -160,13 +160,13 @@ impl<'a> ListView<'a> {
     }
 
     pub fn is_visual(&self) -> bool {
-        self.as_list_state().is_visual()
+        self.commit_list_state.is_visual()
     }
 
     // Clears the commits picked unless `target` is the list, see `App::clear_picks_off`.
     pub fn clear_picks_off(&mut self, target: Option<Target>) {
         if target != Some(Target::Commits) {
-            self.as_mut_list_state().clear_picks();
+            self.commit_list_state.clear_picks();
         }
     }
 
@@ -175,12 +175,12 @@ impl<'a> ListView<'a> {
         if target != Target::Commits {
             return false;
         }
-        self.as_mut_list_state().point(row, picks);
+        self.commit_list_state.point(row, picks);
         true
     }
 
     pub fn keys(&self) -> KeyList {
-        if self.as_list_state().is_typing_search() {
+        if self.commit_list_state.is_typing_search() {
             return typing_keys(self.ctx.search_options.get(), SearchKind::Commits);
         }
         let mut keys = Keys::of(self);
@@ -189,12 +189,11 @@ impl<'a> ListView<'a> {
     }
 
     pub fn render(&mut self, f: &mut Frame, area: Rect, focused: bool) {
-        let ctx = self.ctx.clone();
-        render_commit_list_panel(f, area, self.as_mut_list_state(), ctx, focused);
+        render_commit_list_panel(f, area, &mut self.commit_list_state, &self.ctx, focused);
     }
 
     pub fn update_layout(&mut self, area: Rect) {
-        self.as_mut_list_state()
+        self.commit_list_state
             .update_height(commit_list_inner_height(area.height));
         poll_commit_search(&mut self.commit_list_state, &self.tx, false);
     }
@@ -205,7 +204,7 @@ impl<'a> ListView<'a> {
     }
 
     pub fn prepare_graph_uploads(&mut self) {
-        self.as_mut_list_state().ensure_visible_graph_uploaded();
+        self.commit_list_state.ensure_visible_graph_uploaded();
     }
 }
 
@@ -214,20 +213,16 @@ impl<'a> ListView<'a> {
         self.commit_list_state
     }
 
-    fn as_mut_list_state(&mut self) -> &mut CommitListState<'a> {
-        &mut self.commit_list_state
-    }
-
     pub fn clear_picks(&mut self) {
-        self.as_mut_list_state().clear_picks();
+        self.commit_list_state.clear_picks();
     }
 
     pub fn select_commit(&mut self, commit: &CommitHash) -> bool {
-        self.as_mut_list_state().select_commit_hash(commit)
+        self.commit_list_state.select_commit_hash(commit)
     }
 
     pub fn select_ref(&mut self, name: &str) {
-        self.as_mut_list_state().select_ref(name);
+        self.commit_list_state.select_ref(name);
     }
 
     pub fn as_list_state(&self) -> &CommitListState<'a> {
@@ -235,7 +230,7 @@ impl<'a> ListView<'a> {
     }
 
     pub fn drain_pending_graph_uploads(&mut self) -> Vec<String> {
-        self.as_mut_list_state().drain_pending_graph_uploads()
+        self.commit_list_state.drain_pending_graph_uploads()
     }
 
     pub fn refresh(&self) {
@@ -244,7 +239,7 @@ impl<'a> ListView<'a> {
 
     // What to show again once the repository is reloaded.
     pub fn refresh_context(&self) -> RefreshViewContext {
-        let list_context = ListRefreshViewContext::from(self.as_list_state());
+        let list_context = ListRefreshViewContext::from(&self.commit_list_state);
         RefreshViewContext::List { list_context }
     }
 
@@ -256,7 +251,7 @@ impl<'a> ListView<'a> {
             cursor,
             search_context,
         } = list_context;
-        let list_state = self.as_mut_list_state();
+        let list_state = &mut self.commit_list_state;
         list_state.restore_picks(picked.clone());
         list_state.update_height(cursor.height());
         match select {

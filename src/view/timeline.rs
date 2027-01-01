@@ -132,7 +132,7 @@ impl TimelineView {
         TimelineView {
             history,
             cursor: ListCursor::default(),
-            pane: DiffPane::default(),
+            pane: DiffPane::new(tx.clone()),
             diff_stale: false,
             query: TreeQuery::default(),
             ctx,
@@ -158,8 +158,7 @@ impl TimelineView {
     pub fn show_selected(&mut self, repository: &Repository) {
         let in_diff = self.pane.is_focused();
         let work = self.diff_work(repository);
-        self.pane
-            .load_in_background(self.tx.clone(), repository.converted_paths(), work);
+        self.pane.load(repository.converted_paths(), work);
         if in_diff {
             self.pane.enter();
         }
@@ -211,11 +210,11 @@ impl TimelineView {
         }
     }
 
-    // While typing a search, every key goes to it as is.
     pub fn is_diff_focused(&self) -> bool {
         self.pane.is_focused()
     }
 
+    // While typing a search, every key goes to it as is.
     pub fn is_typing(&self) -> bool {
         self.query.is_editing()
     }
@@ -356,8 +355,7 @@ impl TimelineView {
         // loading on another thread, selected again once loaded
         let selection = self.pane.selection();
         let work = self.diff_work(repository);
-        self.pane
-            .load_in_background(self.tx.clone(), repository.converted_paths(), work);
+        self.pane.load(repository.converted_paths(), work);
         self.pane.restore(selection);
     }
 
@@ -619,8 +617,7 @@ mod tests {
     use super::*;
     use crate::{
         event::EventController,
-        git::CommitHash,
-        git::SortCommit,
+        git::{CommitHash, SortCommit},
         test_support::{
             git::{git, GitRepository},
             ui::test_ctx,

@@ -857,9 +857,9 @@ pub fn count_spans(count: Option<LineCount>, theme: &ColorTheme) -> Vec<Span<'st
 
 // Draws the rows of `tree` in `area`, like every file tree: the directories open or closed, the
 // files with their change letter from `symbol` (by their index) when they have one, what the
-// filter matched highlighted, then their `counts` where both fit; the `picked` rows and, unless the `cursor` is hidden, the selected one
-// highlighted across the row, the lines of the tree keeping their color; `empty` when there is
-// no row. Returns the first row shown, for the scrollbar.
+// filter matched highlighted, then their `counts` where both fit; the `picked` rows and, unless the
+// `cursor` is hidden, the selected one highlighted across the row, the lines of the tree keeping
+// their color; `empty` when there is no row. Returns the first row shown, for the scrollbar.
 #[expect(clippy::too_many_arguments)]
 pub fn render_tree(
     buf: &mut Buffer,

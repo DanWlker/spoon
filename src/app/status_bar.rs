@@ -12,7 +12,7 @@ impl App<'_> {
     pub(super) fn render_page_bar(&self, f: &mut Frame, area: Rect) {
         let theme = &self.ctx.color_theme;
         let count = match &self.view {
-            View::LocalChanges(view) => view.local_change_count(),
+            View::LocalChanges(view) => view.state.count(),
             _ => self.repository.loaded_local_change_count(),
         };
         let on_local_changes = !self.sidebar_shown();
@@ -78,7 +78,7 @@ impl App<'_> {
     fn next_step(&self, count: usize) -> Option<Line<'static>> {
         let theme = &self.ctx.color_theme;
         let (conflicts, scope) = match &self.view {
-            View::LocalChanges(view) => (view.conflicts(), Scope::LocalChanges),
+            View::LocalChanges(view) => (view.state.conflicts(), Scope::LocalChanges),
             _ => (self.repository.loaded_conflicts(), Scope::CommitList),
         };
         let (step, event) = match self.repository.operation_in_progress() {

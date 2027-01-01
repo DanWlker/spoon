@@ -12,18 +12,7 @@ type CommitPosMap<'a> = FxHashMap<&'a CommitHash, (usize, usize)>;
 #[derive(Debug)]
 pub struct Graph<'a> {
     pub commits: Vec<&'a Commit>,
-    // the same, by their index in the repository's, see `Repository::all_commits`: for work on
-    // another thread, which can't borrow them
-    pub rows: Arc<[usize]>,
-    // the column and row of each commit shown, see `GraphLayout`
-    pub commit_pos_map: FxHashMap<CommitHash, (usize, usize)>,
-    pub edges: GraphEdges,
-    pub max_pos_x: usize,
-    pub warning: Option<String>,
-    // the merge commits shown, those with two parents or more loaded, see `GraphLayout::calc`
-    pub merges: FxHashMap<CommitHash, Fold>,
-    // the merges it was laid out with folded, see `GraphLayout::folded`
-    pub folded: FxHashSet<CommitHash>,
+    pub layout: GraphLayout,
 }
 
 // Whether a merge commit shows the commits it brought in, see `GraphLayout::calc`.
@@ -176,19 +165,20 @@ pub fn calc_graph<'a>(
 
 // The graph laid out, owning what it holds, so a repository reloaded on another thread is laid out
 // there too, its maps of 100k commits included; `Graph::of` makes it the graph of that repository.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct GraphLayout {
     // the commits shown by row, by their index in the repository's, see `Repository::all_commits`
-    rows: Vec<usize>,
+    // for work on another thread, which can't borrow the commits
+    pub rows: Arc<[usize]>,
     // of the repository laid out, which `Graph::of` checks
     commit_count: usize,
     // the column and row of each
-    positions: FxHashMap<CommitHash, (usize, usize)>,
-    edges: GraphEdges,
-    max_pos_x: usize,
-    warning: Option<String>,
-    // the merge commits shown
-    merges: FxHashMap<CommitHash, Fold>,
+    pub positions: FxHashMap<CommitHash, (usize, usize)>,
+    pub edges: GraphEdges,
+    pub max_pos_x: usize,
+    pub warning: Option<String>,
+    // the merge commits shown, those with two parents or more loaded
+    pub merges: FxHashMap<CommitHash, Fold>,
     // the merges it was laid out with folded, of those the repository has, as the app keeps them
     pub folded: FxHashSet<CommitHash>,
 }
@@ -240,7 +230,7 @@ impl GraphLayout {
             .map(|(hash, position)| (hash.clone(), position))
             .collect();
         Some(GraphLayout {
-            rows,
+            rows: rows.into(),
             commit_count: all.len(),
             positions,
             edges,
@@ -271,16 +261,7 @@ impl<'a> Graph<'a> {
             let at = layout.positions.get(&commits[row].commit_hash).map(|p| p.1);
             assert_eq!(at, Some(row), "{mismatch}");
         }
-        Graph {
-            commits,
-            rows: layout.rows.into(),
-            commit_pos_map: layout.positions,
-            edges: layout.edges,
-            max_pos_x: layout.max_pos_x,
-            warning: layout.warning,
-            merges: layout.merges,
-            folded: layout.folded,
-        }
+        Graph { commits, layout }
     }
 }
 

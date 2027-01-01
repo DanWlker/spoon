@@ -13,7 +13,7 @@ use crate::{
     browse::{LinkAction, LinkTarget},
     context::AppContext,
     event::{AppEvent, Sender},
-    git::{Commit, CommitChanges, CommitHash, FileChange, Ref, Repository},
+    git::{Commit, CommitChanges, CommitHash, FileChange, Repository},
     graph_commands::{dialog_commit, Compare},
     keybind::{Scope, UserEvent},
     keys::{Availability, KeyList, Keys},
@@ -35,8 +35,8 @@ use crate::{
         commit_detail::CommitDetail,
         commit_list::{commit_list_inner_height, render_commit_list_panel, CommitListState},
         commit_tabs::{
-            changes_side_area, render_compare_title, render_tab_titles, CommitChangesState,
-            CommitFiles, CommitFilesState, CommitTab, DetailTab,
+            changes_side_area, render_changes_tab, render_compare_title, render_files_tab,
+            render_tab_titles, CommitChangesState, CommitFiles, CommitFilesState, DetailTab,
         },
         diff::{Step, CONVERTED_DIFF},
         file_tree::{Entry, FileTreeState, TreeView},
@@ -58,6 +58,8 @@ pub enum DetailFocus {
     Files,
     // the diff or preview beside the files
     Pane,
+    // the commits of a submodule, in place of its diff
+    Submodule,
 }
 
 // How the changes and the files tab show their files, which the app keeps for when the details
@@ -130,6 +132,24 @@ struct Loaded {
     compared: Option<CommitFiles>,
 }
 
+// How far the details of the commit selected, or of a comparison, are loaded. `focus` is put back
+// once they are, see `restore_focus`; moving to another commit drops it.
+#[derive(Debug)]
+enum Loading {
+    Done,
+    // once drawn or used, see `load_selected`: the commit opened or moved to, or a comparison
+    Waiting {
+        load: Load,
+        focus: Option<DetailFocus>,
+    },
+    // on another thread, the details saying so meanwhile, see `load_selected_in_background`
+    Started {
+        load: Load,
+        job: Job<Loaded>,
+        focus: Option<DetailFocus>,
+    },
+}
+
 #[derive(Debug)]
 pub struct DetailView<'a> {
     commit_list_state: CommitListState<'a>,
@@ -143,21 +163,12 @@ pub struct DetailView<'a> {
     // searching the diff of the changes tab, or the preview of the files tab, while it has the focus
     pane_query: TreeQuery,
 
-    commit: Commit,
+    commit: &'a Commit,
     changes: Arc<[FileChange]>,
-    refs: Vec<Ref>,
     compare: Comparing<'a>,
     // the commit list above has the focus (1), moving the selection shows the details of each commit
     list_focused: bool,
-    // what to load once drawn or used, see `load_selected`: the commit opened or moved to, or a
-    // comparison
-    stale: Option<Load>,
-    // what loads on another thread, the details saying so meanwhile, see
-    // `load_selected_in_background`
-    loading: Option<(Load, Job<Loaded>)>,
-    // the focus to put back once that is loaded, see `restore_focus`; dropped by moving to
-    // another commit
-    focus_once_loaded: Option<DetailFocus>,
+    loading: Loading,
     repository: &'a Repository,
 
     ctx: Rc<AppContext>,
@@ -174,7 +185,7 @@ impl Loads for DetailView<'_> {
         // drawn, see `update_layout`, which a key acting before that waits for
         let tree = self.tab == DetailTab::Files && !self.files_state.is_tree_loaded();
         let commit = !self.moves_commit(event);
-        let details = self.loading.is_some() || self.stale.is_some();
+        let details = !matches!(self.loading, Loading::Done);
         let search = self.list_focused && searching_waits(self.as_list_state(), event);
         (commit && (details || tree)) || (self.needs_pane(event) && pane.is_some()) || search
     }
@@ -210,9 +221,7 @@ impl<'a> DetailView<'a> {
     ) -> DetailView<'a> {
         let commit = repository
             .commit(&shown)
-            .expect("the details open on a commit of the repository")
-            .clone();
-        let refs = repository.refs(&shown).to_vec();
+            .expect("the details open on a commit of the repository");
         DetailView {
             commit_list_state,
             commit_detail_state: ScrollState::default(),
@@ -220,22 +229,23 @@ impl<'a> DetailView<'a> {
             changes_state: CommitChangesState::with_files(
                 repository,
                 ctx.clone(),
+                tx.clone(),
                 None,
                 shown.clone(),
                 CommitFiles::none(views.changes),
             ),
-            files_state: CommitFilesState::new(repository, &commit, views.files),
+            files_state: CommitFilesState::new(repository, commit, views.files, tx.clone()),
             changes_query: TreeQuery::default(),
             files_query: TreeQuery::default(),
             pane_query: TreeQuery::default(),
             commit,
             changes: Arc::default(),
-            refs,
             compare: Comparing::No,
             list_focused: false,
-            stale: Some(Load::Commit(shown)),
-            loading: None,
-            focus_once_loaded: None,
+            loading: Loading::Waiting {
+                load: Load::Commit(shown),
+                focus: None,
+            },
             repository,
             ctx,
             tx,
@@ -292,18 +302,19 @@ impl<'a> DetailView<'a> {
         let changes = CommitChangesState::with_files(
             self.repository,
             self.ctx.clone(),
+            self.tx.clone(),
             Some(base.clone()),
             target.clone(),
             CommitFiles::none(view),
         );
         self.swap_changes(changes).free_elsewhere();
         let shown = self.commit.commit_hash.clone();
-        self.loading = None;
-        self.stale = Some(Load::Compare {
+        let load = Load::Compare {
             shown,
             base,
             target,
-        });
+        };
+        self.loading = Loading::Waiting { load, focus: None };
         self.compare = Comparing::Shown(compare);
         self.show_tab(DetailTab::Changes);
     }
@@ -319,6 +330,8 @@ impl<'a> DetailView<'a> {
         let on = |focus: DetailFocus| move |v: &Self| v.focus() == focus;
         let files = on(Files);
         let pane = on(Pane);
+        // the diff, the preview or the submodule beside the files, which esc leaves first
+        let beside = |v: &Self| matches!(v.focus(), Pane | Submodule);
         let tab = |tab: DetailTab| move |v: &Self| v.tab == tab;
         // a row of the files, which a commit without changes has none of
         let entry = move |v: &Self| files(v) && v.selected_row().is_some();
@@ -338,7 +351,7 @@ impl<'a> DetailView<'a> {
             "back to diff",
             "Back to the diff of the two commits",
         )
-        .when(move |v| v.compare_parked() && v.focus() != Pane && !search_first(v));
+        .when(move |v| v.compare_parked() && !beside(v) && !search_first(v));
         // before closing the diff, as without it
         k.add(
             &[Cancel],
@@ -356,7 +369,7 @@ impl<'a> DetailView<'a> {
             .when(move |v| {
                 v.is_comparing()
                     && !v.compare_parked()
-                    && v.focus() != Pane
+                    && !beside(v)
                     && !(v.list_focused && v.as_list_state().is_branch_only())
                     && !search_first(v)
             });
@@ -387,7 +400,11 @@ impl<'a> DetailView<'a> {
             "Select the hunks of the diff, then their lines",
         )
         .when(|v| entry(v) && tab(DetailTab::Changes)(v))
-        .moves(|_| true);
+        .moves(|v| !v.changes_state.shows_submodule())
+        .short(|v| match v.changes_state.shows_submodule() {
+            true => "submodule".into(),
+            false => "select hunks".into(),
+        });
         k.add(
             &[Confirm],
             "select lines",
@@ -448,7 +465,7 @@ impl<'a> DetailView<'a> {
         // either picks are cleared before the details close, see `handle_event`
         let picks =
             |v: &Self| v.has_tree_picks() || !v.as_list_state().picked_commit_hashes().is_empty();
-        let closes = |v: &Self| !v.list_focused && v.focus() != Pane && !v.is_comparing();
+        let closes = move |v: &Self| !v.list_focused && !beside(v) && !v.is_comparing();
         k.add(
             &[Cancel],
             "clear picks",
@@ -464,9 +481,9 @@ impl<'a> DetailView<'a> {
         k.add(
             &[Cancel],
             "back",
-            "Back from the diff or preview to the files",
+            "Back from the diff, preview or submodule to the files",
         )
-        .when(pane);
+        .when(beside);
         k.add(&[NextTab, PreviousTab], "tab", "Show the next/previous tab")
             .when(|v| !v.list_focused && !v.shows_compare());
         register_commit_link_keys(k, on(Info), on(Info));
@@ -585,15 +602,14 @@ impl<'a> DetailView<'a> {
     pub fn move_focus(&mut self, direction: Direction) -> bool {
         use DetailFocus::*;
         match (direction, self.focus(), self.tab) {
-            (Direction::Up, Info | Files | Pane, _) => self.focus_list(),
+            (Direction::Up, Info | Files | Pane | Submodule, _) => self.focus_list(),
             (Direction::Down, List, _) => self.show_tab(self.tab),
             // into the diff or preview beside the files, and back
-            (Direction::Right, Files, DetailTab::Changes) => {
-                return self.changes_state.pane.enter()
-            }
+            (Direction::Right, Files, DetailTab::Changes) => return self.changes_state.enter(),
             (Direction::Right, Files, DetailTab::Files) => return self.files_state.enter(),
             (Direction::Left, Pane, DetailTab::Changes) => return self.changes_state.pane.back(),
             (Direction::Left, Pane, DetailTab::Files) => return self.files_state.back(),
+            (Direction::Left, Submodule, _) => self.changes_state.leave(),
             _ => return false,
         }
         true
@@ -603,6 +619,9 @@ impl<'a> DetailView<'a> {
         let pane = match self.tab {
             _ if self.list_focused => return DetailFocus::List,
             DetailTab::Info => return DetailFocus::Info,
+            DetailTab::Changes if self.changes_state.is_submodule_focused() => {
+                return DetailFocus::Submodule
+            }
             DetailTab::Changes => self.changes_state.pane.is_focused(),
             DetailTab::Files => self.files_state.is_preview_focused(),
         };
@@ -649,7 +668,7 @@ impl<'a> DetailView<'a> {
             Target::DetailFiles => {
                 self.list_focused = false;
                 if row.is_none() {
-                    self.changes_state.pane.leave();
+                    self.changes_state.leave();
                     self.files_state.back();
                 }
                 on_tab!(self, point(row, picks), {});
@@ -663,6 +682,11 @@ impl<'a> DetailView<'a> {
                     DetailTab::Files => self.files_state.point_preview(row, picks),
                     DetailTab::Info => {}
                 }
+                true
+            }
+            Target::Submodule => {
+                self.list_focused = false;
+                self.changes_state.enter();
                 true
             }
             _ => false,
@@ -683,21 +707,23 @@ impl<'a> DetailView<'a> {
     // Puts the focus back where it was before the page was reloaded: on the commit list, in the
     // diff or preview, or on the files, where the tab leaves it.
     pub fn restore_focus(&mut self, focus: DetailFocus) {
-        if self.stale.is_some() || self.loading.is_some() {
-            self.focus_once_loaded = Some(focus);
+        if let Loading::Waiting { focus: kept, .. } | Loading::Started { focus: kept, .. } =
+            &mut self.loading
+        {
+            *kept = Some(focus);
             return;
         }
         match focus {
             DetailFocus::List => self.focus_list(),
-            DetailFocus::Pane => match self.tab {
+            DetailFocus::Pane | DetailFocus::Submodule => match self.tab {
                 // entered once loaded in the background
                 DetailTab::Changes => {
-                    self.changes_state.ensure_loaded_in_background(&self.tx);
-                    self.changes_state.pane.enter();
+                    self.changes_state.ensure_loaded_in_background();
+                    self.changes_state.enter();
                 }
                 // entered once loaded in the background
                 DetailTab::Files => {
-                    self.files_state.ensure_loaded_in_background(&self.tx);
+                    self.files_state.ensure_loaded_in_background();
                     self.files_state.enter();
                 }
                 DetailTab::Info => {}
@@ -711,7 +737,7 @@ impl<'a> DetailView<'a> {
     pub fn scope(&self) -> Scope {
         match self.focus() {
             DetailFocus::List => Scope::CommitList,
-            DetailFocus::Pane => Scope::DetailsPane,
+            DetailFocus::Pane | DetailFocus::Submodule => Scope::DetailsPane,
             DetailFocus::Info | DetailFocus::Files => Scope::Details,
         }
     }
@@ -719,7 +745,10 @@ impl<'a> DetailView<'a> {
     // Whether the files of the changes or files tab have the focus, with the diff or preview
     // beside them.
     pub fn shows_tree(&self) -> bool {
-        matches!(self.focus(), DetailFocus::Files | DetailFocus::Pane)
+        matches!(
+            self.focus(),
+            DetailFocus::Files | DetailFocus::Pane | DetailFocus::Submodule
+        )
     }
 
     // Whether two commits are compared, also while the details of a commit in the comparison
@@ -746,7 +775,7 @@ impl<'a> DetailView<'a> {
     }
 
     // Whether the comparison is set aside for the details of a commit in it.
-    fn compare_parked(&self) -> bool {
+    pub fn compare_parked(&self) -> bool {
         matches!(self.compare, Comparing::Parked(..))
     }
 
@@ -760,6 +789,7 @@ impl<'a> DetailView<'a> {
         let changes = self.swap_changes(CommitChangesState::with_files(
             self.repository,
             self.ctx.clone(),
+            self.tx.clone(),
             None,
             self.commit.commit_hash.clone(),
             CommitFiles::none(view),
@@ -815,12 +845,13 @@ impl<'a> DetailView<'a> {
                     || matches!(event, UserEvent::GoToParent | UserEvent::GoToChild)))
     }
 
-    // Whether `event` acts on the diff or preview beside the files: on it, moving through it too,
-    // or going into it.
+    // Whether `event` acts on the diff, preview or submodule beside the files: on it, moving through
+    // it too, or going into it.
     fn needs_pane(&self, event: UserEvent) -> bool {
+        let beside = matches!(self.focus(), DetailFocus::Pane | DetailFocus::Submodule);
         let into =
             !self.list_focused && matches!(event, UserEvent::Confirm | UserEvent::FocusRight);
-        !self.moves_commit(event) && (self.is_pane_focused() || into)
+        !self.moves_commit(event) && (beside || into)
     }
 
     pub fn handle_event(&mut self, event: UserEvent, key: KeyEvent) {
@@ -869,6 +900,14 @@ impl<'a> DetailView<'a> {
                 2 => self.list_focused = true,
                 3 => self.show_tab(self.tab),
                 _ => {}
+            }
+            return;
+        }
+        // read-only: its keys move through it, or leave it
+        if self.focus() == DetailFocus::Submodule {
+            match event {
+                UserEvent::Cancel => self.changes_state.leave(),
+                event => self.changes_state.navigate_submodule(event),
             }
             return;
         }
@@ -1078,8 +1117,7 @@ impl<'a> DetailView<'a> {
         let ctx = self.ctx.clone();
         let list_focused = page_focused && self.list_focused;
         if ctx.layout.borrow().shows(ZoomPanel::Commits) {
-            let ctx = ctx.clone();
-            render_commit_list_panel(f, list_area, self.as_mut_list_state(), ctx, list_focused);
+            render_commit_list_panel(f, list_area, self.as_mut_list_state(), &ctx, list_focused);
         }
         if !ctx.layout.borrow().shows(ZoomPanel::Details) {
             return;
@@ -1111,9 +1149,9 @@ impl<'a> DetailView<'a> {
         match self.tab {
             DetailTab::Info => {
                 let commit_detail = CommitDetail::new(
-                    &self.commit,
+                    self.commit,
                     &self.changes,
-                    &self.refs,
+                    self.repository.refs(&self.commit.commit_hash),
                     self.repository.head(),
                     self.repository.branch_tracking(),
                     focused,
@@ -1125,7 +1163,10 @@ impl<'a> DetailView<'a> {
             }
             DetailTab::Changes => {
                 let diff_search = self.pane_query.search();
-                CommitTab::new(self.ctx.clone(), diff_search, focused).render_changes(
+                render_changes_tab(
+                    &self.ctx,
+                    diff_search,
+                    focused,
                     detail_area,
                     f.buffer_mut(),
                     &mut self.changes_state,
@@ -1133,7 +1174,10 @@ impl<'a> DetailView<'a> {
             }
             DetailTab::Files => {
                 let preview_search = self.pane_query.search();
-                CommitTab::new(self.ctx.clone(), preview_search, focused).render_files(
+                render_files_tab(
+                    &self.ctx,
+                    preview_search,
+                    focused,
                     detail_area,
                     f.buffer_mut(),
                     &mut self.files_state,
@@ -1141,13 +1185,11 @@ impl<'a> DetailView<'a> {
             }
         }
         let tab = on_tab!(self, loading_since(), None);
-        let loading = self
-            .loading
-            .as_ref()
-            .map(|(_, job)| job.started())
-            .into_iter()
-            .chain(tab)
-            .min();
+        let details = match &self.loading {
+            Loading::Started { job, .. } => Some(job.started()),
+            Loading::Done | Loading::Waiting { .. } => None,
+        };
+        let loading = details.into_iter().chain(tab).min();
         let picked = on_tab!(self, picked_count(), 0);
         let whitespace = self.ctx.diff_options.get().whitespace;
         let changes = self.tab == DetailTab::Changes;
@@ -1194,7 +1236,7 @@ impl<'a> DetailView<'a> {
 
     #[cfg(test)]
     pub fn is_loading(&self) -> bool {
-        self.loading.is_some()
+        matches!(self.loading, Loading::Started { .. })
             || self.changes_state.loading_since().is_some()
             || self.changes_state.is_counting()
             || self.files_state.loading_since().is_some()
@@ -1204,8 +1246,8 @@ impl<'a> DetailView<'a> {
     // thread, or shows them once loaded.
     pub fn load_in_background(&mut self) {
         self.load_selected_in_background();
-        if self.loading.is_none() {
-            on_tab!(self, ensure_loaded_in_background(&self.tx), {});
+        if let Loading::Done = self.loading {
+            on_tab!(self, ensure_loaded_in_background(), {});
         }
     }
 
@@ -1227,8 +1269,9 @@ impl<'a> DetailView<'a> {
             // its height before the graph images are prepared keeps it to the rows shown
             let inner = panel_block(false, &self.ctx.color_theme).inner(panel_area);
             let side = changes_side_area(&self.ctx, inner);
+            // under the line saying how many commits there are
             self.changes_state
-                .set_submodule_height(side.height as usize);
+                .set_submodule_height(side.height.saturating_sub(1) as usize);
         }
     }
 
@@ -1468,7 +1511,7 @@ impl<'a> DetailView<'a> {
 
     // Loads the diff again, once the diffs are shown otherwise.
     pub fn reload_diff(&mut self) {
-        self.changes_state.reload_diff(&self.tx);
+        self.changes_state.reload_diff();
     }
 
     // Returns whether the event was handled by the files of the changes tab.
@@ -1478,7 +1521,7 @@ impl<'a> DetailView<'a> {
             return true;
         }
         // into the diff; a directory without one opens or closes
-        if event == UserEvent::Confirm && self.changes_state.pane.enter() {
+        if event == UserEvent::Confirm && self.changes_state.enter() {
             return true;
         }
         if event == UserEvent::Confirm && self.changes_state.is_converted() {
@@ -1814,34 +1857,40 @@ impl<'a> DetailView<'a> {
             return;
         }
         let selected = self.as_list_state().selected_commit_hash().clone();
-        self.stale = Some(Load::Commit(selected));
-        self.focus_once_loaded = None;
+        self.loading = Loading::Waiting {
+            load: Load::Commit(selected),
+            focus: None,
+        };
     }
 
     // Loads the details of the selected commit, when the selection moved since they were.
     // Before a key acts on them, waiting for those loading in the background.
     pub fn load_selected(&mut self) {
-        if let Some(load) = self.stale.take() {
-            self.loading = None;
-            let loaded = self.load_work(&load)(&Cancel::default());
-            self.show_loaded(load, loaded);
-        } else if let Some((load, job)) = self.loading.take() {
-            self.show_loaded(load, job.wait());
+        match std::mem::replace(&mut self.loading, Loading::Done) {
+            Loading::Done => {}
+            Loading::Waiting { load, focus } => {
+                let loaded = self.load_work(&load)(&Cancel::default());
+                self.show_loaded(load, loaded, focus);
+            }
+            Loading::Started { load, job, focus } => self.show_loaded(load, job.wait(), focus),
         }
     }
 
     // Before drawing: starts loading the details of the commit selected now on another thread,
     // the screen keeping up with the keys meanwhile, or shows them once loaded.
     fn load_selected_in_background(&mut self) {
-        if let Some(load) = self.stale.take() {
-            let work = self.load_work(&load);
-            // stopped once moved past or closed, see `Job::read`
-            self.loading = Some((load, Job::read(self.tx.clone(), work)));
-        }
-        if let Some(loaded) = self.loading.as_ref().and_then(|(_, job)| job.try_take()) {
-            if let Some((load, _)) = self.loading.take() {
-                self.show_loaded(load, loaded);
+        let (load, job, focus) = match std::mem::replace(&mut self.loading, Loading::Done) {
+            Loading::Done => return,
+            Loading::Waiting { load, focus } => {
+                // stopped once moved past or closed, see `Job::read`
+                let job = Job::read(self.tx.clone(), self.load_work(&load));
+                (load, job, focus)
             }
+            Loading::Started { load, job, focus } => (load, job, focus),
+        };
+        match job.try_take() {
+            Some(loaded) => self.show_loaded(load, loaded, focus),
+            None => self.loading = Loading::Started { load, job, focus },
         }
     }
 
@@ -1870,8 +1919,8 @@ impl<'a> DetailView<'a> {
         }
     }
 
-    // The details of the commit shown, see `Load`.
-    fn show_loaded(&mut self, load: Load, loaded: Loaded) {
+    // The details of the commit shown, see `Load`, and the focus to put back.
+    fn show_loaded(&mut self, load: Load, loaded: Loaded, focus: Option<DetailFocus>) {
         let Loaded {
             changes,
             files,
@@ -1881,29 +1930,34 @@ impl<'a> DetailView<'a> {
         let shown = load.shown().clone();
         let commit = repository
             .commit(&shown)
-            .expect("the details open on a commit of the repository")
-            .clone();
-        let refs = repository.refs(&shown).to_vec();
+            .expect("the details open on a commit of the repository");
         let changes_state = match (load, compared) {
             (Load::Compare { base, target, .. }, Some(compared)) => CommitChangesState::with_files(
                 repository,
                 self.ctx.clone(),
+                self.tx.clone(),
                 Some(base),
                 target,
                 compared,
             ),
-            _ => CommitChangesState::with_files(repository, self.ctx.clone(), None, shown, files),
+            _ => CommitChangesState::with_files(
+                repository,
+                self.ctx.clone(),
+                self.tx.clone(),
+                None,
+                shown,
+                files,
+            ),
         };
         self.swap_changes(changes_state).free_elsewhere();
         self.files_state
-            .set_commit(&commit, &changes.changes, &changes.gitlinks);
+            .set_commit(commit, &changes.changes, &changes.gitlinks);
         self.commit = commit;
         drop_elsewhere(std::mem::replace(&mut self.changes, changes.changes));
-        self.refs = refs;
 
         self.commit_detail_state.offset = 0;
         // the diff of the changes tab and the files load in the background, see `update_layout`
-        if let Some(focus) = self.focus_once_loaded.take() {
+        if let Some(focus) = focus {
             self.restore_focus(focus);
         }
     }

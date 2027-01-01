@@ -93,7 +93,12 @@ pub fn render_notices(
                 .collect();
         if lines.len() > MAX_LINES {
             lines.truncate(MAX_LINES);
-            lines[MAX_LINES - 1].push('…');
+            // in place of the last character of a full line
+            let last = &mut lines[MAX_LINES - 1];
+            if Line::raw(last.as_str()).width() >= text_width {
+                last.pop();
+            }
+            last.push('…');
         }
         let height = lines.len() as u16 + 2;
         if y + height > area.bottom() {
@@ -151,6 +156,17 @@ mod tests {
         // the key to dismiss them, like the hints of the status bar
         let y = find_row(&buf, "x dismiss");
         assert_key_style(&buf, column_of(&buf, y, "x dismiss"), y, &theme);
+    }
+
+    // Its last line full, the "…" saying there is more was cut off.
+    #[test]
+    fn test_long_notice_says_there_is_more() {
+        let theme = theme_with_bg();
+        let area = Rect::new(0, 0, 60, 20);
+        let mut buf = Buffer::empty(area);
+        let notices = [Notice::error("x".repeat(1000), Instant::now())];
+        render_notices(&notices, "k", area, &mut buf, &theme);
+        find_row(&buf, "x…");
     }
 
     #[test]

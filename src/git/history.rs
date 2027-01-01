@@ -63,9 +63,9 @@ impl Repository {
     }
 
     // The commits changing the file at `path`, or a file in the folder, its path ending with a
-    // slash, in the history of HEAD and of `start`, renames of a file followed, the newest first; with the index of the last one changing it as of `start`. As
-    // work to run on another thread, stopping early once the job it runs for is dropped, see
-    // `Job::read`.
+    // slash, in the history of HEAD and of `start`, renames of a file followed, the newest first;
+    // with the index of the last one changing it as of `start`. As work to run on another thread,
+    // stopping early once the job it runs for is dropped, see `Job::read`.
     pub fn file_history_work(
         &self,
         start: &CommitHash,

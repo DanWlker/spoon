@@ -412,6 +412,11 @@ fn sort_newest_first(repository: &Repository, mut hashes: Vec<CommitHash>) -> Ve
     hashes
 }
 
+// Whether rebasing stashes the local changes around it, unless the config says not to.
+fn rebase_auto_stash(repository: &Repository) -> bool {
+    repository.config_bool("rebase.autostash") != Some(false)
+}
+
 // Rebasing the current `branch` onto `onto`, shown as `label`.
 fn rebase(repository: &Repository, branch: &str, onto: String, label: &str) -> GitDialog {
     let conflict = rebase_conflict(repository, &onto);
@@ -421,7 +426,7 @@ fn rebase(repository: &Repository, branch: &str, onto: String, label: &str) -> G
             .config("rebase.updateRefs")
             .is_some_and(|value| parse_git_bool(&value) == Some(true)),
     };
-    let auto_stash = repository.remote_info().rebase_auto_stash;
+    let auto_stash = rebase_auto_stash(repository);
     GitDialog::rebase(branch, onto, label, auto_stash, between).conflicting(conflict)
 }
 
@@ -560,13 +565,7 @@ fn squash(
     let base = base.map(|h| h.as_str().to_string());
     // the parent is squashed into too, so it is rewritten as well
     let pushed = repository.upstream_containing(parent.as_str());
-    Ok(GitDialog::squash(
-        branch,
-        commits,
-        base,
-        repository.remote_info().rebase_auto_stash,
-    )
-    .pushed(pushed))
+    Ok(GitDialog::squash(branch, commits, base, rebase_auto_stash(repository)).pushed(pushed))
 }
 
 // Drops the commits, rebasing from the parent of the oldest one.
@@ -596,7 +595,7 @@ fn drop_commits(
         repository.replay_conflict_work(base, &[&range], &dropped)
     });
     let pushed = repository.upstream_containing(oldest.as_str());
-    let auto_stash = repository.remote_info().rebase_auto_stash;
+    let auto_stash = rebase_auto_stash(repository);
     let dialog = GitDialog::drop(branch, commits, base, auto_stash, behind_head).pushed(pushed);
     Ok(match conflict {
         Some(conflict) => dialog.conflicting(conflict),
@@ -628,7 +627,7 @@ fn amend(
         branch,
         dialog_commit(repository, commit),
         base,
-        repository.remote_info().rebase_auto_stash,
+        rebase_auto_stash(repository),
     );
     let pushed = repository.upstream_containing(commit.as_str());
     Ok(GraphCommand::Dialog(Box::new(dialog.pushed(pushed))))

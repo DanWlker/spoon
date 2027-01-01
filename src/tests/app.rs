@@ -590,7 +590,7 @@ fn compared(app: &App) -> Option<Vec<String>> {
 
 fn draft(app: &App) -> String {
     match &app.view {
-        View::LocalChanges(view) => view.context().commit_draft_message(),
+        View::LocalChanges(view) => view.state.snapshot().commit_draft_message(),
         _ => panic!("not on the local changes page"),
     }
 }
@@ -598,7 +598,7 @@ fn draft(app: &App) -> String {
 // The file selected in the local changes page.
 fn local_change_path(app: &App) -> Option<String> {
     match &app.view {
-        View::LocalChanges(view) => view.context().selected_path,
+        View::LocalChanges(view) => view.state.snapshot().selected_path,
         _ => panic!("not on the local changes page"),
     }
 }
@@ -718,6 +718,78 @@ fn test_wheel_scrolls_the_sidebar_past_its_selection() {
     }
     steps.extend([shown("b59", true), shown("b00", false)]);
     harness.run(steps);
+}
+
+// The commits of a submodule a commit moves are scrolled in the details as on the local changes
+// page: by the wheel, and by the keys once entered. Only the first ones could be read.
+#[test]
+fn test_submodule_commits_scroll_in_the_details() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path());
+    let base = dir.path().join("base");
+    std::fs::create_dir(&base).unwrap();
+    git(&base, &["init", "-q", "-b", "main"]);
+    let commit = |repository: &Path, message: &str| {
+        let output = crate::git::git_command()
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(["commit", "-q", "--allow-empty", "-m", message])
+            .env("GIT_COMMITTER_DATE", "2099-01-01 00:00:00 +0000")
+            .current_dir(repository)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    commit(&base, "base");
+    let url = base.to_str().unwrap();
+    let allow = ["-c", "protocol.file.allow=always"];
+    git(
+        &path,
+        &[&allow[..], &["submodule", "add", url, "sub"]].concat(),
+    );
+    git(&path, &["commit", "-q", "-m", "add sub"]);
+    for i in 0..60 {
+        commit(&path.join("sub"), &format!("subcommit{i:02}"));
+    }
+    git(&path, &["add", "sub"]);
+    commit(&path, "bump");
+
+    let shown = |first: bool, last: bool| {
+        screen(move |screen| {
+            let seen = ["subcommit59", "subcommit00"].map(|commit| screen.contains(commit));
+            assert_eq!(seen, [first, last], "{screen}");
+        })
+    };
+    let takes = |event, expected| {
+        check(move |app: &App| assert_eq!(app.view.keys().takes(event), expected))
+    };
+    use crate::keybind::UserEvent::{Edit, Search, Select};
+    let files = || detail_focus(DetailFocus::Files, DetailTab::Changes);
+    let submodule = || detail_focus(DetailFocus::Submodule, DetailTab::Changes);
+    let mut steps = vec![keys("3 ]"), files(), shown(true, false)];
+    // entered: read-only, its keys only move through it
+    steps.extend([
+        keys("enter"),
+        submodule(),
+        keys("shift-g"),
+        shown(false, true),
+    ]);
+    steps.extend([
+        takes(Search, false),
+        takes(Edit, false),
+        takes(Select, false),
+    ]);
+    steps.extend([keys("g g"), shown(true, false)]);
+    // kept through a reload
+    steps.extend([outside_git(&["tag", "elsewhere"]), tick(), submodule()]);
+    steps.extend([keys("esc"), files(), keys("ctrl-l"), submodule()]);
+    steps.extend([keys("ctrl-h"), files()]);
+    // the wheel, where it points
+    steps.extend([0; 30].map(|_| mouse_on("added", TestGesture::WheelDown)));
+    steps.extend([submodule(), shown(false, true)]);
+    // a click on the files goes back to them
+    steps.extend([mouse_on("M", TestGesture::Click), files()]);
+    Harness::new(&path, launch()).run(steps);
 }
 
 // i ignores the picked files of the details with the cursor on the root row too: it took the key
@@ -2957,7 +3029,7 @@ fn test_paste_is_typed() {
                 panic!("no local changes page")
             };
             assert_eq!(
-                view.context().commit_draft_message(),
+                view.state.snapshot().commit_draft_message(),
                 "summary\n\nfn main() {\n\tcall();\n}"
             );
         }),
@@ -7654,6 +7726,42 @@ fn test_this_branch_only_of_a_commit_shows_all_again() {
         }),
         this(),
         check(|app| assert_eq!(graph_note(app), None)),
+    ]);
+}
+
+// Enter on the list of a comparison shows the details of the selected commit over it, and esc brings
+// the comparison back, the files it was on with it.
+#[test]
+fn test_details_over_a_comparison_and_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = repository(dir.path());
+    std::fs::write(path.join("g.txt"), "g\n").unwrap();
+    git(&path, &["add", "g.txt"]);
+    git(&path, &["commit", "-q", "-m", "c3"]);
+    let shows = |parked: bool, paths: &'static [&'static str], selected: &'static str| {
+        check(move |app| {
+            assert!(compared(app).is_some());
+            let View::Detail(view) = &app.view else {
+                panic!("no details");
+            };
+            assert_eq!(view.compare_parked(), parked);
+            assert_eq!(view.changed_paths(), paths);
+            assert_eq!(view.selected_path().as_deref(), Some(selected));
+        })
+    };
+    let mut harness = Harness::new(&path, launch());
+    harness.run(vec![
+        // c1 with HEAD: f.txt and g.txt, the second selected
+        keys("2 shift-g shift-d j"),
+        shows(false, &["f.txt", "g.txt"], "g.txt"),
+        // the details of c3, selected in the list, over it
+        keys("2 g g enter"),
+        detail_focus(DetailFocus::Info, DetailTab::Info),
+        keys("]"),
+        shows(true, &["g.txt"], "g.txt"),
+        keys("esc"),
+        detail_focus(DetailFocus::List, DetailTab::Changes),
+        shows(false, &["f.txt", "g.txt"], "g.txt"),
     ]);
 }
 

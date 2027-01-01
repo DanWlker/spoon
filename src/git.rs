@@ -4,7 +4,6 @@
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Instant,
 };
 
 use jiff::ZonedDateTime;
@@ -44,7 +43,7 @@ pub use submodule::{submodule_gitlink_at, submodule_info};
 use task::{
     check_attr, command_line_parts, git_output, git_output_bytes, git_output_bytes_until,
     git_output_with_status, git_run_until, index_entries, lock, output_result, run_logged,
-    tree_entries, GITLINK,
+    tree_entries, untracked_at, GITLINK,
 };
 pub use task::{
     command_log, fits_a_command_line, git_arg, git_bytes, git_command, is_binary, is_kept_byte,
@@ -309,8 +308,6 @@ pub struct Repository {
     // why `git status` failed when loaded in a working tree, like a required filter failing, see
     // `local_changes_error`
     local_changes_error: Option<String>,
-    // when the last ones it holds started loading, see `set_local_changes`
-    local_changes_started: Mutex<Instant>,
     // the fingerprint of the refs when loaded, see `refs_snapshot`
     refs_snapshot: Option<String>,
     // the operation stopped and waiting when loaded, see `operation_in_progress`
@@ -414,6 +411,18 @@ impl Repository {
         self.ref_map.get(commit_hash).map_or(&[], Vec::as_slice)
     }
 
+    // The message and commit of the stash `named`, as loaded.
+    pub fn stash(&self, named: &str) -> Option<(&str, &CommitHash)> {
+        self.ref_map.values().flatten().find_map(|r| match r {
+            Ref::Stash {
+                name,
+                message,
+                target,
+            } if name == named => Some((message.as_str(), target)),
+            _ => None,
+        })
+    }
+
     // The commit of the ref `named`, looked for in place: the sidebar asks on each key, with
     // tens of thousands of tags.
     pub fn ref_target(&self, named: &NamedRef) -> Option<&CommitHash> {
@@ -434,23 +443,17 @@ impl Repository {
 
     // The loaded commits on the history of HEAD, walked once.
     pub fn head_history(&self) -> &FxHashSet<CommitHash> {
-        self.head_history.get_or_init(|| self.walk_head_history())
-    }
-
-    fn walk_head_history(&self) -> FxHashSet<CommitHash> {
-        // the commit checked out, as `head_commit` takes it
-        let tip = match &self.head {
-            Head::Branch { target, .. } | Head::Detached { target } => Some(target),
-            Head::Unborn { .. } | Head::None => None,
-        };
-        let mut history = FxHashSet::default();
-        let mut pending: Vec<&CommitHash> = tip.into_iter().collect();
-        while let Some(hash) = pending.pop() {
-            if self.commit_indices.contains_key(hash) && history.insert(hash.clone()) {
-                pending.extend(self.parents_hash(hash));
+        self.head_history.get_or_init(|| {
+            let tip = self.head_commit();
+            let mut history = FxHashSet::default();
+            let mut pending: Vec<&CommitHash> = tip.iter().collect();
+            while let Some(hash) = pending.pop() {
+                if self.commit_indices.contains_key(hash) && history.insert(hash.clone()) {
+                    pending.extend(self.parents_hash(hash));
+                }
             }
-        }
-        history
+            history
+        })
     }
 
     pub fn remote_url(&self, remote: &str) -> Option<String> {

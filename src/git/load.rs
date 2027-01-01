@@ -57,7 +57,6 @@ impl Repository {
         let refs_snapshot = refs_snapshot(path, &files).ok();
         let mailmap = load_mailmap(path, toplevel.is_some());
         // what doesn't depend on the commits loads alongside them
-        let local_changes_started = Instant::now();
         std::thread::scope(|scope| {
             let work_tree = WorkTree {
                 path: path.to_path_buf(),
@@ -91,13 +90,12 @@ impl Repository {
             // nothing shown yet to keep when `git status` fails otherwise
             let local_changes = joined(local_changes).unwrap_or_else(|err| {
                 repository.local_changes_error = toplevel.is_some().then_some(err);
-                FilesSnapshot::of(Default::default(), 0, local_changes_started)
+                FilesSnapshot::of(Default::default(), 0, Instant::now())
             });
             repository.loaded_local_changes = Mutex::new(LoadedFiles {
                 files: local_changes,
                 seen: Seen::First,
             });
-            repository.local_changes_started = Mutex::new(local_changes_started);
             repository.refs_snapshot = refs_snapshot;
             (repository.operation, repository.rebase_progress) = joined(operation);
             repository.branches = joined(branches);
@@ -165,7 +163,6 @@ impl Repository {
                 seen: Seen::First,
             }),
             local_changes_error: None,
-            local_changes_started: Mutex::new(Instant::now()),
             refs_snapshot: None,
             operation: None,
             rebase_progress: None,
@@ -807,7 +804,7 @@ fn load_refs(path: &Path) -> (RefMap, Head) {
                     target: hash.into(),
                 }
             };
-        } else if let Some(r) = parse_branch_refs(hash, refs) {
+        } else if let Some(r) = parse_branch_refs(path, hash, refs) {
             ref_map.entry(hash.into()).or_default().push(r);
         } else if let Some(r) = parse_tag_refs(hash, refs) {
             // if annotated tag exists, it will be overwritten by the following line of the same tag
@@ -834,16 +831,19 @@ fn merge_ref_maps(m1: &mut RefMap, m2: RefMap) {
     }
 }
 
-fn parse_branch_refs(hash: &str, refs: &str) -> Option<Ref> {
+fn parse_branch_refs(path: &Path, hash: &str, refs: &str) -> Option<Ref> {
     if let Some(name) = refs.strip_prefix("refs/heads/") {
         Some(Ref::Branch {
             name: name.into(),
             target: hash.into(),
         })
     } else if let Some(name) = refs.strip_prefix("refs/remotes/") {
-        // "origin/HEAD" only points at the default branch of the remote, which is shown already
-        if name.ends_with("/HEAD") {
-            return None;
+        // "origin/HEAD" only points at the default branch of the remote, which is shown already; the
+        // remotes are asked for only where it could be a branch like "fix/HEAD" too
+        if let Some(remote) = name.strip_suffix("/HEAD") {
+            if !remote.contains('/') || load_remotes(path).iter().any(|r| r == remote) {
+                return None;
+            }
         }
         Some(Ref::RemoteBranch {
             name: name.into(),
@@ -1210,6 +1210,42 @@ mod tests {
         };
         assert_eq!(name, "stash@{0}");
         assert!(repository.commit(target).is_some());
+    }
+
+    // Only the HEAD of a remote is left out, not a branch of it named like "fix/HEAD".
+    #[test]
+    fn test_remote_branch_named_like_a_head() {
+        use crate::test_support::git::{git, GitRepository};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let repo = GitRepository::new(path);
+        repo.init();
+        repo.commit("first", "2024-01-01");
+        for remote in ["origin", "team/fork"] {
+            git(path, &["remote", "add", remote, "/nowhere"]);
+            for branch in ["main", "fix/HEAD"] {
+                let branch = format!("refs/remotes/{remote}/{branch}");
+                git(path, &["update-ref", &branch, "HEAD"]);
+            }
+            let [head, main] = ["HEAD", "main"].map(|r| format!("refs/remotes/{remote}/{r}"));
+            git(path, &["symbolic-ref", &head, &main]);
+        }
+        let repository = Repository::load(path, SortCommit::Chronological, None).unwrap();
+        let refs = repository.all_refs();
+        let remote = refs
+            .iter()
+            .filter(|r| matches!(r, Ref::RemoteBranch { .. }));
+        let names: Vec<&str> = remote.map(|r| r.name()).collect();
+        assert_eq!(
+            names,
+            [
+                "origin/fix/HEAD",
+                "origin/main",
+                "team/fork/fix/HEAD",
+                "team/fork/main"
+            ]
+        );
     }
 
     // A repository in a folder whose name isn't UTF-8 couldn't be opened: its paths were read

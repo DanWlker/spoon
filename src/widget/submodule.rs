@@ -1,11 +1,11 @@
-use std::{rc::Rc, sync::Arc, time::Instant};
+use std::{sync::Arc, time::Instant};
 
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Layout, Rect},
     style::Stylize,
     text::Line,
-    widgets::{Paragraph, StatefulWidget, Widget},
+    widgets::{Paragraph, Widget},
 };
 
 use crate::{
@@ -17,7 +17,7 @@ use crate::{
     keybind::UserEvent,
     layout::{RowMap, Target},
     widget::{
-        commit_list::{mark_commit_list_bar, CommitList, CommitListState, Dimming},
+        commit_list::{mark_commit_list_bar, render_commit_list, CommitListState, Dimming},
         diff::Step,
         style::{placeholder, render_panel, render_panel_scrollbar, render_scrollbar, tabs_shown},
     },
@@ -77,15 +77,14 @@ struct Loading<'a> {
 impl<'a> SubmodulePanel<'a> {
     // The same, between the two gitlinks a page compares, like the index and the submodule's HEAD
     // on the local changes page, or two commits of its history. Its commits load on another thread
-    // with the app's `tx`, see `poll`; without it, as in the tests, right away.
+    // with the app's `tx`, see `poll`.
     pub fn between(
         repository: &'a Repository,
-        ctx: &AppContext,
         path: &str,
         from: &str,
         to: Option<&str>,
         uncommitted: Option<usize>,
-        tx: Option<&Sender>,
+        tx: &Sender,
     ) -> Self {
         let key = submodule_key(path, from, to);
         let panel = |shows| Self {
@@ -132,15 +131,12 @@ impl<'a> SubmodulePanel<'a> {
         };
         let path = path.to_string();
         let forward = (from.to_string(), to.to_string());
-        panel(match tx {
-            Some(tx) => Shows::Loading(Loading {
-                repository,
-                path,
-                forward,
-                job: Job::read(tx.clone(), work),
-            }),
-            None => shows_loaded(ctx, repository, &path, &forward, work(&Cancel::default())),
-        })
+        panel(Shows::Loading(Loading {
+            repository,
+            path,
+            forward,
+            job: Job::read(tx.clone(), work),
+        }))
     }
 
     // Before drawing: the commits loaded on another thread, once they are.
@@ -253,7 +249,7 @@ impl<'a> SubmodulePanel<'a> {
     // scrollbar on the border, the note and the commits inside.
     pub fn render_framed(
         &mut self,
-        ctx: &Rc<AppContext>,
+        ctx: &AppContext,
         area: Rect,
         buf: &mut Buffer,
         title: Line,
@@ -274,7 +270,7 @@ impl<'a> SubmodulePanel<'a> {
     // `scrollbar`, one column beside `area`.
     pub fn render_bare(
         &mut self,
-        ctx: &Rc<AppContext>,
+        ctx: &AppContext,
         area: Rect,
         scrollbar: Rect,
         buf: &mut Buffer,
@@ -293,7 +289,7 @@ impl<'a> SubmodulePanel<'a> {
     // scrollbar. None when there is nothing to scroll.
     fn render_content(
         &mut self,
-        ctx: &Rc<AppContext>,
+        ctx: &AppContext,
         inner: Rect,
         buf: &mut Buffer,
         focused: bool,
@@ -350,7 +346,7 @@ impl<'a> SubmodulePanel<'a> {
         };
         list.update_height(list_area.height as usize);
         let (total, offset) = (list.len(), list.offset());
-        StatefulWidget::render(CommitList::new(ctx.clone()), list_area, buf, &mut **list);
+        render_commit_list(ctx, list_area, buf, list);
         mark_commit_list_bar(buf, list_area, list, focused, theme);
         Some((total, offset))
     }

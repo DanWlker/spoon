@@ -42,7 +42,7 @@ pub enum LineCursor {
 // The lines of a file at a commit, with a selected line moving in them and a search: the preview of
 // the files tab, and the text of the blame. The scroll counts the screen rows the lines wrap to, so
 // long lines are read whole, see `WrapMap`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct FileText {
     // shared with the thread measuring them wrapped, see `rewrap`
     lines: Arc<[String]>,
@@ -55,19 +55,23 @@ pub struct FileText {
     // the screen rows the lines wrap to, and the scroll among them
     wrap: WrapMap,
     scroll_state: ScrollState,
-    // the app's, to measure many lines wrapped on another thread, see `measure_in_background`;
-    // without it, as in the tests, right away
-    tx: Option<Sender>,
+    // the app's, to measure many lines wrapped on another thread, see `rewrap`
+    tx: Sender,
     // the lines wrapped measuring on another thread, see `rewrap`
     measuring: Option<Measuring>,
 }
 
 impl FileText {
-    // Measures many lines wrapped on another thread, waking the app up with `tx` once done, see
-    // `rewrap`.
-    pub fn measure_in_background(&mut self, tx: &Sender) {
-        if self.tx.is_none() {
-            self.tx = Some(tx.clone());
+    pub fn new(tx: Sender) -> Self {
+        FileText {
+            lines: Arc::default(),
+            selected: 0,
+            visual: VisualSelection::default(),
+            selection: Picks::default(),
+            wrap: WrapMap::default(),
+            scroll_state: ScrollState::default(),
+            tx,
+            measuring: None,
         }
     }
 
@@ -337,7 +341,7 @@ impl FileText {
         let map = rewrap(
             &self.wrap,
             &mut self.measuring,
-            self.tx.as_ref(),
+            &self.tx,
             (width, ctx.wrap.get(), DiffLayout::Unified),
             NearScreen {
                 top,
@@ -475,7 +479,7 @@ mod tests {
         let ctx = test_ctx();
         let area = Rect::new(0, 0, 40, 10);
         let lines: Vec<String> = (1..=40).map(|i| format!("line {i}")).collect();
-        let mut text = FileText::default();
+        let mut text = FileText::new(Sender::unheard());
         text.set_lines(lines);
         // draw once, to give the scroll the height it moves by
         text.render(
@@ -506,7 +510,7 @@ mod tests {
         let ctx = test_ctx();
         ctx.wrap.set(true);
         let area = Rect::new(0, 0, 20, 5);
-        let mut text = FileText::default();
+        let mut text = FileText::new(Sender::unheard());
         text.set_lines(vec!["x".repeat(200)]);
         let rows = text.render(
             area,
@@ -536,7 +540,7 @@ mod tests {
         let ctx = test_ctx();
         let area = Rect::new(0, 0, 40, 10);
         let lines: Vec<String> = (1..=40).map(|i| format!("line {i}")).collect();
-        let mut text = FileText::default();
+        let mut text = FileText::new(Sender::unheard());
         text.set_lines(lines);
         let draw = |text: &mut FileText| {
             text.render(
@@ -565,7 +569,7 @@ mod tests {
         let ctx = test_ctx();
         let area = Rect::new(0, 0, 40, 10);
         let lines: Vec<String> = (1..=40).map(|i| format!("line {i}")).collect();
-        let mut text = FileText::default();
+        let mut text = FileText::new(Sender::unheard());
         text.set_lines(lines);
         text.render(
             area,
@@ -614,7 +618,7 @@ mod tests {
         let ctx =
             crate::test_support::ui::test_ctx_of(crate::color::ColorTheme::default(), ui_config);
         let area = Rect::new(0, 0, 40, 10);
-        let mut text = FileText::default();
+        let mut text = FileText::new(Sender::unheard());
         text.set_lines((1..=40).map(|i| format!("line {i}")).collect());
         let mut buf = Buffer::empty(area);
         text.render(
@@ -634,7 +638,7 @@ mod tests {
     // selection went over, and v v on a picked line unpicks it. Lines only used to add up.
     #[test]
     fn test_lines_picked_like_the_rows_of_a_list() {
-        let mut text = FileText::default();
+        let mut text = FileText::new(Sender::unheard());
         text.set_lines(["a", "b", "c", "d"].map(String::from).to_vec());
         text.toggle_visual();
         text.step(Step::Next);
@@ -651,7 +655,7 @@ mod tests {
     // v selects from the line it starts on to the selected one, which the movement keys move.
     #[test]
     fn test_visual_selection_copies_the_lines_between() {
-        let mut text = FileText::default();
+        let mut text = FileText::new(Sender::unheard());
         text.set_lines(["one", "two", "three", "four"].map(String::from).to_vec());
         assert_eq!(text.selected_text().as_deref(), Some("one"));
 
@@ -689,7 +693,7 @@ mod tests {
         let ctx = test_ctx();
         let area = Rect::new(0, 0, 40, 10);
         let lines: Vec<String> = (1..=40).map(|i| format!("line {i}")).collect();
-        let mut text = FileText::default();
+        let mut text = FileText::new(Sender::unheard());
         text.set_lines(lines);
         let draw = |text: &mut FileText| {
             text.render(
@@ -719,7 +723,7 @@ mod tests {
         let ctx = test_ctx();
         let area = Rect::new(0, 0, 40, 10);
         let lines: Vec<String> = (1..=4).map(|i| format!("line {i}")).collect();
-        let mut text = FileText::default();
+        let mut text = FileText::new(Sender::unheard());
         text.set_lines(lines);
         text.render(
             area,
@@ -743,7 +747,7 @@ mod tests {
     fn test_selection_fills_the_row_and_the_bar_follows_the_cursor() {
         let ctx = test_ctx();
         let area = Rect::new(2, 0, 20, 6);
-        let mut text = FileText::default();
+        let mut text = FileText::new(Sender::unheard());
         text.set_lines(["one", "two", "three", "four"].map(String::from).to_vec());
         text.toggle_visual();
         text.step(Step::Next);
@@ -791,7 +795,7 @@ mod tests {
     fn test_a_search_match_stays_visible_on_a_picked_line() {
         let ctx = test_ctx();
         let area = Rect::new(0, 0, 20, 3);
-        let mut text = FileText::default();
+        let mut text = FileText::new(Sender::unheard());
         text.set_lines(vec!["abc".into()]);
         text.toggle_visual();
         let mut buf = Buffer::empty(area);
@@ -833,9 +837,7 @@ mod tests {
                 None,
             );
         };
-        let ec = crate::event::EventController::without_terminal();
-        let mut text = FileText::default();
-        text.measure_in_background(&ec.sender());
+        let mut text = FileText::new(Sender::unheard());
         text.set_lines(vec!["x".repeat(40); 30_000]);
 
         draw(&mut text);

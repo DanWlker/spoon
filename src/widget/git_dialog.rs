@@ -2122,11 +2122,10 @@ impl GitDialog {
         ))
     }
 
-    // Local branches; `unmerged` are those whose commits are on no other branch, which it warns
-    // about, as their commits may be lost. `upstreams` are their upstreams still on
-    // their remotes, which a checkbox deletes too.
-    // Deletes `branches`, each with its commit as loaded: forced, as the warning says what is lost
-    // of it, so one moved meanwhile isn't deleted.
+    // Deletes the local `branches`, each with its commit as loaded, so one moved meanwhile isn't
+    // deleted: forced, as it warns about the `unmerged` ones, whose commits are on no other branch
+    // and may be lost. `upstreams` are their upstreams still on their remotes, which a checkbox
+    // deletes too.
     pub fn delete_branches(
         branches: Vec<(String, CommitHash)>,
         unmerged: Unmerged,
@@ -2150,7 +2149,7 @@ impl GitDialog {
         Self::with(" Delete branch ", "delete", intro, kind, form)
     }
 
-    // confirmed with the warning when it isn't merged
+    // The commands of `delete_branches`.
     fn delete_branches_command(
         &self,
         branches: &[(String, CommitHash)],
@@ -3572,7 +3571,6 @@ pub fn count_commits(n: usize) -> String {
     }
 }
 
-// The heading and the commits under it, at most a screenful.
 // "Delete the branch main", or the heading over a line for each name.
 fn names_intro(one: &str, many: &str, names: &[String]) -> Vec<String> {
     match names {
@@ -3610,14 +3608,13 @@ fn capped(mut items: Vec<String>, max: usize) -> Vec<String> {
     items
 }
 
-// "main", or "3 branches".
-// The one name, else how many: "3 branches".
 // The lines of a rebase's todo list doing `action` to each of `commits`.
 fn todo_of(commits: &[DialogCommit], action: &str) -> Vec<String> {
     let todo = commits.iter().map(|c| todo_action(c.hash.as_str(), action));
     todo.collect()
 }
 
+// The one name, "main", else how many: "3 branches".
 fn names_label(many: &str, names: &[String]) -> String {
     match names {
         [name] => name.clone(),
@@ -3652,6 +3649,7 @@ fn delete_on_remotes(branches: &[RemoteBranch]) -> Vec<GitArgs> {
         .collect()
 }
 
+// The heading and the commits under it, at most a screenful.
 fn commits_intro(heading: &str, commits: &[DialogCommit]) -> Vec<String> {
     let commits = commits.iter().map(|c| c.line.clone()).collect();
     let mut lines = vec![format!("{heading}:")];
@@ -3733,11 +3731,11 @@ fn file_lines<'f>(
 
 // A full hash shortened, also before a suffix like "^"; other arguments as they are.
 fn shorten_hash(arg: &str) -> std::borrow::Cow<'_, str> {
-    let is_hash = |hash: &str| hash.len() == 40 && hash.chars().all(|c| c.is_ascii_hexdigit());
-    match arg.get(..40) {
-        Some(hash) if is_hash(hash) && !arg[40..].starts_with(|c: char| c.is_ascii_hexdigit()) => {
-            format!("{}{}", &arg[..short_hash_len().min(40)], &arg[40..]).into()
-        }
+    let end = arg.find(|c: char| !c.is_ascii_hexdigit());
+    let (hash, suffix) = arg.split_at(end.unwrap_or(arg.len()));
+    match hash.len() {
+        // SHA-1, SHA-256
+        40 | 64 => format!("{}{suffix}", &hash[..short_hash_len().min(hash.len())]).into(),
         _ => arg.into(),
     }
 }
@@ -4080,6 +4078,19 @@ mod tests {
     // changed too.
     // A command on many paths shows the first ones only: wrapping all of them, each frame, was
     // slow.
+    // The hashes of a SHA-256 repository are 64 characters long.
+    #[test]
+    fn test_shorten_hash() {
+        for len in [40, 64] {
+            let hash = "0a".repeat(len / 2);
+            assert_eq!(shorten_hash(&hash), "0a0a0a0");
+            assert_eq!(shorten_hash(&format!("{hash}^")), "0a0a0a0^");
+        }
+        for arg in ["0a".repeat(21), "main".into(), "caf\u{e9}".repeat(20)] {
+            assert_eq!(shorten_hash(&arg), arg);
+        }
+    }
+
     #[test]
     fn test_summary_of_many_paths_is_cut() {
         // all but one, else no paths are needed

@@ -143,11 +143,11 @@ pub fn ref_command(
             let url = repository.remote_url(name).unwrap_or_default();
             Ok(GitDialog::edit_remote(name, &url))
         }
-        (UserEvent::Select, RefSelection::Stash(name)) => match loaded_stash(repository, name) {
+        (UserEvent::Select, RefSelection::Stash(name)) => match repository.stash(name) {
             Some((message, target)) => Ok(GitDialog::apply_stash(
                 name,
-                &message,
-                target,
+                message,
+                target.clone(),
                 restores_index(repository),
             )),
             None => Err(format!("{name} is gone, reload to see the stashes")),
@@ -282,18 +282,6 @@ pub fn lone_stash(repository: &Repository, hash: &CommitHash) -> Option<GitDialo
 // Whether applying a stash restores what was staged as staged, by the config.
 fn restores_index(repository: &Repository) -> bool {
     repository.config_bool("stash.index") == Some(true)
-}
-
-// The message and commit of the stash `name`, as loaded.
-fn loaded_stash(repository: &Repository, name: &str) -> Option<(String, CommitHash)> {
-    repository.all_refs().into_iter().find_map(|r| match r {
-        Ref::Stash {
-            name: n,
-            message,
-            target,
-        } if n == name => Some((message.clone(), target.clone())),
-        _ => None,
-    })
 }
 
 #[cfg(test)]

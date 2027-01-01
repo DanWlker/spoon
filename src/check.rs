@@ -11,7 +11,7 @@ pub fn decide_cell_width_type(
     page: u16,
     cell_width_type: Option<GraphWidthType>,
 ) -> CellWidthType {
-    decide_cell_width_type_from(graph.max_pos_x, page as usize, cell_width_type)
+    decide_cell_width_type_from(graph.layout.max_pos_x, page as usize, cell_width_type)
 }
 
 fn decide_cell_width_type_from(

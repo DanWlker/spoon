@@ -145,14 +145,13 @@ impl BlameView {
             labels: FxHashMap::default(),
             author_width: 0,
             date_width: 0,
-            text: FileText::default(),
+            text: FileText::new(tx.clone()),
             focus: BlameFocus::Commit,
             query: TreeQuery::default(),
             loading: None,
             ctx,
             tx,
         };
-        view.text.measure_in_background(&view.tx);
         view.show(blame);
         if let Some(line) = line {
             view.text.select_line(line);
@@ -209,11 +208,11 @@ impl BlameView {
         &self.history[self.index].path
     }
 
-    // While typing a search, every key goes to it as is.
     pub fn is_text_focused(&self) -> bool {
         self.focus == BlameFocus::Text
     }
 
+    // While typing a search, every key goes to it as is.
     pub fn is_typing(&self) -> bool {
         self.query.is_editing()
     }
