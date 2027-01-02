@@ -50,14 +50,14 @@ row_image_width = "compact"
 
 [graph.color]
 branches = [
-  "#7E9CD8",
-  "#FFA066",
-  "#658594",
-  "#98BB6C",
-  "#957FB8",
-  "#938056",
-  "#7FB4CA",
-  "#7AA89F",
+  "#8CBADE",
+  "#BD6F42",
+  "#8AC290",
+  "#C385D6",
+  "#438C91",
+  "#7C75C9",
+  "#5BA9A4",
+  "#8AA355",
 ]
 edge = "#00000000"
 background = "#00000000"
@@ -383,14 +383,14 @@ Array of colors used for the commit graph.
 
 - type: `array of strings`
 - default:
-  - `"#7E9CD8"`
-  - `"#FFA066"`
-  - `"#658594"`
-  - `"#98BB6C"`
-  - `"#957FB8"`
-  - `"#938056"`
-  - `"#7FB4CA"`
-  - `"#7AA89F"`
+  - `"#8CBADE"`
+  - `"#BD6F42"`
+  - `"#8AC290"`
+  - `"#C385D6"`
+  - `"#438C91"`
+  - `"#7C75C9"`
+  - `"#5BA9A4"`
+  - `"#8AA355"`
 
 They leave out red and yellow, kept for what needs attention, like errors and warnings.
 
