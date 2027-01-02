@@ -279,89 +279,109 @@ fn curved_coverage(side: &Edge, corner: &Edge, params: &ImageParams) -> Coverage
 fn sample_shape(coverage: &mut Coverage, bounds: [Point; 2], contains: impl Fn(Point) -> bool) {
     for y in bounds[0].y.floor() as i32..bounds[1].y.ceil() as i32 {
         for x in bounds[0].x.floor() as i32..bounds[1].x.ceil() as i32 {
-            let mut mask = 0;
+            // what an overlapping piece covers already isn't sampled again
+            let covered = coverage.get(&(x, y)).copied().unwrap_or_default();
+            if covered == FULL_COVERAGE {
+                continue;
+            }
+            let mut mask = covered;
             for sy in 0..SAMPLE_GRID {
                 for sx in 0..SAMPLE_GRID {
+                    let bit = 1 << (sy * SAMPLE_GRID + sx);
+                    if covered & bit != 0 {
+                        continue;
+                    }
                     let p = Point::new(
                         f64::from(x) + (sx as f64 + 0.5) / SAMPLE_GRID as f64,
                         f64::from(y) + (sy as f64 + 0.5) / SAMPLE_GRID as f64,
                     );
                     if contains(p) {
-                        mask |= 1 << (sy * SAMPLE_GRID + sx);
+                        mask |= bit;
                     }
                 }
             }
-            if mask != 0 {
-                *coverage.entry((x, y)).or_default() |= mask;
+            if mask != covered {
+                coverage.insert((x, y), mask);
             }
         }
     }
 }
 
+// The samples of the pixels partly covered only, along the edges of the lines: nearly all the others
+// are of one color, and sampling every pixel took most of the time of drawing a row.
 struct SampledImage {
-    width: u32,
-    height: u32,
-    pixels: Vec<[Rgba<u8>; SAMPLE_COUNT]>,
+    image: RgbaImage,
+    mixed: FxHashMap<(u32, u32), [Rgba<u8>; SAMPLE_COUNT]>,
 }
 
 impl SampledImage {
     fn new(width: u32, height: u32, background: Rgba<u8>) -> Self {
         Self {
-            width,
-            height,
-            pixels: vec![[background; SAMPLE_COUNT]; (width * height) as usize],
+            image: RgbaImage::from_pixel(width, height, background),
+            mixed: FxHashMap::default(),
         }
     }
 
     fn paint_pixels(&mut self, pixels: &Pixels, x_offset: i32, color: Rgba<u8>) {
         for &(x, y) in pixels {
-            let x = x + x_offset;
-            if x >= 0 && y >= 0 && x < self.width as i32 && y < self.height as i32 {
-                self.pixels[(y as u32 * self.width + x as u32) as usize] = [color; SAMPLE_COUNT];
-            }
+            self.paint_pixel((x + x_offset, y), FULL_COVERAGE, color);
         }
     }
 
     fn paint(&mut self, coverage: &Coverage, x_offset: i32, color: Rgba<u8>) {
         for (&(x, y), &mask) in coverage {
-            let x = x + x_offset;
-            if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
-                continue;
-            }
-            let samples = &mut self.pixels[(y as u32 * self.width + x as u32) as usize];
-            for (i, sample) in samples.iter_mut().enumerate() {
-                if mask & (1 << i) != 0 {
-                    // Preserve the existing renderer's replacement semantics,
-                    // including when a configured color is translucent.
-                    *sample = color;
-                }
+            self.paint_pixel((x + x_offset, y), mask, color);
+        }
+    }
+
+    // Replaces the samples of `mask` rather than blending over them, like the plain drawing, also
+    // when a configured color is translucent.
+    fn paint_pixel(&mut self, (x, y): (i32, i32), mask: u16, color: Rgba<u8>) {
+        if x < 0 || y < 0 || x >= self.image.width() as i32 || y >= self.image.height() as i32 {
+            return;
+        }
+        let pos = (x as u32, y as u32);
+        let pixel = self.image.get_pixel_mut(pos.0, pos.1);
+        if mask == FULL_COVERAGE {
+            *pixel = color;
+            self.mixed.remove(&pos);
+            return;
+        }
+        let samples = self.mixed.entry(pos).or_insert([*pixel; SAMPLE_COUNT]);
+        for (i, sample) in samples.iter_mut().enumerate() {
+            if mask & (1 << i) != 0 {
+                *sample = color;
             }
         }
     }
 
-    fn resolve(self) -> RgbaImage {
-        RgbaImage::from_fn(self.width, self.height, |x, y| {
-            let samples = &self.pixels[(y * self.width + x) as usize];
-            if samples.iter().all(|p| p == &samples[0]) {
-                return samples[0];
-            }
-            let alpha: u32 = samples.iter().map(|p| u32::from(p[3])).sum();
-            if alpha == 0 {
-                return Rgba([0; 4]);
-            }
-            let mut color = [0; 4];
-            // Average premultiplied colors, then return straight RGBA for PNG.
-            for channel in 0..3 {
-                let sum: u32 = samples
-                    .iter()
-                    .map(|p| u32::from(p[channel]) * u32::from(p[3]))
-                    .sum();
-                color[channel] = ((sum + alpha / 2) / alpha) as u8;
-            }
-            color[3] = ((alpha + SAMPLE_COUNT as u32 / 2) / SAMPLE_COUNT as u32) as u8;
-            Rgba(color)
-        })
+    fn resolve(mut self) -> RgbaImage {
+        for ((x, y), samples) in self.mixed {
+            self.image.put_pixel(x, y, average(&samples));
+        }
+        self.image
     }
+}
+
+fn average(samples: &[Rgba<u8>; SAMPLE_COUNT]) -> Rgba<u8> {
+    if samples.iter().all(|p| p == &samples[0]) {
+        return samples[0];
+    }
+    let alpha: u32 = samples.iter().map(|p| u32::from(p[3])).sum();
+    if alpha == 0 {
+        return Rgba([0; 4]);
+    }
+    let mut color = [0; 4];
+    // Average premultiplied colors, then return straight RGBA for PNG.
+    for channel in 0..3 {
+        let sum: u32 = samples
+            .iter()
+            .map(|p| u32::from(p[channel]) * u32::from(p[3]))
+            .sum();
+        color[channel] = ((sum + alpha / 2) / alpha) as u8;
+    }
+    color[3] = ((alpha + SAMPLE_COUNT as u32 / 2) / SAMPLE_COUNT as u32) as u8;
+    Rgba(color)
 }
 
 #[cfg(test)]
