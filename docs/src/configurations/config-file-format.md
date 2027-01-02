@@ -50,16 +50,14 @@ row_image_width = "compact"
 
 [graph.color]
 branches = [
-  "#F38BA8",
-  "#A6E3A1",
-  "#F9E2AF",
-  "#89B4FA",
-  "#CBA6F7",
-  "#94E2D5",
-  "#FAB387",
-  "#F5C2E7",
-  "#74C7EC",
-  "#F5E0DC",
+  "#7E9CD8",
+  "#FFA066",
+  "#658594",
+  "#98BB6C",
+  "#957FB8",
+  "#938056",
+  "#7FB4CA",
+  "#7AA89F",
 ]
 edge = "#00000000"
 background = "#00000000"
@@ -72,7 +70,7 @@ list_selected_bg = "#45475a"
 list_picked_fg = "#1e1e2e"
 list_picked_bg = "#cba6f7"
 list_ref_head_fg = "#a6e3a1"
-list_ref_tag_fg = "#f9e2af"
+list_ref_tag_fg = "#f5e0dc"
 list_ref_stash_fg = "#cba6f7"
 list_subject_fg = "#cdd6f4"
 list_name_fg = "#9399b2"
@@ -385,16 +383,16 @@ Array of colors used for the commit graph.
 
 - type: `array of strings`
 - default:
-  - `"#F38BA8"`
-  - `"#A6E3A1"`
-  - `"#F9E2AF"`
-  - `"#89B4FA"`
-  - `"#CBA6F7"`
-  - `"#94E2D5"`
-  - `"#FAB387"`
-  - `"#F5C2E7"`
-  - `"#74C7EC"`
-  - `"#F5E0DC"`
+  - `"#7E9CD8"`
+  - `"#FFA066"`
+  - `"#658594"`
+  - `"#98BB6C"`
+  - `"#957FB8"`
+  - `"#938056"`
+  - `"#7FB4CA"`
+  - `"#7AA89F"`
+
+They leave out red and yellow, kept for what needs attention, like errors and warnings.
 
 Colors should be specified in the format `#RRGGBB` or `#RRGGBBAA`.
 

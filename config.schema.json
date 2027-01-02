@@ -361,16 +361,14 @@
                 "pattern": "^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$"
               },
               "default": [
-                "#F38BA8",
-                "#A6E3A1",
-                "#F9E2AF",
-                "#89B4FA",
-                "#CBA6F7",
-                "#94E2D5",
-                "#FAB387",
-                "#F5C2E7",
-                "#74C7EC",
-                "#F5E0DC"
+                "#7E9CD8",
+                "#FFA066",
+                "#658594",
+                "#98BB6C",
+                "#957FB8",
+                "#938056",
+                "#7FB4CA",
+                "#7AA89F"
               ]
             },
             "edge": {
@@ -433,7 +431,7 @@
         "list_ref_tag_fg": {
           "type": "string",
           "description": "Color for tags in the commit list.",
-          "default": "#f9e2af"
+          "default": "#f5e0dc"
         },
         "list_ref_stash_fg": {
           "type": "string",

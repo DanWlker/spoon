@@ -26,7 +26,8 @@ pub struct ColorTheme {
     // the checked-out branch in the sidebar and the status bar, and the label of a detached HEAD
     #[default(GREEN)]
     pub list_ref_head_fg: RatatuiColor,
-    #[default(YELLOW)]
+    // not yellow, which warns
+    #[default(ROSEWATER)]
     pub list_ref_tag_fg: RatatuiColor,
     #[default(MAUVE)]
     pub list_ref_stash_fg: RatatuiColor,

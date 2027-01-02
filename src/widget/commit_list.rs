@@ -1255,7 +1255,7 @@ fn ref_label_style(color: Color) -> Style {
     match color {
         Color::Rgb(r, g, b) => {
             let [ir, ig, ib] = INK;
-            let tint = |c: u8, base: u8| ((u16::from(c) * 3 + u16::from(base) * 7) / 10) as u8;
+            let tint = |c: u8, base: u8| ((u16::from(c) * 2 + u16::from(base) * 8) / 10) as u8;
             Style::default().not_bold().fg(color).bg(Color::Rgb(
                 tint(r, ir),
                 tint(g, ig),
