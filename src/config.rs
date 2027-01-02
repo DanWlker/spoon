@@ -288,17 +288,17 @@ pub struct GraphConfig {
 #[derive(Debug, Clone, PartialEq, Eq, SmartDefault, Validate)]
 pub struct GraphColorConfig {
     #[garde(length(min = 1), inner(pattern(r"^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")))]
-    // from Otterisk 96 on Lospec, without its reds and yellows, kept for what needs attention, like
-    // errors and warnings; all darker on Catppuccin's Base than the subjects
+    // from Atari 8-Bit Series - GTIA on Lospec, without its reds and yellows, kept for what needs
+    // attention, like errors and warnings; all darker on Catppuccin's Base than the subjects
     #[default(vec![
-        "#8CBADE".into(),
-        "#BD6F42".into(),
-        "#8AC290".into(),
-        "#C385D6".into(),
-        "#438C91".into(),
-        "#7C75C9".into(),
-        "#5BA9A4".into(),
-        "#8AA355".into(),
+        "#747EC9".into(),
+        "#8CC86E".into(),
+        "#AB6CA9".into(),
+        "#698D33".into(),
+        "#8BBED5".into(),
+        "#C39A79".into(),
+        "#AD93DC".into(),
+        "#65A4A4".into(),
     ])]
     pub branches: Vec<String>,
     #[garde(pattern(r"^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"))]
@@ -418,14 +418,14 @@ mod tests {
                 row_image_width: GraphImageWidthMode::Compact,
                 color: GraphColorConfig {
                     branches: vec![
-                        "#8CBADE".into(),
-                        "#BD6F42".into(),
-                        "#8AC290".into(),
-                        "#C385D6".into(),
-                        "#438C91".into(),
-                        "#7C75C9".into(),
-                        "#5BA9A4".into(),
-                        "#8AA355".into(),
+                        "#747EC9".into(),
+                        "#8CC86E".into(),
+                        "#AB6CA9".into(),
+                        "#698D33".into(),
+                        "#8BBED5".into(),
+                        "#C39A79".into(),
+                        "#AD93DC".into(),
+                        "#65A4A4".into(),
                     ],
                     edge: "#00000000".into(),
                     background: "#00000000".into(),
@@ -608,14 +608,14 @@ mod tests {
                 row_image_width: GraphImageWidthMode::Compact,
                 color: GraphColorConfig {
                     branches: vec![
-                        "#8CBADE".into(),
-                        "#BD6F42".into(),
-                        "#8AC290".into(),
-                        "#C385D6".into(),
-                        "#438C91".into(),
-                        "#7C75C9".into(),
-                        "#5BA9A4".into(),
-                        "#8AA355".into(),
+                        "#747EC9".into(),
+                        "#8CC86E".into(),
+                        "#AB6CA9".into(),
+                        "#698D33".into(),
+                        "#8BBED5".into(),
+                        "#C39A79".into(),
+                        "#AD93DC".into(),
+                        "#65A4A4".into(),
                     ],
                     edge: "#00000000".into(),
                     background: "#00000000".into(),

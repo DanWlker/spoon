@@ -1249,27 +1249,34 @@ fn cap(symbol: &'static str, style: Style) -> Span<'static> {
     )
 }
 
-// A ref label in `color`, on a dark tint of it; not bold on the selected row either, whose subject
-// is, as bold says what is checked out.
+// A ref label in the light shade of `color`, on a dark tint of it; not bold on the selected row
+// either, whose subject is, as bold says what is checked out.
 fn ref_label_style(color: Color) -> Style {
     match color {
-        Color::Rgb(r, g, b) => {
-            let [ir, ig, ib] = INK;
-            let tint = |c: u8, base: u8| ((u16::from(c) * 2 + u16::from(base) * 8) / 10) as u8;
-            Style::default().not_bold().fg(color).bg(Color::Rgb(
-                tint(r, ir),
-                tint(g, ig),
-                tint(b, ib),
-            ))
-        }
+        Color::Rgb(..) => Style::default()
+            .not_bold()
+            .fg(mixed(color, 6, LABEL_LIGHT))
+            .bg(mixed(color, 2, INK)),
         // named colors cannot be tinted
         _ => filled_label_style(color).not_bold(),
     }
 }
 
-// A label filled with `color`, its text dark.
+// A label filled with the light shade of `color`, its text dark.
 fn filled_label_style(color: Color) -> Style {
-    Style::default().fg(LABEL_INK).bg(color)
+    Style::default()
+        .fg(LABEL_INK)
+        .bg(mixed(color, 6, LABEL_LIGHT))
+}
+
+// `tenths` of `color`, the rest `base`; a named color stays as it is.
+fn mixed(color: Color, tenths: u16, [br, bg, bb]: [u8; 3]) -> Color {
+    let mix =
+        |c: u8, base: u8| ((u16::from(c) * tenths + u16::from(base) * (10 - tenths)) / 10) as u8;
+    match color {
+        Color::Rgb(r, g, b) => Color::Rgb(mix(r, br), mix(g, bg), mix(b, bb)),
+        _ => color,
+    }
 }
 
 // The cells of the row's graph drawn at the start of `area`, leaving a column of right pad in it.
@@ -1285,6 +1292,8 @@ fn drawn_graph<'s>(
 // the dark text of a filled label, and what a label's tint is mixed with
 const INK: [u8; 3] = [0x1E, 0x1E, 0x24];
 const LABEL_INK: Color = Color::Rgb(INK[0], INK[1], INK[2]);
+// what a label's color is mixed with to be readable, the color of the subjects
+const LABEL_LIGHT: [u8; 3] = [0xCD, 0xD6, 0xF4];
 
 // The widths of the graph with the subjects after it, the name, the hash and the date: the name,
 // then the date, then the hash left out when the subject would be narrower than its minimum.
@@ -1349,6 +1358,38 @@ mod tests {
     };
 
     use super::*;
+
+    // The words of every label in the default colors are readable on it: a contrast of at least 4.5,
+    // the least WCAG asks for text.
+    #[test]
+    fn test_ref_labels_are_readable() {
+        let luminance = |color: Color| {
+            let Color::Rgb(r, g, b) = color else {
+                panic!("{color} is not RGB")
+            };
+            let [r, g, b] = [r, g, b].map(|c| {
+                let c = f64::from(c) / 255.0;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        let theme = ColorTheme::default();
+        let mut colors = vec![theme.list_ref_tag_fg, theme.list_ref_stash_fg];
+        for color in GraphColorConfig::default().branches {
+            colors.push(color.parse().unwrap());
+        }
+        for color in colors {
+            for style in [ref_label_style(color), filled_label_style(color)] {
+                let [text, fill] = [style.fg, style.bg].map(|c| luminance(c.unwrap()) + 0.05);
+                let contrast = text.max(fill) / text.min(fill);
+                assert!(contrast >= 4.5, "{color}, {style:?}: {contrast:.1}");
+            }
+        }
+    }
 
     // The row of the selected commit among those shown, the first shown, and how many are.
     fn status(state: &CommitListState) -> (usize, usize, usize) {

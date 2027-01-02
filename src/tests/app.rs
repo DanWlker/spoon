@@ -5735,6 +5735,15 @@ fn test_branch_labels_have_the_color_of_their_line() {
                 Color::Rgb(r, g, b)
             };
             assert_ne!(line("c2"), line("feat1"));
+            // a label's words, or its fill, are 4 tenths lighter than its color
+            let light = |color: Color| {
+                let Color::Rgb(r, g, b) = color else {
+                    panic!("{color} is not RGB")
+                };
+                let lighter =
+                    |c: u8, text: u8| ((u16::from(c) * 6 + u16::from(text) * 4) / 10) as u8;
+                Color::Rgb(lighter(r, 0xCD), lighter(g, 0xD6), lighter(b, 0xF4))
+            };
 
             let backend = ratatui::backend::TestBackend::new(SIZE.0, SIZE.1);
             let mut terminal = ratatui::Terminal::new(backend).unwrap();
@@ -5752,11 +5761,15 @@ fn test_branch_labels_have_the_color_of_their_line() {
                     found.push((name, if bold { last.bg } else { last.fg }, bold));
                 }
             }
-            let of_c2 = vec![("master".to_string(), line("c2"), true)];
+            let of_c2 = vec![("master".to_string(), light(line("c2")), true)];
             let of_feat1 = vec![
-                ("feat".to_string(), line("feat1"), false),
-                ("far/feat".to_string(), line("feat1"), false),
-                ("v9".to_string(), app.ctx.color_theme.list_ref_tag_fg, false),
+                ("feat".to_string(), light(line("feat1")), false),
+                ("far/feat".to_string(), light(line("feat1")), false),
+                (
+                    "v9".to_string(),
+                    light(app.ctx.color_theme.list_ref_tag_fg),
+                    false,
+                ),
             ];
             let details = if details_of == "c2" {
                 &of_c2
