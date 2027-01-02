@@ -2055,7 +2055,7 @@ dependencies = [
 
 [[package]]
 name = "spoon"
-version = "0.64.0"
+version = "0.65.0"
 dependencies = [
  "arboard",
  "base64 0.23.1",
